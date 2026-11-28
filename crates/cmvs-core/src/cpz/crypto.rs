@@ -246,35 +246,60 @@ pub(super) fn file_index_with_step(bytes: &mut [u8], directory: u32, keys: &Keys
 }
 
 pub(super) fn resource(bytes: &mut [u8], keys: &Keys, seed: u32) {
+    resource_inner::<false>(bytes, keys, seed);
+}
+
+/// Decrypts a CPZ6/CPZ7 resource in place while computing [`data_checksum`] over the
+/// original encrypted bytes in the same memory pass.
+pub(super) fn resource_with_checksum(bytes: &mut [u8], keys: &Keys, seed: u32) -> u32 {
+    resource_inner::<true>(bytes, keys, seed)
+}
+
+fn resource_inner<const CHECKSUM: bool>(bytes: &mut [u8], keys: &Keys, seed: u32) -> u32 {
     let table = table(keys.digest[3], keys.key);
     let key_bytes: [u8; 64] =
         std::array::from_fn(|i| (keys.digest[1] >> 2) as u8 ^ table[TABLE_BYTES[i] as usize]);
     let decrypt: [u32; 16] = std::array::from_fn(|i| word(&key_bytes[i * 4..]) ^ seed);
-    let decrypt_shr: [u32; 16] = std::array::from_fn(|i| decrypt[i] >> 1);
+    // `flag` starts at 10 and cycles mod 16 every 4-byte word, so pre-rotating by 10 aligns
+    // every 64-byte block (and the trailing remainder) with indices 0..16.
+    let decrypt_shr: [u32; 16] = std::array::from_fn(|i| decrypt[(i + 10) & 15] >> 1);
     let digest = keys.digest;
     let mut key = 0x2748c39eu32;
-    let mut flag = 10usize;
-    let mut decrypt_word = |chunk: &mut [u8; 4]| {
-        let value = (decrypt_shr[flag] ^ decrypt[((key >> 6) & 15) as usize] ^ word(chunk))
-            .wrapping_sub(seed)
-            ^ digest[(key & 3) as usize];
-        *chunk = value.to_le_bytes();
-        key = key.wrapping_add(seed).wrapping_add(value);
-        flag = (flag + 1) & 15;
-    };
+    let mut sum = 0x5a902b7c_u32;
     let (blocks, rest) = bytes.as_chunks_mut::<64>();
     for block in blocks {
-        for chunk in block.as_chunks_mut::<4>().0 {
-            decrypt_word(chunk);
+        let chunks = block.as_chunks_mut::<4>().0;
+        for i in 0..16 {
+            let chunk = &mut chunks[i];
+            let raw = word(chunk);
+            if CHECKSUM {
+                sum = sum.wrapping_add(raw);
+            }
+            let value = (decrypt_shr[i] ^ decrypt[((key >> 6) & 15) as usize] ^ raw)
+                .wrapping_sub(seed)
+                ^ digest[(key & 3) as usize];
+            *chunk = value.to_le_bytes();
+            key = key.wrapping_add(seed).wrapping_add(value);
         }
     }
     let (words, tail) = rest.as_chunks_mut::<4>();
-    for chunk in words {
-        decrypt_word(chunk);
+    for (i, chunk) in words.iter_mut().enumerate() {
+        let raw = word(chunk);
+        if CHECKSUM {
+            sum = sum.wrapping_add(raw);
+        }
+        let value = (decrypt_shr[i] ^ decrypt[((key >> 6) & 15) as usize] ^ raw).wrapping_sub(seed)
+            ^ digest[(key & 3) as usize];
+        *chunk = value.to_le_bytes();
+        key = key.wrapping_add(seed).wrapping_add(value);
     }
     for byte in tail {
+        if CHECKSUM {
+            sum = sum.wrapping_add(u32::from(*byte));
+        }
         *byte = table[(*byte ^ 0xae) as usize];
     }
+    sum
 }
 
 /// 0x140062fc0: wrapping sum of little-endian u32 words, then of the tail bytes, from 0x5a902b7c.
@@ -290,7 +315,29 @@ pub fn data_checksum(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::md5;
+    use super::{Keys, data_checksum, md5, resource, resource_with_checksum};
+
+    #[test]
+    fn resource_with_checksum_matches_separate_checksum_and_decrypt() {
+        let keys = Keys {
+            digest: [0x1234_5678, 0x9abc_def0, 0xdead_beef, 0xfeed_face],
+            key: 0x0bad_c0de,
+            seed: 0x55aa_33cc,
+        };
+        for len in 0..=140usize {
+            let input: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                .collect();
+            let expected_sum = data_checksum(&input);
+            let mut expected_bytes = input.clone();
+            resource(&mut expected_bytes, &keys, 0x7788_99aa);
+
+            let mut actual_bytes = input;
+            let actual_sum = resource_with_checksum(&mut actual_bytes, &keys, 0x7788_99aa);
+            assert_eq!(actual_sum, expected_sum, "checksum mismatch for len={len}");
+            assert_eq!(actual_bytes, expected_bytes, "bytes mismatch for len={len}");
+        }
+    }
 
     #[test]
     fn standard_md5_matches_independent_vectors_across_padding_boundaries() {

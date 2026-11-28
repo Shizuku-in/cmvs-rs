@@ -481,6 +481,8 @@ pub struct Runtime {
     /// Engine +11192: the 0x22b8 thumbnail BMP.
     thumbnail: Option<Vec<u8>>,
     save_clock: Option<Box<dyn FnMut() -> SaveTime + Send>>,
+    /// Cached result of `profile.css1_game_id(bootstrap.settings().get(&0x201d))`.
+    system_save_id: Option<u32>,
     auto_resume_skipped: bool,
 }
 impl Runtime {
@@ -618,7 +620,8 @@ impl Runtime {
             platform.configure_window_full_move(text);
         }
         let canonical_root = fs.canonicalize(root)?;
-        Ok(Self {
+        let system_save_id = profile.css1_game_id(None);
+        let mut runtime = Self {
             slot_edit: None,
             main_script_name: match game.files.start_name().as_slice() {
                 b"start.ps2" => b"main.ps2",
@@ -690,8 +693,11 @@ impl Runtime {
             thumbnail: None,
             // A fixed research time keeps runs repeatable; hosts supply a wall clock.
             save_clock: None,
+            system_save_id,
             auto_resume_skipped: false,
-        })
+        };
+        runtime.sync_message_settings();
+        Ok(runtime)
     }
     /// Inspect VM state and the current instruction position.
     pub fn machine(&self) -> &Machine {
@@ -1246,10 +1252,11 @@ impl Runtime {
         if self.quit {
             return Ok(RuntimeEvent::Quit);
         }
-        self.audio.sync_output_activity(
-            self.focused || self.settings.active_draw(),
-            self.audio_backend.as_mut(),
-        )?;
+        let active = self.focused || self.settings.active_draw();
+        if self.audio.needs_activity_sync(active) {
+            self.audio
+                .sync_output_activity(active, self.audio_backend.as_mut())?;
+        }
         if !self.frame_running() {
             return Ok(RuntimeEvent::Inactive);
         }
@@ -1389,10 +1396,7 @@ impl Runtime {
         }
         Ok(RuntimeEvent::Progress)
     }
-    fn step_once(
-        &mut self,
-        backend: &mut impl PlatformBackend,
-    ) -> Result<RuntimeEvent, RuntimeError> {
+    pub(super) fn sync_message_settings(&mut self) {
         self.messages.set_text_settings(self.settings.text_output());
         self.messages.set_default_face(self.settings.font_face());
         self.messages.set_cvns_settings(
@@ -1400,6 +1404,11 @@ impl Runtime {
             self.settings.read_skip(),
             self.settings.cvns().auto_skip,
         );
+    }
+    fn step_once(
+        &mut self,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
         if self.main_barrier {
             return Ok(RuntimeEvent::MainPreparedNeedsSnapshot);
         }
@@ -1532,6 +1541,10 @@ impl Runtime {
             {
                 self.settings.cvns_mut().frame_interval_ms = interval;
             }
+            self.system_save_id = self
+                .gate
+                .profile()
+                .css1_game_id(self.bootstrap.settings().get(&0x201d).copied());
             self.source.configure(&self.bootstrap);
             self.images
                 .configure_parameters(self.bootstrap.archive_parameters());
@@ -1820,7 +1833,11 @@ impl Runtime {
                 hosts.scene = Some(&mut self.scene);
             }
         }
-        if let Some(flow) = entry.run(&mut self.machine, &mut hosts)? {
+        let outcome = entry.run(&mut self.machine, &mut hosts)?;
+        if entry.uses_settings() {
+            self.sync_message_settings();
+        }
+        if let Some(flow) = outcome {
             if let crate::dispatch::Flow::Runtime(request) = flow {
                 return Ok(self.handle_runtime(request, backend)?);
             }

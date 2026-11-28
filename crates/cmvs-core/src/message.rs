@@ -422,7 +422,7 @@ impl MessageHost {
         }
     }
     pub fn set_text_settings(&mut self, settings: crate::settings::TextOutputSettings) {
-        // Synchronized before every VM step; almost always unchanged.
+        // Synchronized on startup, configuration load, settings commands, and CVNS restore.
         if self.output_settings == settings {
             return;
         }

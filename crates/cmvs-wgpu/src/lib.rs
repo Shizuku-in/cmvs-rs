@@ -852,7 +852,8 @@ impl Renderer {
     }
     fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
-        let pixels = if premultiplied {
+        let premultiply = premultiplied && !image.is_opaque();
+        let pixels = if premultiply {
             premultiply_rgba(image.pixels(), &mut self.upload_scratch)
         } else {
             image.pixels()
@@ -869,7 +870,7 @@ impl Renderer {
         );
         self.uploaded_bytes += image.pixels().len() as u64;
         // Release unusually large premultiply scratch spikes while keeping normal scene buffers warm.
-        if premultiplied && self.upload_scratch.capacity() > (16 << 20) {
+        if premultiply && self.upload_scratch.capacity() > (16 << 20) {
             self.upload_scratch.clear();
             self.upload_scratch.shrink_to(4 << 20);
         }

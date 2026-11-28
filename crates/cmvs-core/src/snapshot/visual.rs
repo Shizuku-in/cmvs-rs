@@ -814,7 +814,8 @@ impl SavedScene {
         if layout == SnapshotLayout::TextV1SceneLegacy {
             return self.encode_legacy();
         }
-        let mut out = 0xffffu16.to_le_bytes().to_vec();
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(&0xffffu16.to_le_bytes());
         let scene_v4 = layout == SnapshotLayout::TextV3SceneV4;
         let text_v1_scene_v1 = layout == SnapshotLayout::TextV1SceneV1;
         if layout == SnapshotLayout::TextV1SceneV2 && self.collision_vertices.is_some() {

@@ -1,7 +1,7 @@
 //! Bounded CPZ6 layout, index and resource decoding. Header and index digests are not
 //! verified; resource checksums only through `read_entry_verified`.
 //! Header XOR fields follow xmoezzz/CMVS-Engine, pinned in docs/references.md.
-use super::{ArchiveError, Entry, LookupTable, crypto, data_checksum, fold_vec};
+use super::{ArchiveError, Entry, LookupTable, crypto, fold_vec};
 use crate::FormatError;
 use std::{
     io::{Read, Seek, SeekFrom},
@@ -213,10 +213,11 @@ impl Cpz6Index {
         index: usize,
     ) -> Result<Vec<u8>, ArchiveError> {
         let (entry, mut bytes) = self.read_raw(reader, index)?;
-        if data_checksum(&bytes) != entry.checksum_raw {
+        let checksum =
+            crypto::resource_with_checksum(&mut bytes, &self.keys, self.resource_seed(index));
+        if checksum != entry.checksum_raw {
             return Err(FormatError("CPZ6 resource checksum mismatch").into());
         }
-        self.decrypt(index, &mut bytes);
         Ok(bytes)
     }
 
@@ -245,13 +246,16 @@ impl Cpz6Index {
         Ok((entry, bytes))
     }
 
-    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
+    fn resource_seed(&self, index: usize) -> u32 {
         let (directory_key, file_key) = self.entry_keys[index];
-        let seed = self.keys.seed
+        self.keys.seed
             ^ (self.keys.key ^ directory_key.wrapping_add(file_key))
                 .wrapping_add(self.layout.directory_count)
-                .wrapping_add(0xa3d61785);
-        crypto::resource(bytes, &self.keys, seed);
+                .wrapping_add(0xa3d61785)
+    }
+
+    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
+        crypto::resource(bytes, &self.keys, self.resource_seed(index));
     }
 }
 

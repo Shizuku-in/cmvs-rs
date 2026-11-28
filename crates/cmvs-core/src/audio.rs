@@ -1062,6 +1062,11 @@ impl AudioHost {
     pub fn output_enabled(&self) -> bool {
         self.output_enabled
     }
+    /// Cheap inline check so hot VM tick loops avoid cross-module sync calls when unchanged.
+    #[inline(always)]
+    pub fn needs_activity_sync(&self, active: bool) -> bool {
+        (active || self.background_output) != self.output_enabled || self.output_active != active
+    }
     /// The device combines its foreground flag with the script's background switch.
     pub fn sync_output_activity(
         &mut self,

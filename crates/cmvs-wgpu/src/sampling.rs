@@ -30,7 +30,7 @@ impl Sampling {
                 edge(10) * 2.5 < w as f32 && edge(12) * 2.5 < h as f32
             };
         Self {
-            premultiplied: draw.blend != ShaderBlend::Replace,
+            premultiplied: draw.blend != ShaderBlend::Replace && !image.is_opaque(),
             mipmapped,
         }
     }

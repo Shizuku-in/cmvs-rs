@@ -9,7 +9,21 @@
 use crate::{
     FormatError, MAX_PAYLOAD,
     image::DecodeThreads,
-    jbpd::{Bits, Huffman, ORDER, Tree, word},
+    jbpd::{
+        AC_TAG_COEFF, AC_TAG_EOB, AC_TAG_MASK, AC_TAG_RUN, AcSlow, AcTable, Bits, DcTable, ORDER,
+        Tree, word,
+    },
+};
+
+const AC_COL_MASK: [u8; 64] = {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let at = ORDER[i];
+        out[i] = if at >= 8 { 1u8 << (at & 7) } else { 0 };
+        i += 1;
+    }
+    out
 };
 
 /// The only flags met in this game: 4:2:0 (bits 28-29 = 1), explicit quantizers (bit 27).
@@ -783,39 +797,60 @@ fn render_jbp1_mcu(
 #[inline(always)]
 fn decode_ac_block(
     ac: &mut Bits<'_>,
-    ac_tree: &Huffman,
-    runs: &[u8],
+    ac_table: &AcTable,
     block: &mut [i16; 64],
 ) -> Result<(bool, u8), FormatError> {
     let mut dc_only = true;
     let mut ac_cols = 0u8;
     let mut pos = 1;
     while pos < 64 {
-        let symbol = ac_tree.symbol_ensured(ac);
-        if symbol == 15 {
-            break;
-        }
-        if symbol == 0 {
-            let Some(run) = ac.run_selector_ready() else {
-                ac.check()?;
-                return Err(FormatError("JBP1 zero run selector outside table"));
-            };
-            pos += usize::from(runs[run]) + 1;
-            if pos > 64 {
-                ac.check()?;
-                return Err(FormatError("JBP1 zero run outside block"));
-            }
-        } else {
-            let at = ORDER[pos];
-            let coeff = ac.signed_ready(symbol);
-            block[at] = coeff;
-            if coeff != 0 {
+        ac.ensure(32);
+        let entry = ac_table.entry(ac.peek());
+        match entry & AC_TAG_MASK {
+            AC_TAG_COEFF => {
+                ac.consume((entry & 0x3f) as u32);
+                let at = ORDER[pos];
+                block[at] = (entry >> 16) as i16;
+                // Fused AC coefficients have symbol in 1..=14 and are guaranteed nonzero.
                 dc_only = false;
-                if at >= 8 {
-                    ac_cols |= 1 << (at & 7);
+                ac_cols |= AC_COL_MASK[pos];
+                pos += 1;
+            }
+            AC_TAG_RUN => {
+                ac.consume((entry & 0x3f) as u32);
+                pos += (entry >> 16) as usize;
+                if pos > 64 {
+                    ac.check()?;
+                    return Err(FormatError("JBP1 zero run outside block"));
                 }
             }
-            pos += 1;
+            AC_TAG_EOB => {
+                ac.consume((entry & 0x3f) as u32);
+                break;
+            }
+            _ => match ac_table.decode_slow(ac, entry) {
+                AcSlow::Eob => break,
+                AcSlow::RunOutOfRange => {
+                    ac.check()?;
+                    return Err(FormatError("JBP1 zero run selector outside table"));
+                }
+                AcSlow::Run(advance) => {
+                    pos += advance;
+                    if pos > 64 {
+                        ac.check()?;
+                        return Err(FormatError("JBP1 zero run outside block"));
+                    }
+                }
+                AcSlow::Coeff(coeff) => {
+                    let at = ORDER[pos];
+                    block[at] = coeff;
+                    if coeff != 0 {
+                        dc_only = false;
+                        ac_cols |= AC_COL_MASK[pos];
+                    }
+                    pos += 1;
+                }
+            },
         }
     }
     Ok((dc_only, ac_cols))
@@ -852,9 +887,9 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
         .filter(|&n| n >= 36 && n <= data.len().saturating_sub(272))
         .ok_or(FormatError("JBP1 table offset outside stream"))?;
     let head = &data[table..table + 272];
-    let dc_tree = Huffman::new(Tree::new(&head[..64])?);
-    let ac_tree = Huffman::new(Tree::new(&head[64..128])?);
-    let runs = &head[128..144];
+    let runs: [u8; 16] = head[128..144].try_into().unwrap();
+    let dc_table = DcTable::new(Tree::new(&head[..64])?);
+    let ac_table = AcTable::new(Tree::new(&head[64..128])?, runs);
     let quant_luma: [u8; 64] = head[144..208].try_into().unwrap();
     let quant_chroma: [u8; 64] = head[208..272].try_into().unwrap();
     let start = table + 272;
@@ -877,8 +912,7 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
     let mut values = Vec::with_capacity(columns * rows * 6);
     let mut previous = 0i16;
     for _ in 0..columns * rows * 6 {
-        let n = dc_tree.symbol_ensured(&mut dc);
-        previous = previous.wrapping_add(dc.signed_ready(n));
+        previous = previous.wrapping_add(dc_table.decode(&mut dc));
         values.push(previous);
     }
     dc.check()?;
@@ -899,7 +933,7 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
                 for (n, block) in samples.iter_mut().enumerate() {
                     block[0] = values[dc_index];
                     dc_index += 1;
-                    let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_tree, runs, block)?;
+                    let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_table, block)?;
                     let q = if n < 4 { &quant_luma } else { &quant_chroma };
                     idct(block, q, dc_only, ac_cols);
                 }
@@ -931,7 +965,7 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
             for (n, block) in mcu.samples.iter_mut().enumerate() {
                 block[0] = values[dc_index];
                 dc_index += 1;
-                let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_tree, runs, block)?;
+                let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_table, block)?;
                 if dc_only {
                     dc_only_bits |= 1 << n;
                 }

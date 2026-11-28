@@ -228,16 +228,23 @@ impl Script {
         Ok(script)
     }
 
+    /// Exact byte length of [`Self::memory_image`] without allocating or copying payload bytes.
+    pub fn memory_image_len(&self, data: &[u8]) -> Result<usize, FormatError> {
+        if data.len() != self.header.unknown_size as usize {
+            return Err(FormatError("script data length differs from its segment"));
+        }
+        Ok(HEADER_SIZE + self.payload.len())
+    }
+
     /// Serialize a save memory image using `data` as the current mutable segment.
     ///
     /// Inverse of [`Self::from_memory_image`]. `data` must match the original data
     /// segment's byte length. The original header fields are preserved.
     pub fn memory_image(&self, data: &[u8]) -> Result<Vec<u8>, FormatError> {
-        if data.len() != self.header.unknown_size as usize {
-            return Err(FormatError("script data length differs from its segment"));
-        }
+        let total = self.memory_image_len(data)?;
         let h = &self.header;
-        let mut out = h.container.magic().to_vec();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(h.container.magic());
         for word in [
             HEADER_SIZE as u32,
             h.version_raw,
@@ -251,12 +258,12 @@ impl Script {
             h.decoded_size,
             h.reserved,
         ] {
-            out.extend(word.to_le_bytes());
+            out.extend_from_slice(&word.to_le_bytes());
         }
         let start = self.code_start() + h.code_size as usize;
-        out.extend(&self.payload[..start]);
-        out.extend(data);
-        out.extend(&self.payload[start + data.len()..]);
+        out.extend_from_slice(&self.payload[..start]);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&self.payload[start + data.len()..]);
         Ok(out)
     }
 

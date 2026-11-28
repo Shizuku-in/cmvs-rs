@@ -126,7 +126,6 @@ pub(crate) fn lzss_prefix(
             .get(token >> 3)
             .ok_or(FormatError("truncated PB3 LZSS flag plane"))?;
         if flag == 0
-            && (token & 7) == 0
             && expected - output.len() >= 8
             && let Some(values) = data.get(at..at + 8)
         {
@@ -137,7 +136,7 @@ pub(crate) fn lzss_prefix(
             continue;
         }
         // A flag byte covers up to eight tokens; stop early once the output is complete.
-        for bit in (token & 7)..8 {
+        for bit in 0..8 {
             let length = output.len();
             if length == expected {
                 break;
@@ -195,6 +194,130 @@ pub(crate) fn lzss_prefix(
     Ok((output, token, at))
 }
 
+/// In-place wrapping byte prefix sum (`out[i] = sum_{k<=i} values[k] mod 256`).
+fn prefix_sum_u8(values: &mut [u8]) {
+    let (done, mut carry) = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if values.len() >= 16 {
+                // SAFETY: SSSE3 checked dynamically; SSE2 is baseline on x86-64.
+                #[allow(unsafe_code)]
+                if is_x86_feature_detected!("ssse3") {
+                    unsafe { prefix_sum_u8_ssse3(values) }
+                } else {
+                    unsafe { prefix_sum_u8_sse2(values) }
+                }
+            } else {
+                (0, 0)
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if values.len() >= 16 {
+                // SAFETY: NEON is baseline on AArch64.
+                #[allow(unsafe_code)]
+                unsafe {
+                    prefix_sum_u8_neon(values)
+                }
+            } else {
+                (0, 0)
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            (0usize, 0u8)
+        }
+    };
+
+    for delta in &mut values[done..] {
+        carry = carry.wrapping_add(*delta);
+        *delta = carry;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "ssse3")]
+unsafe fn prefix_sum_u8_ssse3(values: &mut [u8]) -> (usize, u8) {
+    use std::arch::x86_64::*;
+    let chunks = values.len() / 16;
+    let mut carry = _mm_setzero_si128();
+    let broadcast15 = _mm_set1_epi8(15);
+    let ptr = values.as_mut_ptr();
+    for i in 0..chunks {
+        // SAFETY: `i * 16 + 16 <= values.len()` and SSSE3 is enabled.
+        unsafe {
+            let p = ptr.add(i * 16).cast::<__m128i>();
+            let mut v = _mm_loadu_si128(p);
+            v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+            v = _mm_add_epi8(v, carry);
+            _mm_storeu_si128(p, v);
+            carry = _mm_shuffle_epi8(v, broadcast15);
+        }
+    }
+    let last = _mm_cvtsi128_si32(carry) as u8;
+    (chunks * 16, last)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn prefix_sum_u8_sse2(values: &mut [u8]) -> (usize, u8) {
+    use std::arch::x86_64::*;
+    let chunks = values.len() / 16;
+    let mut carry = _mm_setzero_si128();
+    let ptr = values.as_mut_ptr();
+    for i in 0..chunks {
+        // SAFETY: `i * 16 + 16 <= values.len()` and SSE2 is baseline on x86-64.
+        unsafe {
+            let p = ptr.add(i * 16).cast::<__m128i>();
+            let mut v = _mm_loadu_si128(p);
+            v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
+            v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
+            v = _mm_add_epi8(v, carry);
+            _mm_storeu_si128(p, v);
+            let b15 = _mm_srli_si128::<15>(v);
+            let b15_2 = _mm_unpacklo_epi8(b15, b15);
+            let b15_8 = _mm_shufflelo_epi16::<0>(b15_2);
+            carry = _mm_shuffle_epi32::<0>(b15_8);
+        }
+    }
+    let last = _mm_cvtsi128_si32(carry) as u8;
+    (chunks * 16, last)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn prefix_sum_u8_neon(values: &mut [u8]) -> (usize, u8) {
+    use std::arch::aarch64::*;
+    let chunks = values.len() / 16;
+    let zero = vdupq_n_u8(0);
+    let mut carry = zero;
+    let ptr = values.as_mut_ptr();
+    for i in 0..chunks {
+        // SAFETY: `i * 16 + 16 <= values.len()` and NEON is baseline on AArch64.
+        unsafe {
+            let p = ptr.add(i * 16);
+            let mut v = vld1q_u8(p);
+            v = vaddq_u8(v, vextq_u8::<15>(zero, v));
+            v = vaddq_u8(v, vextq_u8::<14>(zero, v));
+            v = vaddq_u8(v, vextq_u8::<12>(zero, v));
+            v = vaddq_u8(v, vextq_u8::<8>(zero, v));
+            v = vaddq_u8(v, carry);
+            vst1q_u8(p, v);
+            carry = vdupq_laneq_u8::<15>(v);
+        }
+    }
+    let last = vgetq_lane_u8::<0>(carry);
+    (chunks * 16, last)
+}
+
 /// 0x14009fad0: four independently compressed delta planes, cumulative across rows.
 fn decode_delta(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaImage, FormatError> {
     if h.bpp != 32 {
@@ -215,11 +338,7 @@ fn decode_delta(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaIm
     }
     let decode_one = move |flags: &[u8], data: &[u8]| -> Result<Vec<u8>, FormatError> {
         let (mut values, _, _) = lzss_prefix(flags, data, count)?;
-        let mut value = 0u8;
-        for delta in &mut values {
-            value = value.wrapping_add(*delta);
-            *delta = value;
-        }
+        prefix_sum_u8(&mut values);
         Ok(values)
     };
     let planes: Vec<Vec<u8>> = if threads.extra > 0 && count >= 1 << 16 {
@@ -665,8 +784,10 @@ fn decode_jbp1(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaIma
             .get(h.flags_offset as usize..)
             .ok_or(FormatError("truncated PB3 JBP1 alpha runs"))?;
         apply_jbp1_alpha(stream, &mut pixels, width, height)?;
+        RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
+    } else {
+        RgbaImage::new_opaque(u32::from(h.width), u32::from(h.height), pixels)
     }
-    RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
 }
 
 /// Applies JBP1 run-length coded alpha (`0x00`/`0xff` followed by count byte) into RGBA pixels.
@@ -817,7 +938,11 @@ pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, Form
             .collect::<Result<Vec<_>, FormatError>>()?
     };
     let pixels = interleave(&planes, count);
-    RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
+    if h.bpp == 24 {
+        RgbaImage::new_opaque(u32::from(h.width), u32::from(h.height), pixels)
+    } else {
+        RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
+    }
 }
 
 /// Channel depth for deterministic PB3B type-1 encoding.
@@ -1008,6 +1133,37 @@ mod interleave_tests {
                 expected_alpha,
                 "alpha mismatch at count={count}"
             );
+        }
+    }
+
+    #[test]
+    fn prefix_sum_u8_simd_matches_scalar() {
+        for len in 0..=200usize {
+            let input: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(73).wrapping_add(19))
+                .collect();
+            let mut expected = input.clone();
+            let mut acc = 0u8;
+            for v in &mut expected {
+                acc = acc.wrapping_add(*v);
+                *v = acc;
+            }
+            let mut actual = input.clone();
+            prefix_sum_u8(&mut actual);
+            assert_eq!(actual, expected, "prefix_sum_u8 mismatch at len={len}");
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut sse2 = input;
+                // SAFETY: SSE2 is baseline on x86-64.
+                #[allow(unsafe_code)]
+                let (done, mut carry) = unsafe { prefix_sum_u8_sse2(&mut sse2) };
+                for v in &mut sse2[done..] {
+                    carry = carry.wrapping_add(*v);
+                    *v = carry;
+                }
+                assert_eq!(sse2, expected, "prefix_sum_u8_sse2 mismatch at len={len}");
+            }
         }
     }
 }

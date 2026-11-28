@@ -167,18 +167,20 @@ pub(crate) fn encode_with_layout(
     if text_v1_scene_v1 && draw.depth_bias != 0 {
         return Err(FormatError("draw v3 has no depth bias field"));
     }
-    let mut out = if legacy {
-        1u16
-    } else if text_v1_scene_v1 {
-        3u16
-    } else {
-        4u16
-    }
-    .to_le_bytes()
-    .to_vec();
-    out.extend(0u16.to_le_bytes());
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(
+        &if legacy {
+            1u16
+        } else if text_v1_scene_v1 {
+            3u16
+        } else {
+            4u16
+        }
+        .to_le_bytes(),
+    );
+    out.extend_from_slice(&0u16.to_le_bytes());
     for word in draw.words {
-        out.extend(word.to_le_bytes());
+        out.extend_from_slice(&word.to_le_bytes());
     }
     for word in [
         draw.texture_mode,

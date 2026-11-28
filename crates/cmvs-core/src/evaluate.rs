@@ -23,8 +23,6 @@ enum Undo {
     Bit(u32, Option<bool>),
     String(u32, Option<Vec<u8>>),
     Buffer(Vec<u8>),
-    Result(Option<u32>),
-    Condition(Option<bool>),
     Float(u32, Option<u32>),
     SystemInteger(usize, Option<u32>),
     SystemFloat(usize, Option<u32>),
@@ -32,14 +30,48 @@ enum Undo {
     Data(usize, [u8; 4]),
 }
 
+/// Snapshot of the three evaluator tail fields (`int[4096]`, `result`, `condition`),
+/// captured at most once per transaction so ordinary expressions do not push `Undo`
+/// entries. These three fields are never pushed to `Journal::entries`, keeping the two
+/// undo domains strictly disjoint.
+#[derive(Debug, Clone, Copy)]
+struct TailSnapshot {
+    int_4096: Option<i32>,
+    result: Option<u32>,
+    condition: Option<bool>,
+}
+
 /// Previous values recorded before each write, so a failed evaluation is undone
 /// without cloning the whole State.
 #[derive(Debug, Default)]
-pub(crate) struct Journal(Vec<Undo>);
+pub(crate) struct Journal {
+    entries: Vec<Undo>,
+    saved_tail: Option<TailSnapshot>,
+}
 
 impl Journal {
+    #[inline(always)]
+    fn save_tail_once(&mut self, state: &State) {
+        if self.saved_tail.is_none() {
+            self.saved_tail = Some(TailSnapshot {
+                int_4096: state.integers.get(4096),
+                result: state.result,
+                condition: state.condition,
+            });
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn clear(&mut self, scratch: &mut EvalScratch) {
-        for undo in self.0.drain(..) {
+        self.saved_tail = None;
+        if !self.entries.is_empty() {
+            self.clear_entries(scratch);
+        }
+    }
+
+    #[inline(never)]
+    fn clear_entries(&mut self, scratch: &mut EvalScratch) {
+        for undo in self.entries.drain(..) {
             if let Undo::Buffer(buf) = undo {
                 scratch.put_string_buffer(buf);
             }
@@ -372,7 +404,7 @@ impl Env<'_, '_> {
     fn store_data(&mut self, offset: usize, value: i32, journal: &mut Journal) {
         let data = self.data.as_deref_mut().expect("checked data");
         let old = data[offset..offset + 4].try_into().expect("checked word");
-        journal.0.push(Undo::Data(offset, old));
+        journal.entries.push(Undo::Data(offset, old));
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     /// Tags 0x103/0x129 address base-raw (arguments); 0x108/0x12c address base+raw (locals).
@@ -404,7 +436,7 @@ impl Env<'_, '_> {
             .stack
             .write_u32_at(offset, value)
             .map_err(|e| error(pc, op, e.0))?;
-        journal.0.push(Undo::Stack(offset, old));
+        journal.entries.push(Undo::Stack(offset, old));
         Ok(())
     }
 }
@@ -568,10 +600,10 @@ impl State {
     }
     pub(crate) fn set_string_buffer_journaled(&mut self, bytes: Vec<u8>, journal: &mut Journal) {
         let old = std::mem::replace(&mut self.string_buffer, bytes);
-        journal.0.push(Undo::Buffer(old));
+        journal.entries.push(Undo::Buffer(old));
     }
     pub(crate) fn set_result_journaled(&mut self, value: Option<u32>, journal: &mut Journal) {
-        journal.0.push(Undo::Result(self.result));
+        journal.save_tail_once(self);
         self.result = value;
     }
     pub(crate) fn set_string_journaled(
@@ -589,7 +621,7 @@ impl State {
             self.strings.resize_with(idx + 1, || None);
         }
         let old = self.strings[idx].replace(bytes.to_vec());
-        journal.0.push(Undo::String(index, old));
+        journal.entries.push(Undo::String(index, old));
         Ok(())
     }
     fn set_integer_journaled(
@@ -601,8 +633,13 @@ impl State {
         if index >= self.integer_limit {
             return Err("integer variable outside research limit");
         }
+        if index == 4096 {
+            journal.save_tail_once(self);
+            self.integers.set(4096, value);
+            return Ok(());
+        }
         let old = self.integers.set(index, value);
-        journal.0.push(Undo::Integer(index, old));
+        journal.entries.push(Undo::Integer(index, old));
         Ok(())
     }
     fn set_bit_journaled(
@@ -615,7 +652,7 @@ impl State {
             return Err("bit variable outside research limit");
         }
         let old = self.bits.set(index, value);
-        journal.0.push(Undo::Bit(index, old));
+        journal.entries.push(Undo::Bit(index, old));
         Ok(())
     }
     fn set_float_journaled(
@@ -628,7 +665,7 @@ impl State {
             return Err("float variable outside research limit");
         }
         let old = self.floats.set(index, bits);
-        journal.0.push(Undo::Float(index, old));
+        journal.entries.push(Undo::Float(index, old));
         Ok(())
     }
     /// Restores every journaled write in reverse order; stack words need the same stack.
@@ -638,7 +675,7 @@ impl State {
         mut stack: Option<&mut ParameterStack>,
         mut data: Option<&mut [u8]>,
     ) {
-        for undo in journal.0.drain(..).rev() {
+        for undo in journal.entries.drain(..).rev() {
             match undo {
                 Undo::Integer(index, old) => self.integers.restore(index, old),
                 Undo::Bit(index, old) => self.bits.restore(index, old),
@@ -659,9 +696,14 @@ impl State {
                         .copy_from_slice(&old)
                 }
                 Undo::Buffer(old) => self.string_buffer = old,
-                Undo::Result(old) => self.result = old,
-                Undo::Condition(old) => self.condition = old,
             }
+        }
+        if let Some(tail) = journal.saved_tail.take() {
+            if 4096 < self.integer_limit {
+                self.integers.restore(4096, tail.int_4096);
+            }
+            self.result = tail.result;
+            self.condition = tail.condition;
         }
     }
     pub fn set_string(&mut self, index: u32, bytes: &[u8]) -> Result<(), &'static str> {
@@ -803,6 +845,7 @@ impl State {
         }
         .map_err(|why| error(pc, op, why))
     }
+    #[inline(always)]
     fn finish_integer_eval(
         &mut self,
         expr: &Expression,
@@ -810,10 +853,16 @@ impl State {
         journal: &mut Journal,
     ) -> Result<i32, DecodeError> {
         // The original integer evaluator writes its result to global integer 4096.
-        self.set_integer_journaled(4096, value, journal)
-            .map_err(|why| error(expr.pc, expr.kind, why))?;
-        self.set_result_journaled(Some(value as u32), journal);
-        journal.0.push(Undo::Condition(self.condition));
+        if 4096 >= self.integer_limit {
+            return Err(error(
+                expr.pc,
+                expr.kind,
+                "integer variable outside research limit",
+            ));
+        }
+        journal.save_tail_once(self);
+        self.integers.set(4096, value);
+        self.result = Some(value as u32);
         self.condition = Some(value != 0);
         Ok(value)
     }
@@ -1102,13 +1151,15 @@ impl State {
                 match index {
                     0..=6 => {
                         let slot = &mut self.system_integers[index as usize];
-                        journal.0.push(Undo::SystemInteger(index as usize, *slot));
+                        journal
+                            .entries
+                            .push(Undo::SystemInteger(index as usize, *slot));
                         *slot = Some(truncate(value) as u32);
                     }
                     7..=10 => {
                         let index = (index - 7) as usize;
                         let slot = &mut self.system_float_bits[index];
-                        journal.0.push(Undo::SystemFloat(index, *slot));
+                        journal.entries.push(Undo::SystemFloat(index, *slot));
                         *slot = Some(value.to_bits());
                     }
                     _ => {}
@@ -1247,8 +1298,8 @@ impl State {
             ));
         };
         let value = self.read_float(top, env, expr.pc, expr.kind)?;
-        self.set_result_journaled(Some(value.to_bits()), journal);
-        journal.0.push(Undo::Condition(self.condition));
+        journal.save_tail_once(self);
+        self.result = Some(value.to_bits());
         self.condition = Some(value != 0.0);
         Ok(value)
     }
@@ -1678,5 +1729,137 @@ mod tests {
             666
         );
         assert_eq!(i32::from_le_bytes(data[40..44].try_into().unwrap()), 666);
+    }
+
+    #[test]
+    fn journal_tail_snapshot_rolls_back_mixed_writes_and_nested_evals() {
+        let mut state = State::default();
+        state.set_integer(10, 7).unwrap();
+        state.set_integer(4096, 111).unwrap();
+        let mut journal = Journal::default();
+        let mut scratch = EvalScratch::default();
+        let mut env = Env {
+            labels: &[],
+            frame: None,
+            data: None,
+        };
+
+        let mk_expr = |pc, terms| Expression {
+            pc,
+            end: pc,
+            kind: 0x200,
+            terms,
+        };
+
+        // Pre-transaction tail state.
+        let initial_expr = mk_expr(
+            0,
+            vec![Term::Scalar {
+                pc: 0,
+                tag: 0x100,
+                raw: 111,
+            }],
+        );
+        assert_eq!(
+            state
+                .evaluate_in(&initial_expr, &mut env, &mut scratch, &mut journal)
+                .unwrap(),
+            111
+        );
+        journal.clear(&mut scratch);
+        assert_eq!(state.integer(4096), Some(111));
+        assert_eq!(state.result, Some(111));
+        assert_eq!(state.condition, Some(true));
+
+        // Transaction mixing set_result_journaled, ordinary integer write, explicit int[4096]
+        // write, and an expression that subsequently fails on an unknown variable read.
+        state.set_result_journaled(Some(999), &mut journal);
+        let assign_10 = mk_expr(
+            10,
+            vec![
+                Term::Nested {
+                    pc: 10,
+                    tag: 0x101,
+                    expression: Box::new(mk_expr(
+                        10,
+                        vec![Term::Scalar {
+                            pc: 10,
+                            tag: 0x100,
+                            raw: 10,
+                        }],
+                    )),
+                },
+                Term::Scalar {
+                    pc: 12,
+                    tag: 0x100,
+                    raw: 42,
+                },
+                Term::Operator {
+                    pc: 14,
+                    opcode: 0x170,
+                },
+            ],
+        );
+        assert_eq!(
+            state
+                .evaluate_in(&assign_10, &mut env, &mut scratch, &mut journal)
+                .unwrap(),
+            42
+        );
+        let assign_4096_then_fail = mk_expr(
+            20,
+            vec![
+                Term::Nested {
+                    pc: 20,
+                    tag: 0x101,
+                    expression: Box::new(mk_expr(
+                        20,
+                        vec![Term::Scalar {
+                            pc: 20,
+                            tag: 0x100,
+                            raw: 4096,
+                        }],
+                    )),
+                },
+                Term::Scalar {
+                    pc: 22,
+                    tag: 0x100,
+                    raw: 0,
+                },
+                Term::Operator {
+                    pc: 24,
+                    opcode: 0x170,
+                },
+                // Read unknown integer 11 -> forces rollback.
+                Term::Nested {
+                    pc: 26,
+                    tag: 0x101,
+                    expression: Box::new(mk_expr(
+                        26,
+                        vec![Term::Scalar {
+                            pc: 26,
+                            tag: 0x100,
+                            raw: 11,
+                        }],
+                    )),
+                },
+                Term::Operator {
+                    pc: 28,
+                    opcode: 0x163,
+                },
+            ],
+        );
+        assert!(
+            state
+                .evaluate_in(&assign_4096_then_fail, &mut env, &mut scratch, &mut journal)
+                .is_err()
+        );
+        state.rollback(&mut journal, None, None);
+
+        // Every mutated slot and all three tail fields must revert to pre-transaction values.
+        assert_eq!(state.integer(10), Some(7));
+        assert_eq!(state.integer(4096), Some(111));
+        assert_eq!(state.result, Some(111));
+        assert_eq!(state.condition, Some(true));
     }
 }

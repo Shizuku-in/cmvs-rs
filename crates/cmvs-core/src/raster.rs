@@ -111,6 +111,34 @@ impl RgbaImage {
     /// # Ok::<(), cmvs_core::FormatError>(())
     /// ```
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, FormatError> {
+        Self::new_with_opaque(width, height, pixels, OnceLock::new())
+    }
+    /// Creates an image known to have `alpha == 255` on every pixel, skipping the lazy
+    /// opacity scan on first [`Self::is_opaque`] query.
+    pub(crate) fn new_opaque(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, FormatError> {
+        let opaque = OnceLock::new();
+        let _ = opaque.set(true);
+        let image = Self::new_with_opaque(width, height, pixels, opaque)?;
+        debug_assert!(
+            image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+        Ok(image)
+    }
+    fn new_with_opaque(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        opaque: OnceLock<bool>,
+    ) -> Result<Self, FormatError> {
         let size = (u64::from(width) * u64::from(height))
             .checked_mul(4)
             .ok_or(FormatError("RGBA image byte size overflow"))?;
@@ -123,7 +151,7 @@ impl RgbaImage {
             data: Arc::new(ImageData {
                 pixels,
                 content_digest: OnceLock::new(),
-                opaque: OnceLock::new(),
+                opaque,
             }),
             frame: None,
         })
@@ -137,8 +165,10 @@ impl RgbaImage {
     pub fn pixels(&self) -> &[u8] {
         &self.data.pixels
     }
+    /// Returns whether every pixel has `alpha == 255`.
+    ///
     /// Shared immutable pixels need at most one alpha scan, including across clones.
-    pub(crate) fn is_opaque(&self) -> bool {
+    pub fn is_opaque(&self) -> bool {
         *self
             .data
             .opaque

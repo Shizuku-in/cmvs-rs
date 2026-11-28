@@ -351,9 +351,7 @@ fn validate_child_slots_without_button_lists<'a>(
 
 impl Runtime {
     pub(super) fn system_save_identifier(&self) -> Option<u32> {
-        self.gate
-            .profile()
-            .css1_game_id(self.bootstrap.settings().get(&0x201d).copied())
+        self.system_save_id
     }
     fn validate_build_snapshot(
         &self,
@@ -1039,6 +1037,7 @@ impl Runtime {
             cvns_scene,
         );
         self.messages.restore_cvns(texts, cvns_msg_host);
+        self.sync_message_settings();
         self.audio.restore_cvns(audio);
         Ok(title)
     }

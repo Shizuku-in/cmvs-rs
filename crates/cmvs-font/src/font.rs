@@ -14,6 +14,7 @@ use cmvs_core::{
     render::scene::{SceneHost, SceneObject},
 };
 use std::{
+    collections::HashMap,
     error::Error,
     fs::File,
     hash::{Hash, Hasher},
@@ -261,13 +262,138 @@ fn em_baseline(font: &FontVec, size: u32) -> Result<f32, &'static str> {
     em_baseline_f32(font, size as f32)
 }
 
-struct PreviewMetrics(Arc<Mutex<FontLibrary>>, TextEncoding);
+const METRICS_CACHE_CAP: usize = 4096;
+const METRICS_FACE_CAP: usize = 16;
+
+struct FaceMetricsCache {
+    face: Box<[u8]>,
+    /// `(code, size)` -> `(Option<advance_width>, Option<ink_width>)`
+    glyphs: HashMap<(u16, u8), (Option<u32>, Option<u32>)>,
+}
+
+#[derive(Default)]
+struct MetricsCache {
+    generation: u64,
+    total_entries: usize,
+    faces: Vec<FaceMetricsCache>,
+}
+
+impl MetricsCache {
+    /// Advances cache generation monotonically; returns `false` if `generation` is stale.
+    fn sync(&mut self, generation: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.total_entries = 0;
+            self.faces.clear();
+        }
+        true
+    }
+
+    fn get(&self, face: &[u8], code: u16, size: u8) -> Option<(Option<u32>, Option<u32>)> {
+        self.faces
+            .iter()
+            .find(|entry| entry.face.as_ref() == face)
+            .and_then(|entry| entry.glyphs.get(&(code, size)).copied())
+    }
+
+    fn insert(&mut self, face: &[u8], code: u16, size: u8, advance: Option<u32>, ink: Option<u32>) {
+        if self.total_entries >= METRICS_CACHE_CAP {
+            self.total_entries = 0;
+            self.faces.clear();
+        }
+        let bucket = if let Some(idx) = self.faces.iter().position(|e| e.face.as_ref() == face) {
+            &mut self.faces[idx]
+        } else {
+            if self.faces.len() >= METRICS_FACE_CAP {
+                self.total_entries = 0;
+                self.faces.clear();
+            }
+            self.faces.push(FaceMetricsCache {
+                face: Box::from(face),
+                glyphs: HashMap::new(),
+            });
+            self.faces.last_mut().expect("pushed face bucket")
+        };
+        let entry = bucket.glyphs.entry((code, size)).or_insert_with(|| {
+            self.total_entries += 1;
+            (None, None)
+        });
+        if let Some(v) = advance {
+            entry.0 = Some(v);
+        }
+        if let Some(v) = ink {
+            entry.1 = Some(v);
+        }
+    }
+}
+
+struct PreviewMetrics {
+    library: Arc<Mutex<FontLibrary>>,
+    library_generation: Arc<AtomicU64>,
+    encoding: TextEncoding,
+    cache: Mutex<MetricsCache>,
+}
 impl PreviewMetrics {
-    fn font(&self, face: &[u8], ch: char) -> Result<Arc<FontVec>, &'static str> {
-        self.0
+    fn new(
+        library: Arc<Mutex<FontLibrary>>,
+        library_generation: Arc<AtomicU64>,
+        encoding: TextEncoding,
+    ) -> Self {
+        let generation = library_generation.load(Ordering::Acquire);
+        Self {
+            library,
+            library_generation,
+            encoding,
+            cache: Mutex::new(MetricsCache {
+                generation,
+                total_entries: 0,
+                faces: Vec::new(),
+            }),
+        }
+    }
+    fn font(&self, face: &[u8], ch: char) -> Result<(Arc<FontVec>, bool), &'static str> {
+        self.library
             .lock()
             .map_err(|_| "font library lock poisoned")
-            .map(|mut library| library.for_character(face, self.1, ch))
+            .map(|mut library| {
+                let (font, _, cacheable) = library.resolve_character(face, self.encoding, ch);
+                (font, cacheable)
+            })
+    }
+    fn cached_advance(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+        let mut cache = self.cache.lock().ok()?;
+        if !cache.sync(generation) {
+            return None;
+        }
+        cache.get(face, code, size).and_then(|(adv, _)| adv)
+    }
+    fn cached_ink(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+        let mut cache = self.cache.lock().ok()?;
+        if !cache.sync(generation) {
+            return None;
+        }
+        cache.get(face, code, size).and_then(|(_, ink)| ink)
+    }
+    fn store_metric(
+        &self,
+        face: &[u8],
+        code: u16,
+        size: u8,
+        generation: u64,
+        advance: Option<u32>,
+        ink: Option<u32>,
+    ) {
+        if let Ok(mut cache) = self.cache.lock() {
+            if self.library_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if cache.sync(generation) {
+                cache.insert(face, code, size, advance, ink);
+            }
+        }
     }
 }
 impl std::fmt::Debug for PreviewMetrics {
@@ -283,16 +409,16 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         // Missing mappings and names outside the game's character set still get
         // a readable label, without exposing a storage handle to the player.
         let name = self
-            .0
+            .library
             .lock()
             .ok()
-            .and_then(|mut library| library.family_name(face, self.1).ok());
+            .and_then(|mut library| library.family_name(face, self.encoding).ok());
         Some(
             name.and_then(|name| {
                 if name.chars().any(|ch| ch as u32 > 0xffff) {
                     return None;
                 }
-                let (bytes, _, bad) = codec(self.1).ok()?.encode(&name);
+                let (bytes, _, bad) = codec(self.encoding).ok()?.encode(&name);
                 (!bad).then(|| bytes.into_owned())
             })
             .unwrap_or_else(|| b"Selected font".to_vec()),
@@ -309,15 +435,24 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !(1..=128).contains(&size) {
             return Err("glyph size outside 1..128 preview range");
         }
-        let ch = character(self.1, code).map_err(|e| e.0)?;
-        let font = self.font(face, ch)?;
+        let generation = self.library_generation.load(Ordering::Acquire);
+        let size_key = size as u8;
+        if let Some(width) = self.cached_advance(face, code, size_key, generation) {
+            return Ok(width);
+        }
+        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let (font, cacheable) = self.font(face, ch)?;
         let advance = font
             .as_scaled(em_scale(&font, size)?)
             .h_advance(font.glyph_id(ch));
         if !advance.is_finite() || advance < 0.0 || advance > u16::MAX as f32 {
             return Err("invalid proportional font advance");
         }
-        Ok(advance.round() as u32)
+        let width = advance.round() as u32;
+        if cacheable {
+            self.store_metric(face, code, size_key, generation, Some(width), None);
+        }
+        Ok(width)
     }
     fn styled_ink_width(
         &self,
@@ -337,13 +472,21 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !(1..=128).contains(&size) {
             return Err("glyph size outside 1..128 preview range");
         }
-        let ch = character(self.1, code).map_err(|e| e.0)?;
-        let font = self.font(face, ch)?;
+        let generation = self.library_generation.load(Ordering::Acquire);
+        let size_key = size as u8;
+        if let Some(width) = self.cached_ink(face, code, size_key, generation) {
+            return Ok(width);
+        }
+        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let (font, cacheable) = self.font(face, ch)?;
         let id = font.glyph_id(ch);
         let scale = em_scale(&font, size)?;
         let Some(outline) = font.outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0)))
         else {
             return if ch.is_whitespace() {
+                if cacheable {
+                    self.store_metric(face, code, size_key, generation, None, Some(0));
+                }
                 Ok(0)
             } else {
                 Err("selected font lacks a supported outline")
@@ -353,11 +496,15 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !bounds.min.x.is_finite() || !bounds.max.x.is_finite() {
             return Err("nonfinite font metrics");
         }
-        Ok(if bounds.max.x > bounds.min.x {
+        let width = if bounds.max.x > bounds.min.x {
             bounds.max.x.clamp(0.0, size as f32) as u32
         } else {
             0
-        })
+        };
+        if cacheable {
+            self.store_metric(face, code, size_key, generation, None, Some(width));
+        }
+        Ok(width)
     }
 }
 
@@ -777,7 +924,7 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .add_fallback(Arc::new(font));
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
     /// Cache entry and byte limits scaled to the current rasterization density.
@@ -816,7 +963,7 @@ impl FontRenderer {
     /// discards cached glyph images; existing metrics retain their encoding.
     pub fn with_text_encoding(mut self, encoding: TextEncoding) -> Self {
         self.encoding = encoding;
-        self.cached_generation = self.library_generation.load(Ordering::Relaxed);
+        self.cached_generation = self.library_generation.load(Ordering::Acquire);
         let (cap, bytes) = Self::cache_limits(self.raster_scale);
         self.cache = GlyphCache::with_limits(cap, bytes);
         self.scene_cache = None;
@@ -842,7 +989,7 @@ impl FontRenderer {
         self.raster_scale
     }
     fn sync_library_generation(&mut self) {
-        let generation = self.library_generation.load(Ordering::Relaxed);
+        let generation = self.library_generation.load(Ordering::Acquire);
         if self.cached_generation != generation {
             self.cached_generation = generation;
             let (cap, bytes) = Self::cache_limits(self.raster_scale);
@@ -853,7 +1000,11 @@ impl FontRenderer {
     /// Matches this renderer's fonts; OpenType ink bounds replace GDI's
     /// device metrics. Whitespace deterministically has zero ink extent.
     pub fn metrics(&self) -> Box<dyn cmvs_core::render::message::GlyphMetrics> {
-        Box::new(PreviewMetrics(Arc::clone(&self.library), self.encoding))
+        Box::new(PreviewMetrics::new(
+            Arc::clone(&self.library),
+            Arc::clone(&self.library_generation),
+            self.encoding,
+        ))
     }
     /// Whether a face in the game encoding resolves to a font (startup check).
     pub fn has_face(&self, face: &[u8]) -> bool {
@@ -866,7 +1017,7 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .set_user_directory(directory);
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
     pub fn family_name(&self, face: &[u8]) -> Result<String, FormatError> {
@@ -887,7 +1038,7 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .bind_face_reference(key, name, source);
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
     pub fn select_unicode_face(&self, name: &str) -> Result<Vec<u8>, FormatError> {
@@ -897,7 +1048,7 @@ impl FontRenderer {
             .map_err(|_| FormatError("font library lock poisoned"))?;
         let face = library.register_unicode(name)?;
         library.face(&face, self.encoding)?;
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(face)
     }
     pub fn import_font(
@@ -940,7 +1091,7 @@ impl FontRenderer {
         } else {
             key
         };
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(out)
     }
     fn glyph(
@@ -1219,7 +1370,7 @@ impl FontRenderer {
         let effective_scale = if is_cvns { 1.0f32 } else { self.raster_scale };
         (
             self.encoding,
-            self.library_generation.load(Ordering::Relaxed),
+            self.library_generation.load(Ordering::Acquire),
             effective_scale.to_bits(),
             is_cvns,
             messages.screen_size(),
@@ -1365,7 +1516,11 @@ mod tests {
         drop(library);
         let library = shared;
         use cmvs_core::render::message::GlyphMetrics;
-        let metrics = PreviewMetrics(library.clone(), TextEncoding::Gbk);
+        let metrics = PreviewMetrics::new(
+            library.clone(),
+            Arc::clone(&default.library_generation),
+            TextEncoding::Gbk,
+        );
         assert_eq!(
             metrics.display_face_name(&handle).unwrap(),
             b"Noto Sans CJK JP"
@@ -1379,7 +1534,11 @@ mod tests {
             b"Selected font"
         );
         assert!(metrics.display_face_name(b"SimHei").is_none());
-        let utf8 = PreviewMetrics(library, TextEncoding::Utf8);
+        let utf8 = PreviewMetrics::new(
+            library,
+            Arc::clone(&default.library_generation),
+            TextEncoding::Utf8,
+        );
         assert_eq!(utf8.display_face_name(&chinese).unwrap(), "黑体".as_bytes());
     }
 

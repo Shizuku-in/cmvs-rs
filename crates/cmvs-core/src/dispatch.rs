@@ -172,6 +172,10 @@ impl Entry {
         self.capability.uses_bootstrap()
     }
 
+    pub(crate) fn uses_settings(&self) -> bool {
+        self.capability.uses_settings()
+    }
+
     pub(crate) fn uses_input(&self) -> bool {
         self.capability.uses_input()
     }

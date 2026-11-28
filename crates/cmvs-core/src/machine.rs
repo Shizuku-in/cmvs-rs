@@ -15,7 +15,7 @@ use crate::{
     vm::{ParameterStack, StringRef, SystemResult},
     vm_core::frame_offset,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 /// Conversion into a shared [`Script`] handle for [`Machine`] and [`crate::runtime::Runtime`].
 pub trait IntoSharedScript {
@@ -176,7 +176,7 @@ pub enum Step {
 /// gating are the caller's responsibility at this layer.
 pub struct Machine {
     text_encoding: crate::TextEncoding,
-    images: BTreeMap<u8, Image>,
+    images: [Option<Image>; 4],
     slot: u8,
     pc: usize,
     pc_hint: usize,
@@ -232,7 +232,7 @@ impl Machine {
         let image = Image::prepare(script.into_shared_script(), b"entry.ps3".to_vec(), entry)?;
         Ok(Self {
             text_encoding: encoding,
-            images: BTreeMap::from([(0, image)]),
+            images: [Some(image), None, None, None],
             slot: 0,
             pc: entry as usize,
             pc_hint: 0,
@@ -253,7 +253,9 @@ impl Machine {
         self.pc
     }
     fn image(&self) -> &Image {
-        &self.images[&self.slot]
+        self.images[usize::from(self.slot)]
+            .as_ref()
+            .expect("active image")
     }
     pub fn current_slot(&self) -> u8 {
         self.slot
@@ -262,20 +264,28 @@ impl Machine {
         &self.image().name
     }
     pub fn set_current_name(&mut self, name: Vec<u8>) {
-        self.images.get_mut(&self.slot).expect("active image").name = name;
+        self.images[usize::from(self.slot)]
+            .as_mut()
+            .expect("active image")
+            .name = name;
     }
     pub fn loaded_script(&self, slot: u8) -> Option<&Script> {
-        self.images.get(&slot).map(|i| i.script.as_ref())
+        self.images
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .map(|i| i.script.as_ref())
     }
     pub(crate) fn instructions(&self) -> impl Iterator<Item = &Instruction> {
         self.images
-            .values()
+            .iter()
+            .flatten()
             .flat_map(|image| image.instructions.iter())
     }
     pub fn loaded_names(&self) -> Vec<(u8, &[u8])> {
         self.images
             .iter()
-            .map(|(slot, i)| (*slot, i.name.as_slice()))
+            .enumerate()
+            .filter_map(|(slot, i)| i.as_ref().map(|i| (slot as u8, i.name.as_slice())))
             .collect()
     }
     /// VM domain of the engine snapshot 0x140069270: records 0x102..0x108, 0x112..0x115,
@@ -286,17 +296,19 @@ impl Machine {
         if self.frames.len() > MAX_CALL_DEPTH {
             return Err("call depth exceeds the frame table");
         }
-        let main = self.images.get(&0).ok_or("no main script image")?;
+        let main = self.images[0].as_ref().ok_or("no main script image")?;
         let mut names: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
         let mut sizes = [0u32; 4];
-        for (slot, image) in &self.images {
-            names[usize::from(*slot)] = image.name.clone();
-            let data = if *slot == 0 { &main.data } else { &image.data };
-            sizes[usize::from(*slot)] = image
+        for (slot, image) in self.images.iter().enumerate() {
+            let Some(image) = image else {
+                continue;
+            };
+            names[slot] = image.name.clone();
+            let data = if slot == 0 { &main.data } else { &image.data };
+            sizes[slot] = image
                 .script
-                .memory_image(data)
+                .memory_image_len(data)
                 .map_err(|e| e.0)?
-                .len()
                 .try_into()
                 .map_err(|_| "script image exceeds 4 GiB")?;
         }
@@ -348,15 +360,15 @@ impl Machine {
         script
             .apply_snapshot_data(&image.main_data)
             .map_err(|e| e.0)?;
-        for slot in 1..4u8 {
-            let loaded = self.images.get(&slot).map(|i| i.name.as_slice());
-            let saved = &image.script_names[usize::from(slot)];
+        for slot in 1..4usize {
+            let loaded = self.images[slot].as_ref().map(|i| i.name.as_slice());
+            let saved = &image.script_names[slot];
             if loaded.unwrap_or_default() != saved.as_slice() {
                 return Err("saved common script differs from the loaded one");
             }
         }
         if image.active_slot > 3
-            || (image.active_slot != 0 && !self.images.contains_key(&(image.active_slot as u8)))
+            || (image.active_slot != 0 && self.images[image.active_slot as usize].is_none())
         {
             return Err("saved active script slot is not loaded");
         }
@@ -416,7 +428,7 @@ impl Machine {
     }
 
     pub(crate) fn install_restore(&mut self, restored: RestoredVm) {
-        self.images.insert(0, restored.main);
+        self.images[0] = Some(restored.main);
         self.slot = restored.slot;
         self.pc = restored.pc;
         self.pc_hint = 0;
@@ -477,7 +489,8 @@ impl Machine {
 
     pub fn is_boundary(&self, slot: u8, pc: usize) -> bool {
         self.images
-            .get(&slot)
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
             .is_some_and(|image| image.instruction_index(pc).is_some())
     }
     pub fn state(&self) -> &State {
@@ -799,7 +812,9 @@ impl Machine {
         if let Some((pc, command)) = self.pending {
             return Ok(Step::System { pc, command });
         }
-        let image = self.images.get_mut(&self.slot).expect("active image");
+        let image = self.images[usize::from(self.slot)]
+            .as_mut()
+            .expect("active image");
         let index = image
             .instructions
             .get(self.pc_hint)
@@ -1010,7 +1025,7 @@ impl Machine {
         let entry = script.header().entry_pc as usize;
         let image = Image::prepare(script, name, entry as u32)?;
         let stack = self.transfer_stack(argument_bytes, 0x2081)?;
-        self.images.insert(slot, image);
+        self.images[usize::from(slot)] = Some(image);
         self.stack = stack;
         self.cross_calls.push(self.slot);
         self.slot = slot;
@@ -1051,7 +1066,7 @@ impl Machine {
 
     pub(crate) fn replace_main(&mut self, prepared: PreparedMain) {
         let entry = prepared.0.script.header().entry_pc as usize;
-        self.images.insert(0, prepared.0);
+        self.images[0] = Some(prepared.0);
         self.slot = 0;
         self.pc = entry;
         self.pc_hint = 0;

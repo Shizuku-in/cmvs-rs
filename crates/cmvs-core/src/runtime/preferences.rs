@@ -21,6 +21,7 @@ impl Runtime {
         let settings = SettingsHost::from_ini(bytes);
         settings.check_font_face()?;
         self.settings = settings;
+        self.sync_message_settings();
         self.message_flags = MessageFlags::from_ini(bytes);
         self.save_menu.set_confirmations(
             profile_int(bytes, "SYSTEM_INFO", "DLG_LOAD", 0) != 0,

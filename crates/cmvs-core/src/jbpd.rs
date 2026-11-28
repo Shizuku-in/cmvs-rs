@@ -384,15 +384,15 @@ unsafe fn idct_neon(block: &mut [i16; 64], rows: u8) {
 /// Reads past the end see zero bits and are reported by [`Bits::check`], which every
 /// caller runs before using what it read, so truncation fails where reading bit by bit would.
 ///
-/// The raw JBP stream is LSB-first per byte, while signed coefficients are MSB-first.
-/// Reversing each 64-bit word once on refill stores buffered bits MSB-first (next bit at
-/// bit 63), amortizing bit reversal across ~6–8 symbols so [`Self::signed_ready`] needs
-/// no lookup table or per-symbol reversal.
+/// Buffered bits stay in native LSB-first order (next bit at bit 0), so [`Self::ensure`]
+/// needs no bit-reversal on refill. Fused [`DcTable`] and [`AcTable`] lookups pre-decode
+/// coefficients and zero runs directly from LSB-first prefixes, confining MSB-first sign
+/// reversal to the rare slow path.
 pub(crate) struct Bits<'a> {
     data: &'a [u8],
     /// Next byte to load.
     next: usize,
-    /// Valid bits live in the top `count` bits (bit 63 is next); remaining lower bits are 0
+    /// Valid bits live in the low `count` bits (bit 0 is next); bits above `count` are 0
     /// or pre-loaded duplicates of `data[next]`.
     buffer: u64,
     /// Valid bits in `buffer`.
@@ -415,8 +415,8 @@ impl<'a> Bits<'a> {
         if self.count < min {
             if self.data.len().saturating_sub(self.next) >= 8 {
                 let bytes = &self.data[self.next..self.next + 8];
-                let word = u64::from_le_bytes(bytes.try_into().unwrap()).reverse_bits();
-                self.buffer |= word >> self.count;
+                let word = u64::from_le_bytes(bytes.try_into().unwrap());
+                self.buffer |= word << self.count;
                 // Bits of a partly counted byte are loaded again at the same position later.
                 let taken = (64 - self.count) >> 3;
                 self.next += taken as usize;
@@ -431,24 +431,19 @@ impl<'a> Bits<'a> {
     #[inline(never)]
     fn refill_tail(&mut self) {
         while self.count <= 56 {
-            let byte = self
-                .data
-                .get(self.next)
-                .copied()
-                .unwrap_or(0)
-                .reverse_bits();
-            self.buffer |= u64::from(byte) << (56 - self.count);
+            let byte = self.data.get(self.next).copied().unwrap_or(0);
+            self.buffer |= u64::from(byte) << self.count;
             self.next += 1;
             self.count += 8;
         }
     }
     #[inline(always)]
-    fn peek(&self) -> u64 {
+    pub(crate) fn peek(&self) -> u64 {
         self.buffer
     }
     #[inline(always)]
-    fn consume(&mut self, n: u32) {
-        self.buffer <<= n;
+    pub(crate) fn consume(&mut self, n: u32) {
+        self.buffer >>= n;
         self.count -= n;
     }
     #[inline(always)]
@@ -463,25 +458,24 @@ impl<'a> Bits<'a> {
             Ok(())
         }
     }
-    /// Zero-run selector assuming at least 17 bits are already buffered (e.g. immediately
-    /// after [`Huffman::symbol_ensured`]).
+    /// Zero-run selector assuming at least 17 bits are already buffered.
     #[inline(always)]
     pub(crate) fn run_selector_ready(&mut self) -> Option<usize> {
-        let ones = self.peek().leading_ones().min(16);
+        let ones = self.buffer.trailing_ones().min(16);
         self.consume(if ones == 16 { 16 } else { ones + 1 });
         (ones < 16).then_some(ones as usize)
     }
     /// Branchless `n`-bit signed JBP value (`1..=16`, or `0`) assuming at least `n` bits
-    /// are already buffered (e.g. immediately after [`Huffman::symbol_ensured`]).
+    /// are already buffered.
     #[inline(always)]
     pub(crate) fn signed_ready(&mut self, n: usize) -> i16 {
         if n == 0 {
             return 0;
         }
-        let top = self.buffer;
+        let rev = (self.buffer as u16).reverse_bits();
         self.consume(n as u32);
-        let v = (top >> (64 - n)) as i32;
-        let neg_mask = !(top as i64 >> 63) as i32;
+        let v = i32::from(rev >> (16 - n));
+        let neg_mask = !(i32::from(rev as i16) >> 15);
         (v - (((1 << n) - 1) & neg_mask)) as i16
     }
     #[cfg(test)]
@@ -491,60 +485,238 @@ impl<'a> Bits<'a> {
     }
 }
 
-const LOOKUP_BITS: u32 = 10;
-/// [`Tree`] decoding (from node 30, bit 0 to the first child) through a table of the next [`LOOKUP_BITS`] bits; longer codes walk
-/// the tree from the node the table reaches.
-pub(crate) struct Huffman {
-    children: [[u8; 2]; 31],
-    /// Leaf: symbol | length << 8. Otherwise the internal node after LOOKUP_BITS bits,
-    /// with bit 15 set.
-    table: Box<[u16; 1 << LOOKUP_BITS]>,
+#[inline(always)]
+fn jbp_signed_from_lsb(raw_lsb: usize, width: u32) -> i16 {
+    let raw_msb = (raw_lsb as u32).reverse_bits() >> (32 - width);
+    let half = 1u32 << (width - 1);
+    if raw_msb < half {
+        (raw_msb as i32 - (1i32 << width) + 1) as i16
+    } else {
+        raw_msb as i16
+    }
 }
-impl Huffman {
+
+fn compact_children(tree: &Tree) -> [[u8; 2]; 31] {
+    let mut children = [[0u8; 2]; 31];
+    for (dst, src) in children.iter_mut().zip(&tree.children) {
+        *dst = [src[0] as u8, src[1] as u8];
+    }
+    children
+}
+
+const DC_BITS: u32 = 10;
+const DC_MASK: u64 = (1u64 << DC_BITS) - 1;
+
+/// Fused DC Huffman + signed-value lookup table indexed by the next [`DC_BITS`] LSB-first bits.
+///
+/// Entry encoding (`i32`):
+/// - `entry & 0x40 == 0`: fused — consume `entry & 0x3f` bits; diff is `(entry >> 16) as i16`.
+/// - `entry & 0x40 != 0`: slow — consume `entry & 0x3f` bits; `(entry >> 8) & 0xff` is either
+///   a leaf symbol `1..=15` needing [`Bits::signed_ready`] or an internal node `16..=30`.
+pub(crate) struct DcTable {
+    children: [[u8; 2]; 31],
+    table: Box<[i32; 1 << DC_BITS]>,
+}
+impl DcTable {
     pub(crate) fn new(tree: Tree) -> Self {
-        let mut table = Box::new([0u16; 1 << LOOKUP_BITS]);
-        for (index, entry) in table.iter_mut().enumerate() {
-            let mut node = 30usize;
-            let mut depth = 0u32;
-            while node >= 16 && depth < LOOKUP_BITS {
-                node = tree.children[node][(index >> (LOOKUP_BITS - 1 - depth)) & 1];
-                depth += 1;
-            }
-            *entry = if node < 16 {
-                node as u16 | (depth as u16) << 8
+        fn fill(
+            tree: &Tree,
+            node: usize,
+            depth: u32,
+            lsb_code: usize,
+            table: &mut [i32; 1 << DC_BITS],
+        ) {
+            if node < 16 {
+                let rem = DC_BITS - depth;
+                let symbol = node as u32;
+                if symbol == 0 {
+                    let entry = depth as i32;
+                    for suffix in 0..(1usize << rem) {
+                        table[lsb_code | (suffix << depth)] = entry;
+                    }
+                } else if depth + symbol <= DC_BITS {
+                    let mask = (1usize << symbol) - 1;
+                    let total_bits = (depth + symbol) as i32;
+                    for suffix in 0..(1usize << rem) {
+                        let diff = jbp_signed_from_lsb(suffix & mask, symbol);
+                        table[lsb_code | (suffix << depth)] = (i32::from(diff) << 16) | total_bits;
+                    }
+                } else {
+                    let entry = 0x40 | (depth as i32) | ((node as i32) << 8);
+                    for suffix in 0..(1usize << rem) {
+                        table[lsb_code | (suffix << depth)] = entry;
+                    }
+                }
+            } else if depth == DC_BITS {
+                table[lsb_code] = 0x40 | (DC_BITS as i32) | ((node as i32) << 8);
             } else {
-                node as u16 | 0x8000
-            };
+                let [left, right] = tree.children[node];
+                fill(tree, left, depth + 1, lsb_code, table);
+                fill(tree, right, depth + 1, lsb_code | (1usize << depth), table);
+            }
         }
-        let mut children = [[0u8; 2]; 31];
-        for (dst, src) in children.iter_mut().zip(&tree.children) {
-            *dst = [src[0] as u8, src[1] as u8];
+        let mut table: Box<[i32; 1 << DC_BITS]> = vec![0i32; 1 << DC_BITS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("DC table length");
+        fill(&tree, 30, 0, 0, &mut table);
+        Self {
+            children: compact_children(&tree),
+            table,
         }
-        Self { children, table }
     }
-    /// Decodes one symbol after ensuring at least 32 bits are buffered. Because a 16-leaf
-    /// Huffman code is at most 15 bits long, at least 17 bits remain buffered upon return —
-    /// enough for a subsequent [`Bits::signed_ready`] or [`Bits::run_selector_ready`]
-    /// without a second refill check.
+
     #[inline(always)]
-    pub(crate) fn symbol_ensured(&self, bits: &mut Bits<'_>) -> usize {
+    pub(crate) fn decode(&self, bits: &mut Bits<'_>) -> i16 {
         bits.ensure(32);
-        let entry = self.table[(bits.peek() >> (64 - LOOKUP_BITS)) as usize];
-        if entry & 0x8000 == 0 {
-            bits.consume(u32::from(entry >> 8));
-            return usize::from(entry & 255);
+        let entry = self.table[(bits.peek() & DC_MASK) as usize];
+        if entry & 0x40 == 0 {
+            bits.consume((entry & 0x3f) as u32);
+            (entry >> 16) as i16
+        } else {
+            self.decode_slow(bits, entry)
         }
-        self.walk_slow(bits, usize::from(entry & 0x7fff))
     }
+
     #[cold]
     #[inline(never)]
-    fn walk_slow(&self, bits: &mut Bits<'_>, mut node: usize) -> usize {
-        bits.consume(LOOKUP_BITS);
+    fn decode_slow(&self, bits: &mut Bits<'_>, entry: i32) -> i16 {
+        bits.consume((entry & 0x3f) as u32);
+        let mut node = ((entry >> 8) & 0xff) as usize;
         while node >= 16 {
-            node = usize::from(self.children[node][(bits.peek() >> 63) as usize]);
+            node = usize::from(self.children[node][(bits.peek() & 1) as usize]);
             bits.consume(1);
         }
-        node
+        bits.signed_ready(node)
+    }
+}
+
+const AC_BITS: u32 = 11;
+pub(crate) const AC_MASK: u64 = (1u64 << AC_BITS) - 1;
+pub(crate) const AC_TAG_MASK: i32 = 0xc0;
+pub(crate) const AC_TAG_COEFF: i32 = 0x00;
+pub(crate) const AC_TAG_RUN: i32 = 0x40;
+pub(crate) const AC_TAG_EOB: i32 = 0x80;
+const AC_TAG_SLOW: i32 = 0xc0;
+
+pub(crate) enum AcSlow {
+    Eob,
+    Run(usize),
+    Coeff(i16),
+    RunOutOfRange,
+}
+
+/// Fused AC Huffman + signed-coefficient / zero-run lookup table indexed by the next
+/// [`AC_BITS`] LSB-first bits.
+///
+/// Entry encoding (`i32`):
+/// - `tag == 0x00`: fused nonzero coefficient — consume `entry & 0x3f` bits; coeff is `(entry >> 16) as i16`.
+/// - `tag == 0x40`: fused zero run — consume `entry & 0x3f` bits; advance `pos` by `(entry >> 16) as usize`.
+/// - `tag == 0x80`: EOB — consume `entry & 0x3f` bits and terminate block.
+/// - `tag == 0xc0`: slow path handled by [`Self::decode_slow`].
+pub(crate) struct AcTable {
+    children: [[u8; 2]; 31],
+    runs: [u8; 16],
+    table: Box<[i32; 1 << AC_BITS]>,
+}
+impl AcTable {
+    pub(crate) fn new(tree: Tree, runs: [u8; 16]) -> Self {
+        fn fill(
+            tree: &Tree,
+            runs: &[u8; 16],
+            node: usize,
+            depth: u32,
+            lsb_code: usize,
+            table: &mut [i32; 1 << AC_BITS],
+        ) {
+            if node < 16 {
+                let rem = AC_BITS - depth;
+                if node == 15 {
+                    let entry = AC_TAG_EOB | (depth as i32);
+                    for suffix in 0..(1usize << rem) {
+                        table[lsb_code | (suffix << depth)] = entry;
+                    }
+                } else if node == 0 {
+                    let slow_entry = AC_TAG_SLOW | (depth as i32);
+                    for suffix in 0..(1usize << rem) {
+                        let ones = suffix.trailing_ones();
+                        let entry = if ones < rem {
+                            let advance = i32::from(runs[ones as usize]) + 1;
+                            let total_bits = (depth + ones + 1) as i32;
+                            (advance << 16) | AC_TAG_RUN | total_bits
+                        } else {
+                            slow_entry
+                        };
+                        table[lsb_code | (suffix << depth)] = entry;
+                    }
+                } else {
+                    let symbol = node as u32;
+                    if depth + symbol <= AC_BITS {
+                        let mask = (1usize << symbol) - 1;
+                        let total_bits = (depth + symbol) as i32;
+                        for suffix in 0..(1usize << rem) {
+                            let coeff = jbp_signed_from_lsb(suffix & mask, symbol);
+                            table[lsb_code | (suffix << depth)] =
+                                (i32::from(coeff) << 16) | AC_TAG_COEFF | total_bits;
+                        }
+                    } else {
+                        let entry = AC_TAG_SLOW | (depth as i32) | ((node as i32) << 8);
+                        for suffix in 0..(1usize << rem) {
+                            table[lsb_code | (suffix << depth)] = entry;
+                        }
+                    }
+                }
+            } else if depth == AC_BITS {
+                table[lsb_code] = AC_TAG_SLOW | (AC_BITS as i32) | ((node as i32) << 8);
+            } else {
+                let [left, right] = tree.children[node];
+                fill(tree, runs, left, depth + 1, lsb_code, table);
+                fill(
+                    tree,
+                    runs,
+                    right,
+                    depth + 1,
+                    lsb_code | (1usize << depth),
+                    table,
+                );
+            }
+        }
+        let mut table: Box<[i32; 1 << AC_BITS]> = vec![0i32; 1 << AC_BITS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("AC table length");
+        fill(&tree, &runs, 30, 0, 0, &mut table);
+        Self {
+            children: compact_children(&tree),
+            runs,
+            table,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn entry(&self, peek: u64) -> i32 {
+        self.table[(peek & AC_MASK) as usize]
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn decode_slow(&self, bits: &mut Bits<'_>, entry: i32) -> AcSlow {
+        bits.consume((entry & 0x3f) as u32);
+        let mut node = ((entry >> 8) & 0xff) as usize;
+        while node >= 16 {
+            node = usize::from(self.children[node][(bits.peek() & 1) as usize]);
+            bits.consume(1);
+        }
+        if node == 15 {
+            AcSlow::Eob
+        } else if node == 0 {
+            match bits.run_selector_ready() {
+                Some(run) => AcSlow::Run(usize::from(self.runs[run]) + 1),
+                None => AcSlow::RunOutOfRange,
+            }
+        } else {
+            AcSlow::Coeff(bits.signed_ready(node))
+        }
     }
 }
 
@@ -632,8 +804,7 @@ pub(crate) fn decode_masked_with(
 #[inline(always)]
 fn decode_ac_block(
     ac: &mut Bits<'_>,
-    ac_tree: &Huffman,
-    runs: &[u8],
+    ac_table: &AcTable,
     q: &[u8],
     block: &mut [i16; 64],
 ) -> Result<(u8, bool), FormatError> {
@@ -641,29 +812,56 @@ fn decode_ac_block(
     let mut dc_only = true;
     let mut pos = 1;
     while pos < 64 {
-        let symbol = ac_tree.symbol_ensured(ac);
-        if symbol == 15 {
-            break;
-        }
-        if symbol == 0 {
-            let Some(run) = ac.run_selector_ready() else {
-                ac.check()?;
-                return Err(FormatError("JBPD zero run selector outside table"));
-            };
-            pos += usize::from(runs[run]) + 1;
-            if pos > 64 {
-                ac.check()?;
-                return Err(FormatError("JBPD zero run outside block"));
+        ac.ensure(32);
+        let entry = ac_table.entry(ac.peek());
+        match entry & AC_TAG_MASK {
+            AC_TAG_COEFF => {
+                ac.consume((entry & 0x3f) as u32);
+                let at = ORDER[pos];
+                let coeff = ((entry >> 16) as i16).wrapping_mul(i16::from(q[at]));
+                block[at] = coeff;
+                row_mask |= 1 << (at >> 3);
+                if coeff != 0 {
+                    dc_only = false;
+                }
+                pos += 1;
             }
-        } else {
-            let at = ORDER[pos];
-            let coeff = ac.signed_ready(symbol).wrapping_mul(i16::from(q[at]));
-            block[at] = coeff;
-            row_mask |= 1 << (at >> 3);
-            if coeff != 0 {
-                dc_only = false;
+            AC_TAG_RUN => {
+                ac.consume((entry & 0x3f) as u32);
+                pos += (entry >> 16) as usize;
+                if pos > 64 {
+                    ac.check()?;
+                    return Err(FormatError("JBPD zero run outside block"));
+                }
             }
-            pos += 1;
+            AC_TAG_EOB => {
+                ac.consume((entry & 0x3f) as u32);
+                break;
+            }
+            _ => match ac_table.decode_slow(ac, entry) {
+                AcSlow::Eob => break,
+                AcSlow::RunOutOfRange => {
+                    ac.check()?;
+                    return Err(FormatError("JBPD zero run selector outside table"));
+                }
+                AcSlow::Run(advance) => {
+                    pos += advance;
+                    if pos > 64 {
+                        ac.check()?;
+                        return Err(FormatError("JBPD zero run outside block"));
+                    }
+                }
+                AcSlow::Coeff(raw) => {
+                    let at = ORDER[pos];
+                    let coeff = raw.wrapping_mul(i16::from(q[at]));
+                    block[at] = coeff;
+                    row_mask |= 1 << (at >> 3);
+                    if coeff != 0 {
+                        dc_only = false;
+                    }
+                    pos += 1;
+                }
+            },
         }
     }
     Ok((row_mask, dc_only))
@@ -759,9 +957,9 @@ fn decode_inner(
     let head = data
         .get(table..table + head_size)
         .ok_or(FormatError("JBPD tables truncated"))?;
-    let dc_tree = Huffman::new(Tree::new(&head[..64])?);
-    let ac_tree = Huffman::new(Tree::new(&head[64..128])?);
-    let runs = &head[128..144];
+    let runs: [u8; 16] = head[128..144].try_into().unwrap();
+    let dc_table = DcTable::new(Tree::new(&head[..64])?);
+    let ac_table = AcTable::new(Tree::new(&head[64..128])?, runs);
     let quant = &head[144..head_size];
     let mcus = w.div_ceil(16) * h.div_ceil(16);
     let per_mcu = if alpha { 10 } else { 6 };
@@ -826,13 +1024,21 @@ fn decode_inner(
     let mut values = Vec::with_capacity(blocks);
     let mut previous = 0i16;
     for _ in 0..blocks {
-        let n = dc_tree.symbol_ensured(&mut dc);
-        previous = previous.wrapping_add(dc.signed_ready(n));
+        previous = previous.wrapping_add(dc_table.decode(&mut dc));
         values.push(previous);
     }
     dc.check()?;
 
     let base_img = masked.and_then(|(_, _, base)| base);
+    let guaranteed_opaque =
+        !alpha && (masked.is_none() || base_img.is_some_and(RgbaImage::is_opaque));
+    let build_image = |pixels: Vec<u8>| {
+        if guaranteed_opaque {
+            RgbaImage::new_opaque(w as u32, h as u32, pixels)
+        } else {
+            RgbaImage::new(w as u32, h as u32, pixels)
+        }
+    };
     let use_parallel = threads.extra > 0 && present_mcus >= 256 && rows >= 2;
 
     if !use_parallel {
@@ -864,8 +1070,7 @@ fn decode_inner(
                         }];
                         block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
                         dc_index += 1;
-                        let (row_mask, dc_only) =
-                            decode_ac_block(&mut ac, &ac_tree, runs, q, block)?;
+                        let (row_mask, dc_only) = decode_ac_block(&mut ac, &ac_table, q, block)?;
                         idct(block, row_mask, dc_only);
                     }
                     ac.check()?;
@@ -880,7 +1085,7 @@ fn decode_inner(
                 }
             }
         }
-        return RgbaImage::new(w as u32, h as u32, pixels);
+        return build_image(pixels);
     }
 
     // Pipelined parallel path: stream each 256px tile row into the persistent worker
@@ -952,8 +1157,7 @@ fn decode_inner(
                         }];
                         block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
                         dc_index += 1;
-                        let (row_mask, dc_only) =
-                            decode_ac_block(&mut ac, &ac_tree, runs, q, block)?;
+                        let (row_mask, dc_only) = decode_ac_block(&mut ac, &ac_table, q, block)?;
                         mcu.row_masks[n] = row_mask;
                         if dc_only {
                             dc_only_bits |= 1 << n;
@@ -1000,12 +1204,148 @@ fn decode_inner(
             }
         }
     }
-    RgbaImage::new(w as u32, h as u32, pixels)
+    build_image(pixels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_dc_and_ac_tables_match_naive_tree_decoder() {
+        // Highly skewed weights force deep codes (depth > AC_BITS = 11) alongside short codes.
+        let mut weights = [0u32; 16];
+        weights[0] = 50_000;
+        weights[1] = 25_000;
+        weights[15] = 15_000;
+        let mut w = 8_000u32;
+        for slot in &mut weights[2..15] {
+            *slot = w.max(1);
+            w /= 2;
+        }
+        let mut freq_bytes = Vec::with_capacity(64);
+        for val in weights {
+            freq_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        let tree_dc = Tree::new(&freq_bytes).unwrap();
+        let tree_ac = Tree::new(&freq_bytes).unwrap();
+        let ref_children = tree_dc.children.clone();
+        let runs: [u8; 16] = std::array::from_fn(|i| (i as u8).min(5));
+        let dc_table = DcTable::new(tree_dc);
+        let ac_table = AcTable::new(tree_ac, runs);
+
+        // Deterministic bitstream covering fused, slow-coeff, slow-run, and >11-bit walk paths.
+        let stream: Vec<u8> = (0..512u32)
+            .map(|i| ((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) as u8)
+            .collect();
+
+        // Bit-by-bit reference reader (LSB-first per byte).
+        let read_bit = |bit_pos: &mut usize| -> u32 {
+            let idx = *bit_pos;
+            *bit_pos += 1;
+            let byte = stream.get(idx / 8).copied().unwrap_or(0);
+            u32::from((byte >> (idx % 8)) & 1)
+        };
+        let ref_symbol = |bit_pos: &mut usize| -> usize {
+            let mut node = 30usize;
+            while node >= 16 {
+                node = ref_children[node][read_bit(bit_pos) as usize];
+            }
+            node
+        };
+        let ref_signed = |bit_pos: &mut usize, n: usize| -> i16 {
+            if n == 0 {
+                return 0;
+            }
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | read_bit(bit_pos);
+            }
+            let half = 1u32 << (n - 1);
+            if v < half {
+                (v as i32 - (1i32 << n) + 1) as i16
+            } else {
+                v as i16
+            }
+        };
+
+        // 1. Verify DcTable across 300 symbols.
+        let mut dc_bits = Bits::new(&stream);
+        let mut ref_pos = 0usize;
+        for step in 0..300 {
+            let actual = dc_table.decode(&mut dc_bits);
+            let sym = ref_symbol(&mut ref_pos);
+            let expected = ref_signed(&mut ref_pos, sym);
+            assert_eq!(actual, expected, "DC mismatch at step {step}");
+        }
+        assert!(dc_bits.check().is_ok());
+
+        // 2. Verify AcTable + decode_ac_block across 40 blocks.
+        let q = [1u8; 64];
+        let mut ac_bits = Bits::new(&stream);
+        let mut ref_pos = 0usize;
+        for blk in 0..40 {
+            let mut actual_block = [0i16; 64];
+            let actual_res = decode_ac_block(&mut ac_bits, &ac_table, &q, &mut actual_block);
+
+            let mut expected_block = [0i16; 64];
+            let mut expected_row_mask = 1u8;
+            let mut expected_dc_only = true;
+            let mut pos = 1usize;
+            let mut expected_err = false;
+            while pos < 64 {
+                let sym = ref_symbol(&mut ref_pos);
+                if sym == 15 {
+                    break;
+                }
+                if sym == 0 {
+                    let mut ones = 0usize;
+                    while ones < 16 && read_bit(&mut ref_pos) == 1 {
+                        ones += 1;
+                    }
+                    if ones == 16 {
+                        expected_err = true;
+                        break;
+                    }
+                    pos += usize::from(runs[ones]) + 1;
+                    if pos > 64 {
+                        expected_err = true;
+                        break;
+                    }
+                } else {
+                    let at = ORDER[pos];
+                    let coeff = ref_signed(&mut ref_pos, sym);
+                    expected_block[at] = coeff;
+                    expected_row_mask |= 1 << (at >> 3);
+                    if coeff != 0 {
+                        expected_dc_only = false;
+                    }
+                    pos += 1;
+                }
+            }
+            if expected_err {
+                assert!(actual_res.is_err(), "expected error at block {blk}");
+                break;
+            }
+            let (rm, dco) = actual_res.expect("valid block");
+            assert_eq!(actual_block, expected_block, "AC block mismatch at {blk}");
+            assert_eq!(rm, expected_row_mask, "row_mask mismatch at {blk}");
+            assert_eq!(dco, expected_dc_only, "dc_only mismatch at {blk}");
+        }
+
+        // 3. Verify max run length (`runs[i] == 255` -> advance 256) and EOF truncation inside a fused token.
+        let max_runs = [255u8; 16];
+        let max_ac = AcTable::new(Tree::new(&freq_bytes).unwrap(), max_runs);
+        // Zero-padded 1-byte stream with weight[0] highest starts with a zero-run of advance 256 (> 64).
+        let mut trunc_bits = Bits::new(&[]);
+        let mut trunc_block = [0i16; 64];
+        let err = decode_ac_block(&mut trunc_bits, &max_ac, &q, &mut trunc_block).unwrap_err();
+        assert_eq!(err, FormatError("JBP bitstream truncated"));
+        let mut overrun_bits = Bits::new(&[0u8; 4]);
+        let mut overrun_block = [0i16; 64];
+        let err = decode_ac_block(&mut overrun_bits, &max_ac, &q, &mut overrun_block).unwrap_err();
+        assert_eq!(err, FormatError("JBPD zero run outside block"));
+    }
 
     #[test]
     fn msb_bits_signed_matches_lsb_bit_reversal_across_refill_paths() {
