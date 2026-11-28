@@ -79,20 +79,10 @@ final class Canvas: UIView {
         pan.setTranslation(CGPoint(x: 0, y: y.truncatingRemainder(dividingBy: step)), in: self)
     }
     @objc func hover(_ gesture: UIHoverGestureRecognizer) {
-        let p = gesture.location(in: self)
-        let s = layer.contentsScale
-        player.invoke { cmvs_apple_pointer($0, p.x * s, p.y * s) }
+        player.pointer(gesture.location(in: self), scale: layer.contentsScale)
     }
     @objc func rightClick(_ gesture: UITapGestureRecognizer) {
-        let p = gesture.location(in: self)
-        let s = layer.contentsScale
-        var inside = false
-        player.invoke {
-            let result = cmvs_apple_pointer($0, p.x * s, p.y * s)
-            inside = result == 1
-            return result
-        }
-        if inside { player.pulse(3) }
+        if player.pointer(gesture.location(in: self), scale: layer.contentsScale) { player.pulse(3) }
     }
     private func touchID(_ touch: UITouch) -> UInt64 {
         UInt64(UInt(bitPattern: Unmanaged.passUnretained(touch).toOpaque()))
