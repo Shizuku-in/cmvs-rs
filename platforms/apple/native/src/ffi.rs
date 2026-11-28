@@ -142,17 +142,23 @@ extern "C" fn cmvs_apple_attach_metal_layer(
                 ..InstanceDescriptor::new_without_display_handle()
             });
             let surface_instance = instance.clone();
-            p.metal = Some(crate::renderer::Metal::new(&instance, move || {
-                // SAFETY: Swift retains the CAMetalLayer until synchronous detach.
-                Ok(unsafe {
-                    surface_instance
-                        .create_surface_unsafe(SurfaceTargetUnsafe::CoreAnimationLayer(layer))
-                }?)
-            })?);
+            p.metal = Some(crate::renderer::Metal::new(
+                &instance,
+                p.anti_aliasing,
+                p.render_scale,
+                move || {
+                    // SAFETY: Swift retains the CAMetalLayer until synchronous detach.
+                    Ok(unsafe {
+                        surface_instance
+                            .create_surface_unsafe(SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                    }?)
+                },
+            )?);
             Ok(0)
         }
         #[cfg(not(target_vendor = "apple"))]
         {
+            let _ = (p.anti_aliasing, p.render_scale);
             Err("Metal requires Apple hardware".into())
         }
     })
@@ -170,6 +176,9 @@ extern "C" fn cmvs_apple_resize(
         let p = h.player()?;
         let output = [width, height];
         if p.backend.output != output {
+            if let Some(metal) = &mut p.metal {
+                metal.invalidate();
+            }
             p.backend.output = output;
             p.touch.reset_contacts();
             p.touching = false;
@@ -200,8 +209,12 @@ extern "C" fn cmvs_apple_resize(
 extern "C" fn cmvs_apple_fullscreen(h: *mut Handle, fullscreen: bool) -> i32 {
     use cmvs_core::host::platform::{PlatformBackend, PlatformRequest};
     call(h, |h| {
-        let backend = &mut h.player()?.backend;
+        let p = h.player()?;
+        let backend = &mut p.backend;
         if backend.display.fullscreen != fullscreen {
+            if let Some(metal) = &mut p.metal {
+                metal.invalidate();
+            }
             backend.apply(&PlatformRequest::Fullscreen(fullscreen))?;
         }
         Ok(0)

@@ -23,6 +23,16 @@ impl Texture {
         usage: wgpu::TextureUsages,
         format: wgpu::TextureFormat,
     ) -> Shared<Self> {
+        Self::with_levels(device, size, usage, format, 1)
+    }
+
+    pub fn with_levels(
+        device: &wgpu::Device,
+        size: [u32; 2],
+        usage: wgpu::TextureUsages,
+        format: wgpu::TextureFormat,
+        levels: u32,
+    ) -> Shared<Self> {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("CMVS texture"),
             size: wgpu::Extent3d {
@@ -30,7 +40,7 @@ impl Texture {
                 height: size[1],
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
@@ -183,7 +193,8 @@ mod tests {
             let uploaded = gpu.uploaded_bytes;
             let duplicate = gpu.render_image(&image, [1, 1], false).unwrap();
             assert_eq!(gpu.uploaded_bytes, uploaded);
-            assert_eq!(frame.read().unwrap(), duplicate.read().unwrap());
+            assert!(Shared::ptr_eq(&frame.target, &duplicate.target));
+            assert_eq!(duplicate.read().unwrap().pixels(), &[red, 20, 30, 255]);
         }
         assert_eq!(gpu.movie_textures.created, FRAME_TEXTURES as u64);
 
@@ -397,7 +408,7 @@ mod tests {
                 .unwrap(),
         );
         let stale_movie_id = stale_movie.pixels.frame_id().unwrap();
-        assert!(gpu.frames.contains_key(&stale_movie_id));
+        assert!(gpu.frames.contains_key(&(stale_movie_id, false)));
 
         let same_frame_movies: Vec<_> = (0..=FRAME_TEXTURES)
             .map(|i| frame_obj(i as u8 + 1))
@@ -416,14 +427,17 @@ mod tests {
                 &movie_layers,
             )
             .unwrap();
-        assert!(!gpu.frames.contains_key(&stale_movie_id));
+        assert!(!gpu.frames.contains_key(&(stale_movie_id, false)));
         assert_eq!(gpu.frames.len(), FRAME_TEXTURES);
         assert!(
             !gpu.frames
-                .contains_key(&same_frame_movies[1].pixels.frame_id().unwrap())
+                .contains_key(&(same_frame_movies[1].pixels.frame_id().unwrap(), false))
         );
         for img in std::iter::once(&same_frame_movies[0]).chain(&same_frame_movies[2..]) {
-            assert!(gpu.frames.contains_key(&img.pixels.frame_id().unwrap()));
+            assert!(
+                gpu.frames
+                    .contains_key(&(img.pixels.frame_id().unwrap(), false))
+            );
         }
         assert_eq!(
             gpu.uploaded_bytes - before_movies,
@@ -605,7 +619,7 @@ mod tests {
             );
             stale_weaks.push(Shared::downgrade(&tex));
             gpu.frames.insert(
-                id,
+                (id, false),
                 Cached {
                     target: tex,
                     bytes: 4,

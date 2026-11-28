@@ -11,12 +11,12 @@ use cmvs_core::{
 use cmvs_font::font::FontRenderer;
 use cmvs_host::CommentInput;
 use cmvs_wgpu::GpuFrame;
-use std::{cell::RefCell, error::Error, fs::File, io::Read, path::PathBuf, rc::Rc, sync::Arc};
+use std::{cell::RefCell, error::Error, fs::File, io::Read, path::PathBuf, rc::Rc};
 
 pub(super) struct MobileBackend {
     pub display: DisplayPreferences,
     screen_size: [u32; 2],
-    pub frame: Option<Arc<GpuFrame>>,
+    pub frame: Option<GpuFrame>,
     pub font: Rc<RefCell<FontRenderer>>,
     pub font_pending: bool,
     comment_input: CommentInput,

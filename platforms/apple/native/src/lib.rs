@@ -15,6 +15,7 @@ use cmvs_audio::HostAudioControl;
 use cmvs_audio::NativeAudio;
 use cmvs_core::{
     format::system_save::ProfileSystemSave,
+    render::raster::RenderScale,
     runtime::{FrameBudget, FrameOutcome, RuntimeEvent, SaveStorage, SnapshotPolicy},
 };
 use cmvs_font::font::FontRenderer;
@@ -41,6 +42,10 @@ struct Config {
     metal: bool,
     aspect: Option<u32>,
     scale_filter: Option<String>,
+    #[serde(default)]
+    render_scale: Option<String>,
+    #[serde(default)]
+    anti_aliasing: Option<bool>,
     skip_auto_resume: bool,
     continue_without_snapshot: bool,
     block_presumed: bool,
@@ -56,6 +61,8 @@ struct Player {
     output_audio: Option<ios_audio::Output>,
     metal: Option<Metal>,
     use_metal: bool,
+    anti_aliasing: bool,
+    render_scale: RenderScale,
     touch: TouchInput,
     touching: bool,
     fresh_touch: bool,
@@ -103,6 +110,12 @@ impl Player {
         let scale_filter = session
             .runtime
             .scale_filter_override(c.scale_filter.as_deref())?;
+        let anti_aliasing = session
+            .runtime
+            .anti_aliasing_override(c.anti_aliasing.map(|v| if v { "on" } else { "off" }))?;
+        let render_scale = session
+            .runtime
+            .render_scale_override(c.render_scale.as_deref())?;
         #[cfg(target_os = "ios")]
         let mut output_audio = None;
         let audio = if c.native_audio {
@@ -152,6 +165,8 @@ impl Player {
             #[cfg(target_os = "ios")]
             output_audio,
             use_metal: c.metal,
+            anti_aliasing,
+            render_scale,
             metal: None,
             touch,
             touching: false,
@@ -163,6 +178,12 @@ impl Player {
         })
     }
     fn pause(&mut self, value: bool) {
+        if self.paused
+            && !value
+            && let Some(metal) = &mut self.metal
+        {
+            metal.invalidate();
+        }
         self.paused = value;
         self.session.runtime.set_focused(!value);
         self.touch.focus(!value, self.session.runtime.input_mut());
@@ -239,11 +260,17 @@ impl Player {
                 self.cursor_visible = shown;
             }
         });
+        let display = self.backend.display;
         let outcome = s.driver.run_slice(
             &mut s.runtime,
             &mut FrameBudget::time(Duration::from_millis(8)),
             |rt| rt.tick(&mut self.backend),
         )?;
+        if display != self.backend.display
+            && let Some(metal) = &mut self.metal
+        {
+            metal.invalidate();
+        }
         let mode = self.backend.mode();
         self.backend.full_move = s.runtime.platform().window_full_move();
         if mode != self.backend.mode() {

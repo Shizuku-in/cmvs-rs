@@ -129,11 +129,7 @@ final class DebugRecording {
         lastDispatch = append(.dispatch(phase: phase, sourceEvent: source))
     }
 
-    func sample(primaryHeld: Bool, touchPositionSampled: Bool) -> InputSample {
-        InputSample(
-            primaryHeld: primaryHeld, touchPositionSampled: touchPositionSampled,
-            lastDispatch: lastDispatch.flatMap { $0 >= first ? $0 : nil })
-    }
+    var latestDispatch: Int? { lastDispatch.flatMap { $0 >= first ? $0 : nil } }
 
     @discardableResult func append(_ detail: Detail, at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
         let ms = milliseconds(sinceStartAt: time)

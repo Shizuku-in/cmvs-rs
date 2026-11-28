@@ -53,12 +53,14 @@ private actor BitmapTitleReader {
     private(set) var page: GamePage?
     private(set) var bitmapLabels = [[Int]: String]()
     @ObservationIgnored private var enabled = false
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var nextRead: CFTimeInterval = 0
     @ObservationIgnored private var nextRecognition: CFTimeInterval = 0
     @ObservationIgnored private var recognition: Task<Void, Never>?
     private let reader = BitmapTitleReader()
 
     func enable(_ value: Bool) {
+        generation += 1
         enabled = value
         nextRead = 0
         nextRecognition = 0
@@ -72,23 +74,32 @@ private actor BitmapTitleReader {
         guard enabled, time >= nextRead else { return }
         nextRead = time + 0.2
         let known = page?.revision ?? 0
-        let updated = engine.queue.sync { () -> GamePage? in
-            guard let api = engine.api, cmvs_apple_accessibility(api.handle, known) == 1 else { return nil }
-            return try? JSONDecoder().decode(GamePage.self, from: Data(api.text.utf8))
+        let request = generation
+        let missing = recognition == nil && time >= nextRecognition
+            ? page?.content.choices.filter { $0.label.isEmpty && bitmapLabels[$0.id] == nil } ?? [] : []
+        if !missing.isEmpty { nextRecognition = time + 2 }
+        // Queue both reads before the next tick so OCR sees the frame that supplied the choices.
+        engine.queue.async {
+            guard let api = engine.api else { return }
+            let updated = cmvs_apple_accessibility(api.handle, known) == 1
+                ? try? JSONDecoder().decode(GamePage.self, from: Data(api.text.utf8)) : nil
+            let image = updated == nil && !missing.isEmpty ? cpuFrame ?? (try? engine.image()) : nil
+            DispatchQueue.main.async {
+                guard self.generation == request else { return }
+                if let updated {
+                    self.recognition?.cancel()
+                    self.recognition = nil
+                    self.bitmapLabels = [:]
+                    self.page = updated
+                    self.nextRecognition = time + 0.3
+                } else if let image, let page = self.page, page.revision == known {
+                    self.recognize(image, choices: missing, page: page)
+                }
+            }
         }
-        if let updated {
-            recognition?.cancel()
-            recognition = nil
-            bitmapLabels = [:]
-            page = updated
-            nextRecognition = time + 0.3
-        }
-        guard recognition == nil, let page, time >= nextRecognition else { return }
-        let missing = page.content.choices.filter { $0.label.isEmpty && bitmapLabels[$0.id] == nil }
-        guard !missing.isEmpty else { return }
-        nextRecognition = time + 2
-        // Capture this completed frame, before the next VM tick changes the labels.
-        guard let image = cpuFrame ?? engine.queue.sync(execute: { try? engine.image() }) else { return }
+    }
+
+    private func recognize(_ image: CGImage, choices missing: [GamePage.Choice], page: GamePage) {
         recognition = Task {
             let labels = await reader.labels(in: image, choices: missing)
             guard !Task.isCancelled, self.page?.revision == page.revision else { return }
@@ -114,7 +125,7 @@ struct AccessibleCanvas: View {
                 ForEach(Array(page.content.choices.enumerated()), id: \.element.id) { index, choice in
                     let frame = player.canvasRect(choice.rect)
                     let choose: (Int32) -> Void = { value in
-                        player.invoke { cmvs_apple_choose($0, page.revision, UInt32(index), value) }
+                        player.enqueueInput { cmvs_apple_choose($0, page.revision, UInt32(index), value) }
                     }
                     Group {
                         if let slider = choice.slider {

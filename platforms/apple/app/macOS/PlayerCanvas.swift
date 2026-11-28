@@ -151,15 +151,7 @@ final class Canvas: NSView {
         addTrackingArea(area)
     }
     @discardableResult private func point(_ e: NSEvent) -> Bool {
-        let p = convert(e.locationInWindow, from: nil)
-        let s = metal.contentsScale
-        var inside = false
-        player.invoke {
-            let result = cmvs_apple_pointer($0, p.x * s, p.y * s)
-            inside = result == 1
-            return result
-        }
-        return inside
+        player.pointer(convert(e.locationInWindow, from: nil), scale: metal.contentsScale)
     }
     private func button(_ e: NSEvent, down: Bool) {
         let codes: [UInt32] = [1, 3, 2, 6, 7]

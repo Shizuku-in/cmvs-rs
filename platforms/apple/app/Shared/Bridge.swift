@@ -91,6 +91,29 @@ final class Engine {
             throw error
         }
     }
+    struct Tick {
+        let status: Int32
+        let image: CGImage?
+        let events: [[String: Any]]
+    }
+
+    func tick(_ delta: UInt32, cpuPresentation: Bool?, traced: Bool, trace: inout CmvsAppleTickInput) throws -> Tick {
+        guard let api else { throw PlayerError("Game closed.") }
+        let status = traced ? cmvs_apple_tick_traced(api.handle, delta, &trace) : cmvs_apple_tick(api.handle, delta)
+        if status < 0 {
+            let fallback = PlayerError(engineMessage: api.text)
+            if cmvs_apple_next_event(api.handle) == 1,
+               let stop = try? JSONDecoder().decode(StopDiagnostic.self, from: Data(api.text.utf8)) {
+                throw stop
+            }
+            throw fallback
+        }
+        var events = [[String: Any]]()
+        while cmvs_apple_next_event(api.handle) == 1 { events.append(try api.object()) }
+        let frame = status == 1 ? try cpuPresentation.map { try image(presentation: $0) } : nil
+        return Tick(status: status, image: frame, events: events)
+    }
+
     func image(presentation: Bool = false) throws -> CGImage {
         guard let api else { throw PlayerError("Game closed.") }
         var pixels: UnsafePointer<UInt8>?

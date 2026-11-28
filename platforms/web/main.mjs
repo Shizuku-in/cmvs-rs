@@ -86,7 +86,7 @@ $('setup').onsubmit = async event => {
   };
   try {
     const offscreen=renderer==='webgpu'?canvas.transferControlToOffscreen():undefined;
-    send({type:'start',canvas:offscreen,files:[...$('game').files].map(file=>({path:file.webkitRelativePath.split('/').slice(1).join('/'),file})),font:$('font').files[0],face:Number($('face').value),profile:$('profile').value.trim(),skip:$('skip').checked,backup:$('backup').files[0],scaleFilter:$('scale-filter').value},offscreen?[offscreen]:[]);
+    send({type:'start',canvas:offscreen,files:[...$('game').files].map(file=>({path:file.webkitRelativePath.split('/').slice(1).join('/'),file})),font:$('font').files[0],face:Number($('face').value),profile:$('profile').value.trim(),skip:$('skip').checked,backup:$('backup').files[0],scaleFilter:$('scale-filter').value,renderScale:$('render-scale').value,antiAliasing:$('anti-aliasing').value},offscreen?[offscreen]:[]);
   } catch(error) {stop('启动失败：'+error);}
 };
 $('stop').onclick = () => {
@@ -98,11 +98,13 @@ $('fullscreen').onclick = () => $('stage').requestFullscreen()
   .then(() => canvas.focus({preventScroll:true}))
   .catch(error => status(String(error)));
 function resizeOutput() {
-  if (!outputObserver) return;
+  if (!worker) return;
   const bounds = canvas.getBoundingClientRect();
   send({type:'resize',width:Math.round(bounds.width*devicePixelRatio),height:Math.round(bounds.height*devicePixelRatio)});
 }
 window.addEventListener('resize', resizeOutput);
+document.addEventListener('fullscreenchange', resizeOutput);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) resizeOutput(); });
 function point(event) {
   const bounds = canvas.getBoundingClientRect();
   return [Math.floor((event.clientX-bounds.left)*logicalSize[0]/bounds.width),Math.floor((event.clientY-bounds.top)*logicalSize[1]/bounds.height)];
