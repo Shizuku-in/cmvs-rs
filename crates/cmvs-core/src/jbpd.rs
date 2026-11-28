@@ -6,7 +6,7 @@
 // Hash-bound decoder: 0x1400ab650 / 0x1400af100 (tiles and entropy),
 // 0x1400b51c0 (integer IDCT), 0x1400a2300 (color), 0x1400a3850 (alpha).
 // Uses the original non-consecutive-frame path, which decodes every block.
-use crate::{FormatError, MAX_PAYLOAD, raster::RgbaImage};
+use crate::{FormatError, MAX_PAYLOAD, image::DecodeThreads, raster::RgbaImage};
 
 /// Zigzag scan; JBP1's 0x1400e4730 holds entries 1..64 of the same order.
 pub(crate) const ORDER: [usize; 64] = [
@@ -51,6 +51,44 @@ fn mul(a: i16, b: i16) -> i16 {
 /// Row tables of 0x1400b51c0, by row.
 const ROW_TABLE: [usize; 8] = [0, 1, 2, 3, 0, 3, 2, 1];
 
+#[cfg(target_arch = "x86_64")]
+const ROW_I16: [[i16; 32]; 4] = {
+    let mut out = [[0i16; 32]; 4];
+    let mut t = 0;
+    while t < 4 {
+        let mut i = 0;
+        while i < 32 {
+            out[t][i] = ROW[t][i] as i16;
+            i += 1;
+        }
+        t += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+const ROW_NEON: [[[i16; 4]; 8]; 4] = {
+    let mut out = [[[0i16; 4]; 8]; 4];
+    let mut t = 0;
+    while t < 4 {
+        let mut j = 0;
+        while j < 4 {
+            out[t][0][j] = ROW[t][2 * j] as i16;
+            out[t][1][j] = ROW[t][2 * j + 1] as i16;
+            out[t][2][j] = ROW[t][8 + 2 * j] as i16;
+            out[t][3][j] = ROW[t][9 + 2 * j] as i16;
+            out[t][4][j] = ROW[t][16 + 2 * j] as i16;
+            out[t][5][j] = ROW[t][17 + 2 * j] as i16;
+            out[t][6][j] = ROW[t][24 + 2 * j] as i16;
+            out[t][7][j] = ROW[t][25 + 2 * j] as i16;
+            j += 1;
+        }
+        t += 1;
+    }
+    out
+};
+
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[inline(always)]
 fn idct_row(x: &[i16], c: &[i32; 32]) -> [i16; 8] {
     let mut row = [0i16; 8];
@@ -116,6 +154,28 @@ fn idct(block: &mut [i16; 64], rows: u8, dc_only: bool) {
         }
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is baseline on x86-64; `block` is a fixed 64-element array.
+        #[allow(unsafe_code)]
+        unsafe {
+            idct_sse2(block, rows);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on AArch64; `block` is a fixed 64-element array.
+        #[allow(unsafe_code)]
+        unsafe {
+            idct_neon(block, rows);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    idct_scalar(block, rows);
+}
+
+#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn idct_scalar(block: &mut [i16; 64], rows: u8) {
     for r in 0..8 {
         if rows & (1 << r) != 0 {
             let row = idct_row(&block[r * 8..r * 8 + 8], &ROW[ROW_TABLE[r]]);
@@ -139,20 +199,204 @@ fn idct(block: &mut [i16; 64], rows: u8, dc_only: bool) {
     }
 }
 
+/// 0x1400b51c0 in native SSE2: `pmaddwd` row pass + 8-column-wide `pmulhw`/`paddsw`/`psubsw`
+/// column pass matching the original MMX/SSE2 integer IDCT bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn idct_sse2(block: &mut [i16; 64], rows: u8) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn row_sse2(x: __m128i, c: &[i16; 32]) -> __m128i {
+        // SAFETY: SSE2 baseline; `c` has 32 `i16`s.
+        unsafe {
+            // Reorder [x0,x1,x2,x3, x4,x5,x6,x7] -> [(x0,x2),(x1,x3),(x4,x6),(x5,x7)].
+            let s = _mm_shufflehi_epi16::<0xd8>(_mm_shufflelo_epi16::<0xd8>(x));
+            let x02 = _mm_shuffle_epi32::<0x00>(s);
+            let x13 = _mm_shuffle_epi32::<0x55>(s);
+            let x46 = _mm_shuffle_epi32::<0xaa>(s);
+            let x57 = _mm_shuffle_epi32::<0xff>(s);
+            let cp = c.as_ptr().cast::<__m128i>();
+            let e = _mm_add_epi32(
+                _mm_set1_epi32(1024),
+                _mm_add_epi32(
+                    _mm_madd_epi16(x02, _mm_loadu_si128(cp)),
+                    _mm_madd_epi16(x46, _mm_loadu_si128(cp.add(1))),
+                ),
+            );
+            let o = _mm_add_epi32(
+                _mm_madd_epi16(x13, _mm_loadu_si128(cp.add(2))),
+                _mm_madd_epi16(x57, _mm_loadu_si128(cp.add(3))),
+            );
+            let lo = _mm_srai_epi32::<11>(_mm_add_epi32(e, o));
+            let hi = _mm_shuffle_epi32::<0x1b>(_mm_srai_epi32::<11>(_mm_sub_epi32(e, o)));
+            _mm_packs_epi32(lo, hi)
+        }
+    }
+
+    // SAFETY: SSE2 baseline; `block` has 64 `i16`s.
+    unsafe {
+        let bp = block.as_ptr().cast::<__m128i>();
+        let zero = _mm_setzero_si128();
+        let mut x = [zero; 8];
+        for r in 0..8 {
+            if rows & (1 << r) != 0 {
+                x[r] = row_sse2(_mm_loadu_si128(bp.add(r)), &ROW_I16[ROW_TABLE[r]]);
+            }
+        }
+        // All 8 columns in parallel using exact saturating 16-bit arithmetic.
+        let c13036 = _mm_set1_epi16(13036);
+        let cm21746 = _mm_set1_epi16(-21746);
+        let c27146 = _mm_set1_epi16(27146);
+        let cm19195 = _mm_set1_epi16(-19195);
+        let c1 = _mm_set1_epi16(1);
+        let c31 = _mm_set1_epi16(31);
+        let c32 = _mm_set1_epi16(32);
+
+        let a = _mm_subs_epi16(_mm_mulhi_epi16(c13036, x[1]), x[7]);
+        let b = _mm_adds_epi16(_mm_mulhi_epi16(x[7], c13036), x[1]);
+        let d = _mm_adds_epi16(_mm_adds_epi16(_mm_mulhi_epi16(x[5], cm21746), x[5]), x[3]);
+        let e = _mm_subs_epi16(x[5], _mm_adds_epi16(_mm_mulhi_epi16(cm21746, x[3]), x[3]));
+        let f = _mm_adds_epi16(_mm_adds_epi16(d, b), c1);
+        let g = _mm_adds_epi16(_mm_subs_epi16(a, e), c1);
+        let h = _mm_adds_epi16(a, e);
+        let i = _mm_subs_epi16(b, d);
+        let j = _mm_adds_epi16(_mm_mulhi_epi16(x[6], c27146), x[2]);
+        let k = _mm_subs_epi16(_mm_mulhi_epi16(c27146, x[2]), x[6]);
+        let l = _mm_adds_epi16(x[4], x[0]);
+        let m = _mm_subs_epi16(l, j);
+        let ig_add = _mm_adds_epi16(i, g);
+        let ig_sub = _mm_subs_epi16(i, g);
+        let n = _mm_or_si128(_mm_adds_epi16(ig_add, _mm_mulhi_epi16(cm19195, ig_add)), c1);
+        let p = _mm_or_si128(_mm_adds_epi16(_mm_mulhi_epi16(cm19195, ig_sub), ig_sub), c1);
+        let q = _mm_adds_epi16(_mm_adds_epi16(l, j), c32);
+        let s = _mm_subs_epi16(x[0], x[4]);
+        let t = _mm_adds_epi16(_mm_subs_epi16(s, k), c31);
+        let u = _mm_adds_epi16(_mm_adds_epi16(s, k), c32);
+        let v = _mm_adds_epi16(m, c31);
+
+        let dst = block.as_mut_ptr().cast::<__m128i>();
+        _mm_storeu_si128(dst, _mm_srai_epi16::<6>(_mm_adds_epi16(f, q)));
+        _mm_storeu_si128(dst.add(1), _mm_srai_epi16::<6>(_mm_adds_epi16(u, n)));
+        _mm_storeu_si128(dst.add(2), _mm_srai_epi16::<6>(_mm_adds_epi16(t, p)));
+        _mm_storeu_si128(dst.add(3), _mm_srai_epi16::<6>(_mm_adds_epi16(h, v)));
+        _mm_storeu_si128(dst.add(4), _mm_srai_epi16::<6>(_mm_subs_epi16(v, h)));
+        _mm_storeu_si128(dst.add(5), _mm_srai_epi16::<6>(_mm_subs_epi16(t, p)));
+        _mm_storeu_si128(dst.add(6), _mm_srai_epi16::<6>(_mm_subs_epi16(u, n)));
+        _mm_storeu_si128(dst.add(7), _mm_srai_epi16::<6>(_mm_subs_epi16(q, f)));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn idct_neon(block: &mut [i16; 64], rows: u8) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn mulhi_s16(a: int16x8_t, b: int16x8_t) -> int16x8_t {
+        // SAFETY: NEON baseline on AArch64.
+        unsafe {
+            let lo = vshrn_n_s32::<16>(vmull_s16(vget_low_s16(a), vget_low_s16(b)));
+            let hi = vshrn_n_s32::<16>(vmull_high_s16(a, b));
+            vcombine_s16(lo, hi)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn row_neon(x: int16x8_t, c: &[[i16; 4]; 8]) -> int16x8_t {
+        // SAFETY: NEON baseline on AArch64; `c` has 8 rows of 4 `i16`s.
+        unsafe {
+            let x_lo = vget_low_s16(x);
+            let x_hi = vget_high_s16(x);
+            let mut e = vdupq_n_s32(1024);
+            e = vmlal_lane_s16::<0>(e, vld1_s16(c[0].as_ptr()), x_lo);
+            e = vmlal_lane_s16::<2>(e, vld1_s16(c[1].as_ptr()), x_lo);
+            e = vmlal_lane_s16::<0>(e, vld1_s16(c[2].as_ptr()), x_hi);
+            e = vmlal_lane_s16::<2>(e, vld1_s16(c[3].as_ptr()), x_hi);
+
+            let mut o = vmull_lane_s16::<1>(vld1_s16(c[4].as_ptr()), x_lo);
+            o = vmlal_lane_s16::<3>(o, vld1_s16(c[5].as_ptr()), x_lo);
+            o = vmlal_lane_s16::<1>(o, vld1_s16(c[6].as_ptr()), x_hi);
+            o = vmlal_lane_s16::<3>(o, vld1_s16(c[7].as_ptr()), x_hi);
+
+            let lo = vqmovn_s32(vshrq_n_s32::<11>(vaddq_s32(e, o)));
+            let hi = vrev64_s16(vqmovn_s32(vshrq_n_s32::<11>(vsubq_s32(e, o))));
+            vcombine_s16(lo, hi)
+        }
+    }
+
+    // SAFETY: NEON baseline on AArch64; `block` has 64 `i16`s.
+    unsafe {
+        let bp = block.as_ptr();
+        let zero = vdupq_n_s16(0);
+        let mut x = [zero; 8];
+        for r in 0..8 {
+            if rows & (1 << r) != 0 {
+                x[r] = row_neon(vld1q_s16(bp.add(r * 8)), &ROW_NEON[ROW_TABLE[r]]);
+            }
+        }
+        let c13036 = vdupq_n_s16(13036);
+        let cm21746 = vdupq_n_s16(-21746);
+        let c27146 = vdupq_n_s16(27146);
+        let cm19195 = vdupq_n_s16(-19195);
+        let c1 = vdupq_n_s16(1);
+        let c31 = vdupq_n_s16(31);
+        let c32 = vdupq_n_s16(32);
+
+        let a = vqsubq_s16(mulhi_s16(c13036, x[1]), x[7]);
+        let b = vqaddq_s16(mulhi_s16(x[7], c13036), x[1]);
+        let d = vqaddq_s16(vqaddq_s16(mulhi_s16(x[5], cm21746), x[5]), x[3]);
+        let e = vqsubq_s16(x[5], vqaddq_s16(mulhi_s16(cm21746, x[3]), x[3]));
+        let f = vqaddq_s16(vqaddq_s16(d, b), c1);
+        let g = vqaddq_s16(vqsubq_s16(a, e), c1);
+        let h = vqaddq_s16(a, e);
+        let i = vqsubq_s16(b, d);
+        let j = vqaddq_s16(mulhi_s16(x[6], c27146), x[2]);
+        let k = vqsubq_s16(mulhi_s16(c27146, x[2]), x[6]);
+        let l = vqaddq_s16(x[4], x[0]);
+        let m = vqsubq_s16(l, j);
+        let ig_add = vqaddq_s16(i, g);
+        let ig_sub = vqsubq_s16(i, g);
+        let n = vorrq_s16(vqaddq_s16(ig_add, mulhi_s16(cm19195, ig_add)), c1);
+        let p = vorrq_s16(vqaddq_s16(mulhi_s16(cm19195, ig_sub), ig_sub), c1);
+        let q = vqaddq_s16(vqaddq_s16(l, j), c32);
+        let s = vqsubq_s16(x[0], x[4]);
+        let t = vqaddq_s16(vqsubq_s16(s, k), c31);
+        let u = vqaddq_s16(vqaddq_s16(s, k), c32);
+        let v = vqaddq_s16(m, c31);
+
+        let dst = block.as_mut_ptr();
+        vst1q_s16(dst, vshrq_n_s16::<6>(vqaddq_s16(f, q)));
+        vst1q_s16(dst.add(8), vshrq_n_s16::<6>(vqaddq_s16(u, n)));
+        vst1q_s16(dst.add(16), vshrq_n_s16::<6>(vqaddq_s16(t, p)));
+        vst1q_s16(dst.add(24), vshrq_n_s16::<6>(vqaddq_s16(h, v)));
+        vst1q_s16(dst.add(32), vshrq_n_s16::<6>(vqsubq_s16(v, h)));
+        vst1q_s16(dst.add(40), vshrq_n_s16::<6>(vqsubq_s16(t, p)));
+        vst1q_s16(dst.add(48), vshrq_n_s16::<6>(vqsubq_s16(u, n)));
+        vst1q_s16(dst.add(56), vshrq_n_s16::<6>(vqsubq_s16(q, f)));
+    }
+}
+
 /// Bits taken low bit first from each byte (the originals load 32-bit words), refilled
 /// 64 at a time.
 /// Reads past the end see zero bits and are reported by [`Bits::check`], which every
 /// caller runs before using what it read, so truncation fails where reading bit by bit would.
+///
+/// The raw JBP stream is LSB-first per byte, while signed coefficients are MSB-first.
+/// Reversing each 64-bit word once on refill stores buffered bits MSB-first (next bit at
+/// bit 63), amortizing bit reversal across ~6–8 symbols so [`Self::signed_ready`] needs
+/// no lookup table or per-symbol reversal.
 pub(crate) struct Bits<'a> {
     data: &'a [u8],
     /// Next byte to load.
     next: usize,
+    /// Valid bits live in the top `count` bits (bit 63 is next); remaining lower bits are 0
+    /// or pre-loaded duplicates of `data[next]`.
     buffer: u64,
-    /// Valid bits in `buffer`, low bits first.
+    /// Valid bits in `buffer`.
     count: u32,
-    /// Bits consumed past the end of `data`.
-    consumed: usize,
-    total: usize,
 }
 impl<'a> Bits<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
@@ -161,30 +405,41 @@ impl<'a> Bits<'a> {
             next: 0,
             buffer: 0,
             count: 0,
-            consumed: 0,
-            total: data.len() * 8,
         }
     }
-    /// At least 57 bits are valid afterwards.
+    /// Ensure at least `min` valid bits are buffered (up to 57).
+    /// Fast path stays inline so `buffer`/`count`/`next` remain in registers; only
+    /// the rare EOF tail calls out to `refill_tail`.
     #[inline(always)]
-    fn refill(&mut self) {
-        if self.count > 56 {
-            return;
-        }
-        if let Some(bytes) = self.data.get(self.next..self.next + 8) {
-            let word = u64::from_le_bytes(bytes.try_into().unwrap());
-            self.buffer |= word << self.count;
-            // Bits of a partly counted byte are loaded again at the same position later.
-            let taken = (64 - self.count) / 8;
-            self.next += taken as usize;
-            self.count += taken * 8;
-        } else {
-            while self.count <= 56 {
-                let byte = self.data.get(self.next).copied().unwrap_or(0);
-                self.buffer |= u64::from(byte) << self.count;
-                self.next += 1;
-                self.count += 8;
+    pub(crate) fn ensure(&mut self, min: u32) {
+        if self.count < min {
+            if self.data.len().saturating_sub(self.next) >= 8 {
+                let bytes = &self.data[self.next..self.next + 8];
+                let word = u64::from_le_bytes(bytes.try_into().unwrap()).reverse_bits();
+                self.buffer |= word >> self.count;
+                // Bits of a partly counted byte are loaded again at the same position later.
+                let taken = (64 - self.count) >> 3;
+                self.next += taken as usize;
+                self.count += taken << 3;
+            } else {
+                self.refill_tail();
             }
+        }
+    }
+    /// Cold EOF fallback; at least 57 bits are valid afterwards.
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self) {
+        while self.count <= 56 {
+            let byte = self
+                .data
+                .get(self.next)
+                .copied()
+                .unwrap_or(0)
+                .reverse_bits();
+            self.buffer |= u64::from(byte) << (56 - self.count);
+            self.next += 1;
+            self.count += 8;
         }
     }
     #[inline(always)]
@@ -193,44 +448,46 @@ impl<'a> Bits<'a> {
     }
     #[inline(always)]
     fn consume(&mut self, n: u32) {
-        self.buffer >>= n;
+        self.buffer <<= n;
         self.count -= n;
-        self.consumed += n as usize;
     }
     #[inline(always)]
-    fn check(&self) -> Result<(), FormatError> {
-        if self.consumed > self.total {
+    pub(crate) fn check(&self) -> Result<(), FormatError> {
+        let consumed = self
+            .next
+            .saturating_mul(8)
+            .saturating_sub(self.count as usize);
+        if consumed > self.data.len() * 8 {
             Err(FormatError("JBP bitstream truncated"))
         } else {
             Ok(())
         }
     }
-    /// The zero-run selector: ones ended by a zero. `None` for sixteen ones, which no
-    /// table entry follows.
+    /// Zero-run selector assuming at least 17 bits are already buffered (e.g. immediately
+    /// after [`Huffman::symbol_ensured`]).
     #[inline(always)]
-    pub(crate) fn run_selector(&mut self) -> Result<Option<usize>, FormatError> {
-        self.refill();
-        let ones = self.peek().trailing_ones().min(16);
+    pub(crate) fn run_selector_ready(&mut self) -> Option<usize> {
+        let ones = self.peek().leading_ones().min(16);
         self.consume(if ones == 16 { 16 } else { ones + 1 });
-        self.check()?;
-        Ok((ones < 16).then_some(ones as usize))
+        (ones < 16).then_some(ones as usize)
     }
-    /// `n` bits, the first one most significant, at most 16; values below half of the
-    /// range are negative.
+    /// Branchless `n`-bit signed JBP value (`1..=16`, or `0`) assuming at least `n` bits
+    /// are already buffered (e.g. immediately after [`Huffman::symbol_ensured`]).
     #[inline(always)]
-    pub(crate) fn signed(&mut self, n: usize) -> Result<i16, FormatError> {
+    pub(crate) fn signed_ready(&mut self, n: usize) -> i16 {
         if n == 0 {
-            return Ok(0);
+            return 0;
         }
-        self.refill();
-        let raw = (self.peek() as u32) & ((1u32 << n) - 1);
+        let top = self.buffer;
         self.consume(n as u32);
-        self.check()?;
-        let mut v = (raw.reverse_bits() >> (32 - n)) as i32;
-        if v < (1 << (n - 1)) {
-            v -= (1 << n) - 1;
-        }
-        Ok(v as i16)
+        let v = (top >> (64 - n)) as i32;
+        let neg_mask = !(top as i64 >> 63) as i32;
+        (v - (((1 << n) - 1) & neg_mask)) as i16
+    }
+    #[cfg(test)]
+    pub(crate) fn signed_unchecked(&mut self, n: usize) -> i16 {
+        self.ensure(16);
+        self.signed_ready(n)
     }
 }
 
@@ -238,19 +495,19 @@ const LOOKUP_BITS: u32 = 10;
 /// [`Tree`] decoding (from node 30, bit 0 to the first child) through a table of the next [`LOOKUP_BITS`] bits; longer codes walk
 /// the tree from the node the table reaches.
 pub(crate) struct Huffman {
-    children: Vec<[usize; 2]>,
+    children: [[u8; 2]; 31],
     /// Leaf: symbol | length << 8. Otherwise the internal node after LOOKUP_BITS bits,
     /// with bit 15 set.
-    table: Vec<u16>,
+    table: Box<[u16; 1 << LOOKUP_BITS]>,
 }
 impl Huffman {
     pub(crate) fn new(tree: Tree) -> Self {
-        let mut table = vec![0u16; 1 << LOOKUP_BITS];
+        let mut table = Box::new([0u16; 1 << LOOKUP_BITS]);
         for (index, entry) in table.iter_mut().enumerate() {
-            let mut node = 30;
-            let mut depth = 0;
+            let mut node = 30usize;
+            let mut depth = 0u32;
             while node >= 16 && depth < LOOKUP_BITS {
-                node = tree.children[node][(index >> depth) & 1];
+                node = tree.children[node][(index >> (LOOKUP_BITS - 1 - depth)) & 1];
                 depth += 1;
             }
             *entry = if node < 16 {
@@ -259,29 +516,35 @@ impl Huffman {
                 node as u16 | 0x8000
             };
         }
-        Self {
-            children: tree.children,
-            table,
+        let mut children = [[0u8; 2]; 31];
+        for (dst, src) in children.iter_mut().zip(&tree.children) {
+            *dst = [src[0] as u8, src[1] as u8];
         }
+        Self { children, table }
     }
+    /// Decodes one symbol after ensuring at least 32 bits are buffered. Because a 16-leaf
+    /// Huffman code is at most 15 bits long, at least 17 bits remain buffered upon return —
+    /// enough for a subsequent [`Bits::signed_ready`] or [`Bits::run_selector_ready`]
+    /// without a second refill check.
     #[inline(always)]
-    pub(crate) fn symbol(&self, bits: &mut Bits<'_>) -> Result<usize, FormatError> {
-        bits.refill();
-        let entry = self.table[(bits.peek() & ((1 << LOOKUP_BITS) - 1)) as usize];
+    pub(crate) fn symbol_ensured(&self, bits: &mut Bits<'_>) -> usize {
+        bits.ensure(32);
+        let entry = self.table[(bits.peek() >> (64 - LOOKUP_BITS)) as usize];
         if entry & 0x8000 == 0 {
             bits.consume(u32::from(entry >> 8));
-            bits.check()?;
-            return Ok(usize::from(entry & 255));
+            return usize::from(entry & 255);
         }
+        self.walk_slow(bits, usize::from(entry & 0x7fff))
+    }
+    #[cold]
+    #[inline(never)]
+    fn walk_slow(&self, bits: &mut Bits<'_>, mut node: usize) -> usize {
         bits.consume(LOOKUP_BITS);
-        let mut node = usize::from(entry & 0x7fff);
-        // A tree over 16 leaves is at most 15 deep, within one refill.
         while node >= 16 {
-            node = self.children[node][(bits.peek() & 1) as usize];
+            node = usize::from(self.children[node][(bits.peek() >> 63) as usize]);
             bits.consume(1);
         }
-        bits.check()?;
-        Ok(node)
+        node
     }
 }
 
@@ -329,7 +592,7 @@ pub(crate) fn word(data: &[u8], at: usize) -> Result<u32, FormatError> {
 /// Decode a self-contained CMV6 JBPD frame to top-down opaque RGBA.
 /// Other JBP versions, subsampling modes, and missing quantization tables are rejected.
 pub fn decode(data: &[u8]) -> Result<RgbaImage, FormatError> {
-    decode_inner(data, None, false)
+    decode_inner(data, None, false, DecodeThreads::default())
 }
 
 /// Decode a self-contained CMV8 `JBPE` frame (0x1400af100) to top-down RGBA with alpha.
@@ -338,7 +601,7 @@ pub fn decode(data: &[u8]) -> Result<RgbaImage, FormatError> {
 /// optional reuse mask covers the MCU grid rounded up to 16 pixels. The original does not
 /// check the signature; only the observed `JBPE` is accepted here.
 pub fn decode_alpha(data: &[u8]) -> Result<RgbaImage, FormatError> {
-    decode_inner(data, None, true)
+    decode_inner(data, None, true, DecodeThreads::default())
 }
 
 /// 0x1400a3850 writes byte 0 of `0x1400e3b30[4 * v + 512]` for each alpha IDCT sample:
@@ -356,19 +619,111 @@ fn alpha_sample(v: i16) -> Result<u8, FormatError> {
 /// CMV9: the outer bitmap marks static blocks. Base data contains the set bits;
 /// ordinary frames contain the clear bits. Frames decode independently over the base.
 /// The base stream's table offset lacks the regular frame's four-byte tile mask.
-pub(crate) fn decode_masked(
+pub(crate) fn decode_masked_with(
     data: &[u8],
     mask: &[u8],
     static_blocks: bool,
     base: Option<&RgbaImage>,
+    threads: DecodeThreads,
 ) -> Result<RgbaImage, FormatError> {
-    decode_inner(data, Some((mask, static_blocks, base)), false)
+    decode_inner(data, Some((mask, static_blocks, base)), false, threads)
+}
+
+#[inline(always)]
+fn decode_ac_block(
+    ac: &mut Bits<'_>,
+    ac_tree: &Huffman,
+    runs: &[u8],
+    q: &[u8],
+    block: &mut [i16; 64],
+) -> Result<(u8, bool), FormatError> {
+    let mut row_mask = 1u8;
+    let mut dc_only = true;
+    let mut pos = 1;
+    while pos < 64 {
+        let symbol = ac_tree.symbol_ensured(ac);
+        if symbol == 15 {
+            break;
+        }
+        if symbol == 0 {
+            let Some(run) = ac.run_selector_ready() else {
+                ac.check()?;
+                return Err(FormatError("JBPD zero run selector outside table"));
+            };
+            pos += usize::from(runs[run]) + 1;
+            if pos > 64 {
+                ac.check()?;
+                return Err(FormatError("JBPD zero run outside block"));
+            }
+        } else {
+            let at = ORDER[pos];
+            let coeff = ac.signed_ready(symbol).wrapping_mul(i16::from(q[at]));
+            block[at] = coeff;
+            row_mask |= 1 << (at >> 3);
+            if coeff != 0 {
+                dc_only = false;
+            }
+            pos += 1;
+        }
+    }
+    Ok((row_mask, dc_only))
+}
+
+#[derive(Clone)]
+struct JbpdMcu {
+    x0: u16,
+    y0: u16,
+    row_masks: [u8; 10],
+    dc_only: u16,
+    samples: [[i16; 64]; 10],
+}
+
+impl Default for JbpdMcu {
+    fn default() -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            row_masks: [1u8; 10],
+            dc_only: 0,
+            samples: [[0i16; 64]; 10],
+        }
+    }
+}
+
+#[inline(always)]
+fn render_mcu_into(
+    samples: &[[i16; 64]; 10],
+    [x0, y0]: [usize; 2],
+    y_base: usize,
+    [w, h]: [usize; 2],
+    alpha: bool,
+    pixels: &mut [u8],
+) -> Result<(), FormatError> {
+    let (bh, bw) = ((h - y0).min(16), (w - x0).min(16));
+    for y in 0..bh {
+        let mut luma = [0i16; 16];
+        luma[..8].copy_from_slice(&samples[y / 8 * 2][y % 8 * 8..][..8]);
+        luma[8..].copy_from_slice(&samples[y / 8 * 2 + 1][y % 8 * 8..][..8]);
+        let cb: &[i16; 8] = samples[4][y / 2 * 8..][..8].try_into().unwrap();
+        let cr: &[i16; 8] = samples[5][y / 2 * 8..][..8].try_into().unwrap();
+        let mut out = [0u8; 64];
+        crate::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, &mut out);
+        if alpha {
+            for x in 0..bw {
+                out[x * 4 + 3] = alpha_sample(samples[6 + y / 8 * 2 + x / 8][y % 8 * 8 + x % 8])?;
+            }
+        }
+        let at = ((y0 - y_base + y) * w + x0) * 4;
+        pixels[at..at + bw * 4].copy_from_slice(&out[..bw * 4]);
+    }
+    Ok(())
 }
 
 fn decode_inner(
     data: &[u8],
     masked: Option<(&[u8], bool, Option<&RgbaImage>)>,
     alpha: bool,
+    threads: DecodeThreads,
 ) -> Result<RgbaImage, FormatError> {
     let signature: &[u8] = if alpha { b"JBPE" } else { b"JBPD" };
     if data.len() > MAX_PAYLOAD || data.get(..4) != Some(signature) {
@@ -463,115 +818,302 @@ fn decode_inner(
     let present = |index: usize| {
         masked.is_none_or(|(mask, set, _)| ((mask[index / 8] & (128 >> (index % 8))) != 0) == set)
     };
-    let blocks = (0..mcus).filter(|&i| present(i)).count() * per_mcu;
+    let present_mcus = (0..mcus).filter(|&i| present(i)).count();
+    let blocks = present_mcus * per_mcu;
     if masked.is_some() && word(data, 36)? as usize != blocks {
         return Err(FormatError("CMV9 DC count differs from block mask"));
     }
     let mut values = Vec::with_capacity(blocks);
     let mut previous = 0i16;
     for _ in 0..blocks {
-        let n = dc_tree.symbol(&mut dc)?;
-        previous = previous.wrapping_add(dc.signed(n)?);
+        let n = dc_tree.symbol_ensured(&mut dc);
+        previous = previous.wrapping_add(dc.signed_ready(n));
         values.push(previous);
     }
-    let mut pixels = masked
-        .and_then(|(_, _, base)| base)
-        .map_or_else(|| vec![0u8; w * h * 4], |base| base.pixels().to_vec());
+    dc.check()?;
+
+    let base_img = masked.and_then(|(_, _, base)| base);
+    let use_parallel = threads.extra > 0 && present_mcus >= 256 && rows >= 2;
+
+    if !use_parallel {
+        let mut pixels =
+            base_img.map_or_else(|| vec![0u8; w * h * 4], |base| base.pixels().to_vec());
+        let mut dc_index = 0;
+        let mut mcu_index = 0;
+        for tile in 0..count {
+            let ty = tile / cols * 256;
+            let tx = tile % cols * 256;
+            let nr = usize::from(tiles[tile * 2]);
+            let nc = usize::from(tiles[tile * 2 + 1]);
+            if nr != (h - ty).min(256).div_ceil(16) || nc != (w - tx).min(256).div_ceil(16) {
+                return Err(FormatError("JBPD tile extent differs from grid"));
+            }
+            for by in 0..nr {
+                for bx in 0..nc {
+                    let draw = present(mcu_index);
+                    mcu_index += 1;
+                    if !draw {
+                        continue;
+                    }
+                    let mut samples = [[0i16; 64]; 10];
+                    for (n, block) in samples[..per_mcu].iter_mut().enumerate() {
+                        let q = &quant[match n {
+                            0..4 => 0..64,
+                            4 | 5 => 64..128,
+                            _ => 128..192,
+                        }];
+                        block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
+                        dc_index += 1;
+                        let (row_mask, dc_only) =
+                            decode_ac_block(&mut ac, &ac_tree, runs, q, block)?;
+                        idct(block, row_mask, dc_only);
+                    }
+                    ac.check()?;
+                    render_mcu_into(
+                        &samples,
+                        [tx + bx * 16, ty + by * 16],
+                        0,
+                        [w, h],
+                        alpha,
+                        &mut pixels,
+                    )?;
+                }
+            }
+        }
+        return RgbaImage::new(w as u32, h as u32, pixels);
+    }
+
+    // Pipelined parallel path: stream each 256px tile row into the persistent worker
+    // pool as soon as its entropy finishes, overlapping Phase 1 and Phase 2.
+    enum Band {
+        Base(std::ops::Range<usize>),
+        Zero(usize),
+        Submitted,
+    }
+    let mut batch = threads.streaming_batch::<Result<Vec<u8>, FormatError>>();
+    let mut bands = Vec::with_capacity(rows);
     let mut dc_index = 0;
     let mut mcu_index = 0;
-    for tile in 0..count {
-        let ty = tile / cols * 256;
-        let tx = tile % cols * 256;
-        let nr = usize::from(tiles[tile * 2]);
-        let nc = usize::from(tiles[tile * 2 + 1]);
-        if nr != (h - ty).min(256).div_ceil(16) || nc != (w - tx).min(256).div_ceil(16) {
-            return Err(FormatError("JBPD tile extent differs from grid"));
+    for tile_row in 0..rows {
+        let y_start = tile_row * 256;
+        let y_end = (y_start + 256).min(h);
+        // Count present MCUs in this tile row to allocate once and decode in-place.
+        let mut scan_mcu = mcu_index;
+        let mut row_present = 0usize;
+        for tile_col in 0..cols {
+            let tile = tile_row * cols + tile_col;
+            let tx = tile_col * 256;
+            let nr = usize::from(tiles[tile * 2]);
+            let nc = usize::from(tiles[tile * 2 + 1]);
+            if nr != (h - y_start).min(256).div_ceil(16) || nc != (w - tx).min(256).div_ceil(16) {
+                return Err(FormatError("JBPD tile extent differs from grid"));
+            }
+            for _ in 0..nr * nc {
+                if present(scan_mcu) {
+                    row_present += 1;
+                }
+                scan_mcu += 1;
+            }
         }
-        for by in 0..nr {
-            for bx in 0..nc {
-                let draw = present(mcu_index);
-                mcu_index += 1;
-                if !draw {
-                    continue;
-                }
-                // Luma 0..3, Cb 4, Cr 5, then JBPE alpha 6..9 with the third table.
-                let mut samples = [[0i16; 64]; 10];
-                for (n, block) in samples[..per_mcu].iter_mut().enumerate() {
-                    let q = &quant[match n {
-                        0..4 => 0..64,
-                        4 | 5 => 64..128,
-                        _ => 128..192,
-                    }];
-                    block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
-                    dc_index += 1;
-                    let mut rows = 1u8;
-                    let mut pos = 1;
-                    while pos < 64 {
-                        let symbol = ac_tree.symbol(&mut ac)?;
-                        if symbol == 15 {
-                            break;
-                        }
-                        if symbol == 0 {
-                            let Some(run) = ac.run_selector()? else {
-                                return Err(FormatError("JBPD zero run selector outside table"));
-                            };
-                            pos += usize::from(runs[run]) + 1;
-                            if pos > 64 {
-                                return Err(FormatError("JBPD zero run outside block"));
-                            }
-                        } else {
-                            let at = ORDER[pos];
-                            block[at] = ac.signed(symbol)?.wrapping_mul(i16::from(q[at]));
-                            rows |= 1 << (at / 8);
-                            pos += 1;
-                        }
+        if row_present == 0 {
+            mcu_index = scan_mcu;
+            bands.push(if base_img.is_some() {
+                Band::Base(y_start * w * 4..y_end * w * 4)
+            } else {
+                Band::Zero((y_end - y_start) * w * 4)
+            });
+            continue;
+        }
+        let mut mcu_list = vec![JbpdMcu::default(); row_present];
+        let mut slot = 0usize;
+        for tile_col in 0..cols {
+            let tile = tile_row * cols + tile_col;
+            let tx = tile_col * 256;
+            let nr = usize::from(tiles[tile * 2]);
+            let nc = usize::from(tiles[tile * 2 + 1]);
+            for by in 0..nr {
+                let y0 = y_start + by * 16;
+                for bx in 0..nc {
+                    let draw = present(mcu_index);
+                    mcu_index += 1;
+                    if !draw {
+                        continue;
                     }
-                    idct(
-                        block,
-                        rows,
-                        rows == 1 && block[1..8].iter().all(|&v| v == 0),
-                    );
-                }
-                let (y0, x0) = (ty + by * 16, tx + bx * 16);
-                let (bh, bw) = ((h - y0).min(16), (w - x0).min(16));
-                for y in 0..bh {
-                    // Fixed-size rows let the conversion vectorize without bounds checks.
-                    let mut luma = [0i16; 16];
-                    luma[..8].copy_from_slice(&samples[y / 8 * 2][y % 8 * 8..][..8]);
-                    luma[8..].copy_from_slice(&samples[y / 8 * 2 + 1][y % 8 * 8..][..8]);
-                    let cb: &[i16; 8] = samples[4][y / 2 * 8..][..8].try_into().unwrap();
-                    let cr: &[i16; 8] = samples[5][y / 2 * 8..][..8].try_into().unwrap();
-                    let mut cb_wide = [0i32; 16];
-                    let mut cr_wide = [0i32; 16];
-                    for x in 0..16 {
-                        cb_wide[x] = i32::from(cb[x / 2]);
-                        cr_wide[x] = i32::from(cr[x / 2]);
-                    }
-                    let mut words = [0u32; 16];
-                    for x in 0..16 {
-                        let l = i32::from(luma[x]) + 128;
-                        let (cb, cr) = (cb_wide[x], cr_wide[x]);
-                        let r = (l + ((91888 * cr) >> 16)).clamp(0, 255) as u32;
-                        let g =
-                            (l - ((22544 * cb) >> 16) - ((46784 * cr) >> 16)).clamp(0, 255) as u32;
-                        let b = (l + ((116112 * cb) >> 16)).clamp(0, 255) as u32;
-                        words[x] = r | g << 8 | b << 16 | 0xff00_0000;
-                    }
-                    let mut out = [0u8; 64];
-                    for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
-                        *bytes = word.to_le_bytes();
-                    }
-                    if alpha {
-                        for x in 0..bw {
-                            out[x * 4 + 3] =
-                                alpha_sample(samples[6 + y / 8 * 2 + x / 8][y % 8 * 8 + x % 8])?;
+                    let mcu = &mut mcu_list[slot];
+                    slot += 1;
+                    mcu.x0 = (tx + bx * 16) as u16;
+                    mcu.y0 = y0 as u16;
+                    let mut dc_only_bits = 0u16;
+                    for (n, block) in mcu.samples[..per_mcu].iter_mut().enumerate() {
+                        let q = &quant[match n {
+                            0..4 => 0..64,
+                            4 | 5 => 64..128,
+                            _ => 128..192,
+                        }];
+                        block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
+                        dc_index += 1;
+                        let (row_mask, dc_only) =
+                            decode_ac_block(&mut ac, &ac_tree, runs, q, block)?;
+                        mcu.row_masks[n] = row_mask;
+                        if dc_only {
+                            dc_only_bits |= 1 << n;
                         }
                     }
-                    let at = ((y0 + y) * w + x0) * 4;
-                    pixels[at..at + bw * 4].copy_from_slice(&out[..bw * 4]);
+                    ac.check()?;
+                    mcu.dc_only = dc_only_bits;
                 }
+            }
+        }
+        let mut buf = match base_img {
+            Some(base) => base.pixels()[y_start * w * 4..y_end * w * 4].to_vec(),
+            None => vec![0u8; (y_end - y_start) * w * 4],
+        };
+        bands.push(Band::Submitted);
+        batch.submit(move || {
+            for mcu in &mut mcu_list {
+                for (n, block) in mcu.samples[..per_mcu].iter_mut().enumerate() {
+                    idct(block, mcu.row_masks[n], mcu.dc_only & (1 << n) != 0);
+                }
+                render_mcu_into(
+                    &mcu.samples,
+                    [usize::from(mcu.x0), usize::from(mcu.y0)],
+                    y_start,
+                    [w, h],
+                    alpha,
+                    &mut buf,
+                )?;
+            }
+            Ok(buf)
+        });
+    }
+
+    let mut rendered = batch.finish().into_iter();
+    let mut pixels = Vec::with_capacity(w * h * 4);
+    for band in bands {
+        match band {
+            Band::Base(range) => {
+                pixels.extend_from_slice(&base_img.expect("base image").pixels()[range]);
+            }
+            Band::Zero(len) => pixels.resize(pixels.len() + len, 0),
+            Band::Submitted => {
+                pixels.extend_from_slice(&rendered.next().expect("submitted band")?);
             }
         }
     }
     RgbaImage::new(w as u32, h as u32, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msb_bits_signed_matches_lsb_bit_reversal_across_refill_paths() {
+        for n in 1u8..=16 {
+            let step = if n <= 11 { 1u32 } else { 13u32 };
+            let limit = 1u32 << n;
+            let mut raw = 0u32;
+            while raw < limit {
+                // Exercise both the cold <8-byte tail refill and the fast 8-byte refill path.
+                let short = [(raw & 0xff) as u8, ((raw >> 8) & 0xff) as u8, 0, 0];
+                let mut long = [0u8; 16];
+                long[0] = short[0];
+                long[1] = short[1];
+                let expected = {
+                    let rev = raw.reverse_bits() >> (32 - n);
+                    let half = 1u32 << (n - 1);
+                    if rev < half {
+                        (rev as i32 - (1i32 << n) + 1) as i16
+                    } else {
+                        rev as i16
+                    }
+                };
+                let mut bits_short = Bits::new(&short);
+                assert_eq!(
+                    bits_short.signed_unchecked(usize::from(n)),
+                    expected,
+                    "short mismatch for n={n}, raw={raw:#x}"
+                );
+                let mut bits_long = Bits::new(&long);
+                assert_eq!(
+                    bits_long.signed_unchecked(usize::from(n)),
+                    expected,
+                    "long mismatch for n={n}, raw={raw:#x}"
+                );
+                raw += step;
+            }
+        }
+        // Verify unaligned refill across multiple 64-bit refills and into EOF tail.
+        let stream: Vec<u8> = (0..37u8)
+            .map(|i| i.wrapping_mul(73).wrapping_add(19))
+            .collect();
+        let mut bits = Bits::new(&stream);
+        let mut bit_pos = 0usize;
+        for step in 0..40 {
+            let width = (step % 15) + 1;
+            let mut v = 0u32;
+            for k in 0..width {
+                let idx = bit_pos + k;
+                let bit = (stream[idx / 8] >> (idx % 8)) & 1;
+                v = (v << 1) | u32::from(bit);
+            }
+            let half = 1u32 << (width - 1);
+            let expected = if v < half {
+                (v as i32 - (1i32 << width) + 1) as i16
+            } else {
+                v as i16
+            };
+            bits.ensure(32);
+            assert_eq!(
+                bits.signed_ready(width),
+                expected,
+                "step={step} bit_pos={bit_pos}"
+            );
+            bit_pos += width;
+        }
+        assert!(bits.check().is_ok());
+    }
+
+    #[test]
+    fn jbpd_idct_simd_matches_scalar_bit_for_bit() {
+        let mut seed = 0xfeed_face_1122_3344u64;
+        let mut next = || -> i16 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as i16
+        };
+        for case in 0..256u16 {
+            let rows = match case {
+                0 => 1u8,
+                1 => 0xff,
+                _ => ((case as u8).wrapping_mul(37)) | 1,
+            };
+            let mut block = [0i16; 64];
+            for r in 0..8 {
+                if rows & (1 << r) != 0 {
+                    for c in 0..8 {
+                        block[r * 8 + c] = match case {
+                            1 => {
+                                if (r + c) % 2 == 0 {
+                                    i16::MAX
+                                } else {
+                                    i16::MIN
+                                }
+                            }
+                            _ => next(),
+                        };
+                    }
+                }
+            }
+            let mut actual = block;
+            let mut expected = block;
+            idct(&mut actual, rows, false);
+            idct_scalar(&mut expected, rows);
+            assert_eq!(
+                actual, expected,
+                "jbpd idct mismatch on case {case} rows={rows:#x}"
+            );
+        }
+    }
 }

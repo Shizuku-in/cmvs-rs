@@ -95,6 +95,14 @@ impl Cmv9Index {
     }
 
     pub(crate) fn decode_base(&self, data: &[u8]) -> Result<RgbaImage, FormatError> {
+        self.decode_base_with_threads(data, crate::image::DecodeThreads::default())
+    }
+
+    pub(crate) fn decode_base_with_threads(
+        &self,
+        data: &[u8],
+        threads: crate::image::DecodeThreads,
+    ) -> Result<RgbaImage, FormatError> {
         let base = data
             .get(self.base_offset..self.base_offset + self.base_size)
             .ok_or(FormatError("CMV9 static block truncated"))?;
@@ -108,12 +116,13 @@ impl Cmv9Index {
         let mask = base
             .get(8..mask_end)
             .ok_or(FormatError("CMV9 static bitmap truncated"))?;
-        let image = jbpd::decode_masked(
+        let image = jbpd::decode_masked_with(
             base.get(mask_end..)
                 .ok_or(FormatError("CMV9 static image truncated"))?,
             mask,
             true,
             None,
+            threads,
         )?;
         if (image.width(), image.height()) != (self.width, self.height) {
             return Err(FormatError("CMV9 static image dimensions differ"));
@@ -126,6 +135,16 @@ impl Cmv9Index {
         data: &[u8],
         frame: u32,
         image: &RgbaImage,
+    ) -> Result<RgbaImage, FormatError> {
+        self.decode_with_base_threads(data, frame, image, crate::image::DecodeThreads::default())
+    }
+
+    pub(crate) fn decode_with_base_threads(
+        &self,
+        data: &[u8],
+        frame: u32,
+        image: &RgbaImage,
+        threads: crate::image::DecodeThreads,
     ) -> Result<RgbaImage, FormatError> {
         let entry = self
             .entries
@@ -140,6 +159,6 @@ impl Cmv9Index {
         let frame_data = data
             .get(start..start + entry.stored_size as usize)
             .ok_or(FormatError("CMV9 frame truncated"))?;
-        jbpd::decode_masked(frame_data, mask, false, Some(image))
+        jbpd::decode_masked_with(frame_data, mask, false, Some(image), threads)
     }
 }

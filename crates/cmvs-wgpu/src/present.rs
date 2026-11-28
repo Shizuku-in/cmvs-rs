@@ -478,6 +478,7 @@ pub(crate) fn scale_image(
         return Err("GPU canvas exceeds device limits".into());
     }
     renderer.bindings.clear();
+    renderer.has_uncached_bindings = false;
     let source = renderer.texture(image, Sampling::default())?;
     let target = renderer.canvases.acquire(&renderer.device, size);
     let scaling = renderer
@@ -501,6 +502,7 @@ pub(crate) fn scale_image(
         queue: renderer.queue.clone(),
         size,
         logical_size: size,
+        readback: None,
     })
 }
 
@@ -565,6 +567,7 @@ mod tests {
                         queue: gpu.queue.clone(),
                         size,
                         logical_size: size,
+                        readback: None,
                     },
                     &image,
                     mode,
@@ -599,6 +602,7 @@ mod tests {
                 logical_size: size,
                 device: gpu.device.clone(),
                 queue: gpu.queue.clone(),
+                readback: None,
             },
             &image,
             1,

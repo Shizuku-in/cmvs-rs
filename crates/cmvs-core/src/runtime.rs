@@ -816,10 +816,12 @@ impl Runtime {
     /// Set the decoded-image cache budget in bytes; see [`ImageArchives::set_decoded_cache_limit`].
     pub fn set_decoded_image_cache(&mut self, bytes: usize) {
         self.images.set_decoded_cache_limit(bytes);
+        self.movies.set_scene_cache_limit((bytes / 4).min(64 << 20));
     }
     /// Configure extra image-decoding threads; see [`ImageArchives::set_decode_threads`].
     pub fn set_image_decode_threads(&mut self, threads: crate::image::DecodeThreads) {
         self.images.set_decode_threads(threads);
+        self.movies.set_decode_threads(threads);
     }
     /// Enable or disable full-screen CMV frame decoding; disabled by default.
     pub fn set_decode_cmv_frames(&mut self, enabled: bool) {

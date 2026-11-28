@@ -63,13 +63,31 @@ impl ResourceKind {
         }
     }
 }
+/// Stable identity of an immutable archive entry within a [`ResourceArchives`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArchiveEntryKey {
+    pub archive_id: u64,
+    pub entry_index: usize,
+}
+
 /// Read raw resource bytes by their encoded resource name.
 pub trait ResourceSource {
     /// Return the first hit, None for missing resources, or an explicit format/I/O error.
     fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>>;
+    /// Locate an immutable archive entry without reading or decrypting its payload.
+    ///
+    /// Returns `Ok(None)` when `name` resolves to a loose directory file, is missing, or
+    /// when the source does not expose immutable archive identities.
+    fn locate(
+        &mut self,
+        _name: &[u8],
+    ) -> Result<Option<ArchiveEntryKey>, Box<dyn Error + Send + Sync>> {
+        Ok(None)
+    }
 }
 
 struct OpenArchive {
+    id: u64,
     path: Vec<u8>,
     file: File,
     index: ArchiveIndex,
@@ -85,6 +103,7 @@ pub struct ResourceArchives {
     root: PathBuf,
     open: BTreeMap<(u16, u32), OpenArchive>,
     parameters: BTreeMap<(u16, u32), Cpz7Parameters>,
+    next_archive_id: u64,
 }
 
 impl ResourceArchives {
@@ -104,6 +123,7 @@ impl ResourceArchives {
             root,
             open: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            next_archive_id: 1,
         })
     }
 
@@ -157,15 +177,12 @@ impl ResourceArchives {
         Ok(Some(bytes))
     }
 
-    /// Archive entry: an archive that cannot be opened is a miss, a malformed one an error
-    /// (the original exits). Resources are checksum-verified as with PACK_DATA_CHECK=1.
-    fn read_archive(
+    fn ensure_archive(
         &mut self,
         command: u16,
         slot: u32,
         path: &[u8],
-        name: &[u8],
-    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<&mut OpenArchive>, Box<dyn Error + Send + Sync>> {
         if self
             .open
             .get(&(command, slot))
@@ -182,20 +199,56 @@ impl ResourceArchives {
                 .copied()
                 .unwrap_or_default();
             let index = ArchiveIndex::read_with_cpz7_parameters(&mut file, parameters)?;
+            let id = self.next_archive_id;
+            self.next_archive_id += 1;
             self.open.insert(
                 (command, slot),
                 OpenArchive {
+                    id,
                     path: path.to_vec(),
                     file,
                     index,
                 },
             );
         }
-        let open = self.open.get_mut(&(command, slot)).expect("opened above");
+        Ok(self.open.get_mut(&(command, slot)))
+    }
+
+    /// Archive entry: an archive that cannot be opened is a miss, a malformed one an error
+    /// (the original exits). Resources are checksum-verified as with PACK_DATA_CHECK=1.
+    fn read_archive(
+        &mut self,
+        command: u16,
+        slot: u32,
+        path: &[u8],
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        let Some(open) = self.ensure_archive(command, slot, path)? else {
+            return Ok(None);
+        };
         let Some(entry) = open.index.lookup(name)? else {
             return Ok(None);
         };
         Ok(Some(open.index.read_entry_verified(&mut open.file, entry)?))
+    }
+
+    fn locate_archive(
+        &mut self,
+        command: u16,
+        slot: u32,
+        path: &[u8],
+        name: &[u8],
+    ) -> Result<Option<ArchiveEntryKey>, Box<dyn Error + Send + Sync>> {
+        let Some(open) = self.ensure_archive(command, slot, path)? else {
+            return Ok(None);
+        };
+        let Some(entry_index) = open.index.lookup(name)? else {
+            return Ok(None);
+        };
+        Ok(Some(ArchiveEntryKey {
+            archive_id: open.id,
+            entry_index,
+        }))
     }
 }
 
@@ -237,6 +290,36 @@ impl ResourceSource for RegisteredResources<'_> {
                 };
                 if hit.is_some() {
                     return Ok(hit);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn locate(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<ArchiveEntryKey>, Box<dyn Error + Send + Sync>> {
+        let tables =
+            std::iter::once((self.command, self.entries)).chain(self.extra.iter().copied());
+        for (command, entries) in tables {
+            for slot in 0..entries {
+                let Some(path) = self.paths.get(&(command, slot)).filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                if path.ends_with(b"\\") {
+                    if resolve_present(
+                        &*self.archives.fs,
+                        &self.archives.root,
+                        &[path.as_slice(), name].concat(),
+                    )?
+                    .is_some()
+                    {
+                        // Loose file shadows later archives; never bypass reading it.
+                        return Ok(None);
+                    }
+                } else if let Some(key) = self.archives.locate_archive(command, slot, path, name)? {
+                    return Ok(Some(key));
                 }
             }
         }

@@ -1,12 +1,22 @@
 //! Raw image bytes: next-read hint (0x140035a90/0x140036820) and LRU
 //! (0x140037370/0x140037470). This is separate from CPZ index and decoded-image storage.
 use super::ImageRead;
-use crate::{cpz::lookup_key, resources::ResourceSource};
+use crate::{
+    cpz::lookup_key,
+    resources::{ArchiveEntryKey, ResourceSource},
+};
 use std::{collections::VecDeque, error::Error};
+
+struct Entry {
+    key: Vec<u8>,
+    bytes: Vec<u8>,
+    /// Immutable archive entry that supplied `bytes`, if any (None for loose files / mocks).
+    origin: Option<ArchiveEntryKey>,
+}
 
 pub(super) struct Cache {
     armed: bool,
-    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: VecDeque<Entry>,
     bytes: usize,
     limit: usize,
     max_entries: usize,
@@ -28,11 +38,28 @@ impl Cache {
     pub(super) fn set_limit(&mut self, bytes: usize) {
         self.limit = bytes;
         while self.bytes > self.limit {
-            self.bytes -= self.entries.pop_back().expect("over limit").1.len();
+            self.bytes -= self.entries.pop_back().expect("over limit").bytes.len();
         }
     }
     pub(super) fn arm(&mut self) {
         self.armed = true;
+    }
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed
+    }
+    /// Returns `Some(origin)` when `name` is currently cached in the `0x203f` raw cache
+    /// (`origin` is `Some(key)` when those bytes came from an immutable archive entry, or
+    /// `None` when they came from a loose file / non-archive source), and `None` on a miss.
+    pub(super) fn entry_origin(
+        &self,
+        name: &[u8],
+    ) -> Result<Option<Option<ArchiveEntryKey>>, Box<dyn Error + Send + Sync>> {
+        let key = lookup_key(name)?;
+        Ok(self
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.origin))
     }
     pub(super) fn read(
         &mut self,
@@ -59,37 +86,43 @@ impl Cache {
             return Ok(source.read(name)?.map(|bytes| ImageRead {
                 bytes,
                 cache_key: None,
+                origin: None,
             }));
         }
         let key = lookup_key(name)?;
-        if let Some(index) = self.entries.iter().position(|(name, _)| *name == key) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
             let entry = self.entries.remove(index).expect("found above");
-            let result = entry.1.clone();
+            let result = entry.bytes.clone();
+            let origin = entry.origin;
             self.entries.push_front(entry);
             return Ok(Some(ImageRead {
                 bytes: result,
                 cache_key: None,
+                origin,
             }));
         }
+        let origin = source.locate(name)?;
         let Some(bytes) = source.read(name)? else {
             return Ok(None);
         };
         Ok(Some(ImageRead {
             bytes,
             cache_key: Some(key),
+            origin,
         }))
     }
     pub(super) fn finish(&mut self, read: ImageRead) {
         let ImageRead {
             bytes,
             cache_key: Some(key),
+            origin,
         } = read
         else {
             return;
         };
         // Recursive reads may have inserted the same key in the meantime.
-        if let Some(index) = self.entries.iter().position(|(name, _)| *name == key) {
-            self.bytes -= self.entries.remove(index).expect("found above").1.len();
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+            self.bytes -= self.entries.remove(index).expect("found above").bytes.len();
         }
         // An oversized insertion evicts all entries, including itself, in the original.
         // Keep ownership of the returned bytes and never reproduce a freed buffer access.
@@ -98,9 +131,9 @@ impl Cache {
             self.bytes = 0;
         } else {
             self.bytes += bytes.len();
-            self.entries.push_front((key, bytes));
+            self.entries.push_front(Entry { key, bytes, origin });
             while self.bytes > self.limit || self.entries.len() > self.max_entries {
-                self.bytes -= self.entries.pop_back().expect("over limit").1.len();
+                self.bytes -= self.entries.pop_back().expect("over limit").bytes.len();
             }
         }
     }
@@ -189,7 +222,7 @@ mod tests {
         assert!(cache.entries.is_empty());
         cache.finish(inner);
         cache.finish(outer);
-        assert_eq!(cache.entries.front().unwrap().0, b"outer");
+        assert_eq!(cache.entries.front().unwrap().key, b"outer");
         source.0.insert(b"third".to_vec(), vec![3]);
         read(&mut cache, &mut source, b"third");
         source.0.clear();

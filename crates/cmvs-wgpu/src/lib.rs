@@ -17,7 +17,7 @@ mod bindings;
 mod frame_cache;
 mod sampling;
 use frame_cache::FrameKey;
-use sampling::{Mipmaps, Sampling};
+use sampling::{Mipmaps, Readback, Sampling};
 mod textures;
 use textures::{Shared, Texture, TexturePool, Weak};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -40,6 +40,7 @@ pub struct GpuFrame {
     queue: wgpu::Queue,
     size: [u32; 2],
     logical_size: [u32; 2],
+    readback: Option<Arc<Readback>>,
 }
 impl GpuFrame {
     /// Logical canvas dimensions expected by engine captures and presentation viewports.
@@ -50,8 +51,12 @@ impl GpuFrame {
     pub fn render_dimensions(&self) -> [u32; 2] {
         self.size
     }
-    fn begin_read(&self) -> wgpu::Buffer {
-        let [w, h] = self.size;
+    fn copy_texture_readback(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        [w, h]: [u32; 2],
+    ) -> wgpu::Buffer {
         let pitch = (w * 4).div_ceil(256) * 256;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame readback"),
@@ -59,9 +64,8 @@ impl GpuFrame {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            self.target.texture.as_image_copy(),
+            texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -76,12 +80,37 @@ impl GpuFrame {
                 depth_or_array_layers: 1,
             },
         );
+        buffer
+    }
+    fn begin_read_native(&self) -> wgpu::Buffer {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let buffer = self.copy_texture_readback(&mut encoder, &self.target.texture, self.size);
         self.queue.submit([encoder.finish()]);
         buffer
     }
+    /// Starts an asynchronous GPU readback for logical dimensions. When high-res scaling
+    /// is active and a GPU readback downsampler is attached, performs premultiplied box-area
+    /// downsampling on the GPU so only the logical-sized buffer crosses the PCIe/mapping path.
+    fn begin_read_logical(&self) -> (wgpu::Buffer, bool) {
+        if self.size != self.logical_size
+            && let Some(readback) = &self.readback
+        {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let downsampled = readback.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.target.view,
+                self.logical_size,
+            );
+            let buffer = self.copy_texture_readback(&mut encoder, &downsampled, self.logical_size);
+            self.queue.submit([encoder.finish()]);
+            return (buffer, true);
+        }
+        (self.begin_read_native(), false)
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    fn map_read(&self) -> Result<wgpu::Buffer> {
-        let buffer = self.begin_read();
+    fn map_buffer(&self, buffer: wgpu::Buffer) -> Result<wgpu::Buffer> {
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -92,19 +121,20 @@ impl GpuFrame {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(&self) -> Result<RgbaImage> {
-        let buffer = self.map_read()?;
-        self.finish_read_logical(&buffer)
+        let (buffer, downsampled_on_gpu) = self.begin_read_logical();
+        let buffer = self.map_buffer(buffer)?;
+        self.finish_read_logical(&buffer, downsampled_on_gpu)
     }
     /// Reads back the raw GPU render target without downsampling to logical dimensions.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_native(&self) -> Result<RgbaImage> {
-        let buffer = self.map_read()?;
-        self.finish_read(&buffer)
+        let buffer = self.map_buffer(self.begin_read_native())?;
+        self.finish_read_sized(&buffer, self.size)
     }
     /// Browser mappings complete through the event loop, without blocking the Worker.
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(&self) -> Result<RgbaImage> {
-        let buffer = self.begin_read();
+        let (buffer, downsampled_on_gpu) = self.begin_read_logical();
         let state = Arc::new(Mutex::new((None, None::<std::task::Waker>)));
         let callback = state.clone();
         buffer
@@ -128,11 +158,15 @@ impl GpuFrame {
             }
         })
         .await?;
-        self.finish_read_logical(&buffer)
+        self.finish_read_logical(&buffer, downsampled_on_gpu)
     }
-    fn finish_read_logical(&self, buffer: &wgpu::Buffer) -> Result<RgbaImage> {
-        if self.size == self.logical_size {
-            return self.finish_read(buffer);
+    fn finish_read_logical(
+        &self,
+        buffer: &wgpu::Buffer,
+        downsampled_on_gpu: bool,
+    ) -> Result<RgbaImage> {
+        if downsampled_on_gpu || self.size == self.logical_size {
+            return self.finish_read_sized(buffer, self.logical_size);
         }
         let [w, _] = self.size;
         let pitch = (w * 4).div_ceil(256) * 256;
@@ -142,14 +176,20 @@ impl GpuFrame {
         buffer.unmap();
         Ok(image?)
     }
-    fn finish_read(&self, buffer: &wgpu::Buffer) -> Result<RgbaImage> {
-        let [w, h] = self.size;
-        let pitch = (w * 4).div_ceil(256) * 256;
+    fn finish_read_sized(&self, buffer: &wgpu::Buffer, [w, h]: [u32; 2]) -> Result<RgbaImage> {
+        let row_bytes = (w * 4) as usize;
+        let pitch = row_bytes.div_ceil(256) * 256;
         let bytes = buffer.slice(..).get_mapped_range()?;
-        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-        for row in bytes.chunks_exact(pitch as usize) {
-            pixels.extend_from_slice(&row[..(w * 4) as usize]);
-        }
+        let total = row_bytes * h as usize;
+        let pixels = if pitch == row_bytes {
+            bytes[..total].to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(total);
+            for row in bytes.chunks_exact(pitch).take(h as usize) {
+                pixels.extend_from_slice(&row[..row_bytes]);
+            }
+            pixels
+        };
         drop(bytes);
         buffer.unmap();
         Ok(RgbaImage::new(w, h, pixels)?)
@@ -231,6 +271,214 @@ fn downsample_area_rows(
     }
     RgbaImage::new(dst_w, dst_h, out)
 }
+/// Exact bit-identical replacement for `((u16::from(c) * alpha + 127) / 255) as u8`
+/// across all `256 * 256` `(c, alpha)` pairs, without integer division.
+#[inline(always)]
+fn premul_u8(c: u8, alpha: u16) -> u8 {
+    let t = u16::from(c) * alpha + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Converts straight RGBA bytes into premultiplied RGBA inside a reusable scratch buffer.
+/// Uses AVX2/SSE2 on x86-64 and NEON on AArch64, with bit-identical scalar fallback.
+fn premultiply_rgba<'a>(src: &[u8], dst: &'a mut Vec<u8>) -> &'a [u8] {
+    let len = src.len();
+    if dst.len() < len {
+        dst.resize(len, 0);
+    }
+    let out = &mut dst[..len];
+    let offset = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut done = 0usize;
+            if is_x86_feature_detected!("avx2") && len >= 32 {
+                // SAFETY: AVX2 support verified; `out` and `src` have equal length `len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    done = premultiply_rgba_avx2(src, out);
+                }
+            }
+            if len - done >= 16 {
+                // SAFETY: SSE2 is baseline on x86-64; sub-slices have equal length.
+                #[allow(unsafe_code)]
+                unsafe {
+                    done += premultiply_rgba_sse2(&src[done..], &mut out[done..]);
+                }
+            }
+            done
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if len >= 64 {
+                // SAFETY: NEON is baseline on AArch64; `out` and `src` have equal length `len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    premultiply_rgba_neon(src, out)
+                }
+            } else {
+                0
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            0
+        }
+    };
+
+    premultiply_rgba_scalar(&src[offset..], &mut out[offset..]);
+    out
+}
+
+fn premultiply_rgba_scalar(src: &[u8], out: &mut [u8]) {
+    let (src_chunks, src_tail) = src.as_chunks::<32>();
+    let (dst_chunks, dst_tail) = out.as_chunks_mut::<32>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let a_and = s[3] & s[7] & s[11] & s[15] & s[19] & s[23] & s[27] & s[31];
+        if a_and == 255 {
+            *d = *s;
+            continue;
+        }
+        let a_or = s[3] | s[7] | s[11] | s[15] | s[19] | s[23] | s[27] | s[31];
+        if a_or == 0 {
+            *d = [0u8; 32];
+            continue;
+        }
+        for k in 0..8 {
+            let off = k * 4;
+            let a = u16::from(s[off + 3]);
+            d[off] = premul_u8(s[off], a);
+            d[off + 1] = premul_u8(s[off + 1], a);
+            d[off + 2] = premul_u8(s[off + 2], a);
+            d[off + 3] = s[off + 3];
+        }
+    }
+    for (s, d) in src_tail
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_tail.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u16::from(s[3]);
+        d[0] = premul_u8(s[0], a);
+        d[1] = premul_u8(s[1], a);
+        d[2] = premul_u8(s[2], a);
+        d[3] = s[3];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn premultiply_rgba_avx2(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi8(-1);
+    let c128 = _mm256_set1_epi16(128);
+    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= src.len() == out.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let eq_ff = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, ones)) as u32;
+            if (eq_ff & 0x8888_8888) == 0x8888_8888 {
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), v);
+                i += 32;
+                continue;
+            }
+            let eq_zero = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+            if (eq_zero & 0x8888_8888) == 0x8888_8888 {
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), zero);
+                i += 32;
+                continue;
+            }
+            let lo = _mm256_unpacklo_epi8(v, zero);
+            let hi = _mm256_unpackhi_epi8(v, zero);
+            let a_lo = _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(lo));
+            let a_hi = _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(hi));
+            let t_lo = _mm256_add_epi16(_mm256_mullo_epi16(lo, a_lo), c128);
+            let r_lo = _mm256_srli_epi16::<8>(_mm256_add_epi16(t_lo, _mm256_srli_epi16::<8>(t_lo)));
+            let t_hi = _mm256_add_epi16(_mm256_mullo_epi16(hi, a_hi), c128);
+            let r_hi = _mm256_srli_epi16::<8>(_mm256_add_epi16(t_hi, _mm256_srli_epi16::<8>(t_hi)));
+            let packed = _mm256_packus_epi16(r_lo, r_hi);
+            let result = _mm256_blendv_epi8(packed, v, alpha_mask);
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), result);
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn premultiply_rgba_sse2(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 16;
+    let zero = _mm_setzero_si128();
+    let c128 = _mm_set1_epi16(128);
+    let alpha_mask = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= src.len() == out.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let lo = _mm_unpacklo_epi8(v, zero);
+            let hi = _mm_unpackhi_epi8(v, zero);
+            let a_lo = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(lo));
+            let a_hi = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(hi));
+            let t_lo = _mm_add_epi16(_mm_mullo_epi16(lo, a_lo), c128);
+            let r_lo = _mm_srli_epi16::<8>(_mm_add_epi16(t_lo, _mm_srli_epi16::<8>(t_lo)));
+            let t_hi = _mm_add_epi16(_mm_mullo_epi16(hi, a_hi), c128);
+            let r_hi = _mm_srli_epi16::<8>(_mm_add_epi16(t_hi, _mm_srli_epi16::<8>(t_hi)));
+            let packed = _mm_packus_epi16(r_lo, r_hi);
+            let result = _mm_or_si128(
+                _mm_andnot_si128(alpha_mask, packed),
+                _mm_and_si128(alpha_mask, v),
+            );
+            _mm_storeu_si128(out.as_mut_ptr().add(i).cast::<__m128i>(), result);
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn premultiply_rgba_neon(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    let chunks = src.len() / 64;
+    let c128 = vdupq_n_u16(128);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 64 <= src.len() == out.len()`.
+        unsafe {
+            let rgba = vld4q_u8(src.as_ptr().add(i));
+            let a = rgba.3;
+            let a_lo = vget_low_u8(a);
+            let a_hi = vget_high_u8(a);
+            let premul_lane = |ch: uint8x16_t| -> uint8x16_t {
+                let t_lo = vaddq_u16(vmull_u8(vget_low_u8(ch), a_lo), c128);
+                let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+                let t_hi = vaddq_u16(vmull_u8(vget_high_u8(ch), a_hi), c128);
+                let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+                vcombine_u8(r_lo, r_hi)
+            };
+            let result = uint8x16x4_t(
+                premul_lane(rgba.0),
+                premul_lane(rgba.1),
+                premul_lane(rgba.2),
+                a,
+            );
+            vst4q_u8(out.as_mut_ptr().add(i), result);
+        }
+        i += 64;
+    }
+    i
+}
+
 struct Cached {
     target: Shared<Texture>,
     bytes: usize,
@@ -246,6 +494,7 @@ pub struct Renderer {
     pipelines: [wgpu::RenderPipeline; 3],
     cache: HashMap<(CacheKey, Sampling), Cached>,
     mipmaps: Option<Mipmaps>,
+    readback: Option<Arc<Readback>>,
     cache_bytes: usize,
     frames: HashMap<(u64, bool), Cached>,
     canvases: TexturePool,
@@ -259,6 +508,10 @@ pub struct Renderer {
     viewport_size: Option<[u32; 2]>,
     last_composition: Option<(FrameKey, GpuFrame)>,
     draw_bytes: Vec<u8>,
+    upload_scratch: Vec<u8>,
+    draws_scratch: Vec<(usize, wgpu::BindGroup, u32)>,
+    inputs_scratch: HashMap<(CacheKey, Sampling), Shared<Texture>>,
+    has_uncached_bindings: bool,
     pub uploaded_bytes: u64,
 }
 impl Renderer {
@@ -416,6 +669,7 @@ impl Renderer {
             pipelines,
             cache: HashMap::new(),
             mipmaps: None,
+            readback: None,
             cache_bytes: 0,
             frames: HashMap::new(),
             canvases: TexturePool::new(
@@ -441,6 +695,10 @@ impl Renderer {
             viewport_size: None,
             last_composition: None,
             draw_bytes: Vec::new(),
+            upload_scratch: Vec::new(),
+            draws_scratch: Vec::new(),
+            inputs_scratch: HashMap::new(),
+            has_uncached_bindings: false,
             uploaded_bytes: 0,
         };
         renderer.check()?;
@@ -521,6 +779,8 @@ impl Renderer {
                 },
             );
             self.cache_bytes += bytes;
+        } else {
+            self.has_uncached_bindings = true;
         }
         Ok(texture)
     }
@@ -592,16 +852,8 @@ impl Renderer {
     }
     fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
-        let mut converted;
         let pixels = if premultiplied {
-            converted = image.pixels().to_vec();
-            for pixel in converted.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(pixel[3]);
-                for c in &mut pixel[..3] {
-                    *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
-                }
-            }
-            &converted[..]
+            premultiply_rgba(image.pixels(), &mut self.upload_scratch)
         } else {
             image.pixels()
         };
@@ -616,6 +868,11 @@ impl Renderer {
             target.texture.size(),
         );
         self.uploaded_bytes += image.pixels().len() as u64;
+        // Release unusually large premultiply scratch spikes while keeping normal scene buffers warm.
+        if premultiplied && self.upload_scratch.capacity() > (16 << 20) {
+            self.upload_scratch.clear();
+            self.upload_scratch.shrink_to(4 << 20);
+        }
     }
     pub fn render(&mut self, frame: &RenderFrame<'_>) -> Result<GpuFrame> {
         self.check()?;
@@ -670,6 +927,7 @@ impl Renderer {
             return Err("invalid GPU canvas size".into());
         }
         self.bindings.clear();
+        self.has_uncached_bindings = false;
         let target = self.movie_textures.acquire(&self.device, [w, h]);
         self.write_image(&target, image, false);
         if let Some(scaling) = &mut self.scaling {
@@ -681,12 +939,14 @@ impl Renderer {
             queue: self.queue.clone(),
             size: [w, h],
             logical_size: [w, h],
+            readback: None,
         })
     }
     /// Preserves the source alpha for the desktop checkerboard preview path.
     pub fn preview_image(&mut self, image: &RgbaImage) -> Result<GpuFrame> {
         self.frame_start = self.clock;
         self.bindings.clear();
+        self.has_uncached_bindings = false;
         let target = self.texture(image, Sampling::default())?;
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
@@ -697,6 +957,7 @@ impl Renderer {
             queue: self.queue.clone(),
             size: [image.width(), image.height()],
             logical_size: [image.width(), image.height()],
+            readback: None,
         })
     }
     /// Scales an image to fit an opaque canvas entirely on the GPU.
@@ -739,7 +1000,9 @@ impl Renderer {
         let high_res = render_size != size;
         let target = self.canvases.acquire(&self.device, render_size);
         let dummy = Shared::clone(&self.white);
-        let mut draws = Vec::with_capacity(commands.len());
+        let mut draws = std::mem::take(&mut self.draws_scratch);
+        draws.clear();
+        draws.reserve(commands.len());
         let mut resolved = Vec::with_capacity(commands.len());
         for command in commands {
             let mut draw = shader_draw(command, size);
@@ -772,7 +1035,8 @@ impl Renderer {
         }
         // Pin every input until submission: an eviction or transient uncached upload
         // must remain alive until the command encoder is submitted.
-        let mut inputs = HashMap::new();
+        let mut inputs = std::mem::take(&mut self.inputs_scratch);
+        inputs.clear();
         for (index, (draw, sampling)) in resolved.into_iter().enumerate() {
             let mode = match draw.blend {
                 ShaderBlend::Replace => 0,
@@ -835,7 +1099,10 @@ impl Renderer {
         }
         self.bindings.upload(&self.queue);
         self.queue.submit([encoder.finish()]);
-        drop(inputs);
+        draws.clear();
+        self.draws_scratch = draws;
+        inputs.clear();
+        self.inputs_scratch = inputs;
         while self.frames.len() > FRAME_TEXTURES {
             let oldest = self
                 .frames
@@ -844,24 +1111,40 @@ impl Renderer {
                 .map(|(id, _)| *id)
                 .expect("frame entry");
             self.frames.remove(&oldest);
+            self.has_uncached_bindings = true;
         }
-        self.bindings.retain(
-            self.cache
-                .values()
-                .chain(self.frames.values())
-                .map(|c| &c.target.view)
-                .chain(std::iter::once(&self.white.view)),
-        );
+        if self.has_uncached_bindings {
+            self.bindings.retain(
+                self.cache
+                    .values()
+                    .chain(self.frames.values())
+                    .map(|c| &c.target.view)
+                    .chain(std::iter::once(&self.white.view)),
+            );
+            self.has_uncached_bindings = false;
+        } else {
+            self.bindings.retain_used();
+        }
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
         self.check()?;
+        let readback = if high_res {
+            let device = &self.device;
+            Some(Arc::clone(
+                self.readback
+                    .get_or_insert_with(|| Arc::new(Readback::new(device))),
+            ))
+        } else {
+            None
+        };
         Ok(GpuFrame {
             target,
             device: self.device.clone(),
             queue: self.queue.clone(),
             size: render_size,
             logical_size: size,
+            readback,
         })
     }
 }
@@ -1817,6 +2100,116 @@ mod tests {
         assert_eq!(gpu.resolved_render_size([8, 4]), [8, 4]);
         gpu.set_viewport_size(Some([40, 20]));
         assert_eq!(gpu.resolved_render_size([8, 4]), [24, 12]);
+        gpu.check().unwrap();
+    }
+
+    #[test]
+    fn premultiply_rgba_matches_exact_division_for_all_pairs() {
+        for c in 0u8..=255 {
+            for a in 0u8..=255 {
+                let expected = ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                assert_eq!(premul_u8(c, u16::from(a)), expected, "c={c}, a={a}");
+            }
+        }
+        // Exercise all-opaque chunk, all-transparent chunk, mixed chunk, SSE2 16B tail,
+        // and unaligned 4B tail — plus all 65,536 (c, a) pairs through the SIMD path.
+        let mut src = Vec::new();
+        for i in 0..8u8 {
+            src.extend_from_slice(&[i * 31, i * 17, i * 13, 255]);
+        }
+        for i in 0..8u8 {
+            src.extend_from_slice(&[i * 23, i * 19, i * 11, 0]);
+        }
+        for a in 0u8..=255 {
+            for c in (0u8..=255).step_by(3) {
+                src.extend_from_slice(&[c, c.wrapping_add(1), c.wrapping_add(2), a]);
+            }
+        }
+        for i in 0..13u8 {
+            src.extend_from_slice(&[
+                i.wrapping_mul(21),
+                255u8.wrapping_sub(i.wrapping_mul(19)),
+                i.wrapping_mul(17),
+                i.wrapping_mul(23),
+            ]);
+        }
+        let mut scratch = Vec::new();
+        let actual = premultiply_rgba(&src, &mut scratch);
+        let expected: Vec<u8> = src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| {
+                let a = u16::from(px[3]);
+                [
+                    ((u16::from(px[0]) * a + 127) / 255) as u8,
+                    ((u16::from(px[1]) * a + 127) / 255) as u8,
+                    ((u16::from(px[2]) * a + 127) / 255) as u8,
+                    px[3],
+                ]
+            })
+            .collect();
+        assert_eq!(actual, expected.as_slice());
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn gpu_readback_downsampler_matches_cpu_fractional_and_transparent() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
+        let (gpu, _) = Renderer::new(&instance, None).unwrap();
+        let mut src_px = Vec::with_capacity(6 * 6 * 4);
+        for y in 0..6usize {
+            for x in 0..6usize {
+                let px = if y < 3 {
+                    if x < 3 {
+                        [255u8, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    }
+                } else {
+                    [0, 255, 0, 0]
+                };
+                src_px.extend_from_slice(&px);
+            }
+        }
+        let target = Texture::with_format(
+            &gpu.device,
+            [6, 6],
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        gpu.queue.write_texture(
+            target.texture.as_image_copy(),
+            &src_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(24),
+                rows_per_image: Some(6),
+            },
+            target.texture.size(),
+        );
+        let readback = Arc::new(Readback::new(&gpu.device));
+        for logical in [[4, 4], [3, 3]] {
+            let frame = GpuFrame {
+                target: Shared::clone(&target),
+                device: gpu.device.clone(),
+                queue: gpu.queue.clone(),
+                size: [6, 6],
+                logical_size: logical,
+                readback: Some(Arc::clone(&readback)),
+            };
+            let actual = frame.read().unwrap();
+            let expected = downsample_area_rows(&src_px, 24, [6, 6], logical).unwrap();
+            for (i, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 1,
+                    "logical={logical:?} byte={i}: gpu={a} != cpu={b}"
+                );
+            }
+        }
         gpu.check().unwrap();
     }
 }

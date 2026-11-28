@@ -10,6 +10,8 @@ pub struct FrameBudget {
     remaining: usize,
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     deadline: Option<Instant>,
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    check_countdown: u8,
 }
 impl FrameBudget {
     pub fn steps(steps: usize) -> Self {
@@ -17,6 +19,8 @@ impl FrameBudget {
             remaining: steps,
             #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             deadline: None,
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            check_countdown: 0,
         }
     }
     /// Limit a slice by the platform monotonic clock. Bare WebAssembly hosts use step budgets.
@@ -25,12 +29,20 @@ impl FrameBudget {
         Self {
             remaining: usize::MAX,
             deadline: Instant::now().checked_add(duration),
+            check_countdown: 0,
         }
     }
     fn take(&mut self) -> bool {
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return false;
+        if let Some(end) = self.deadline {
+            if self.check_countdown == 0 {
+                if Instant::now() >= end {
+                    return false;
+                }
+                self.check_countdown = 15;
+            } else {
+                self.check_countdown -= 1;
+            }
         }
         if self.remaining == 0 {
             return false;

@@ -148,6 +148,12 @@ impl DrawBindings {
             .retain(|(views, _), group| group.used && views.iter().all(|view| live.contains(view)));
     }
 
+    /// Fast path when every texture bound in this frame is guaranteed to remain in
+    /// the live cache, frame pool, or white dummy texture.
+    pub fn retain_used(&mut self) {
+        self.groups.retain(|_, group| group.used);
+    }
+
     pub fn clear(&mut self) {
         self.groups.clear();
     }

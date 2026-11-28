@@ -247,21 +247,32 @@ pub(super) fn file_index_with_step(bytes: &mut [u8], directory: u32, keys: &Keys
 
 pub(super) fn resource(bytes: &mut [u8], keys: &Keys, seed: u32) {
     let table = table(keys.digest[3], keys.key);
-    let key_bytes: [u8; 96] =
+    let key_bytes: [u8; 64] =
         std::array::from_fn(|i| (keys.digest[1] >> 2) as u8 ^ table[TABLE_BYTES[i] as usize]);
-    let decrypt: [u32; 24] = std::array::from_fn(|i| word(&key_bytes[i * 4..]) ^ seed);
+    let decrypt: [u32; 16] = std::array::from_fn(|i| word(&key_bytes[i * 4..]) ^ seed);
+    let decrypt_shr: [u32; 16] = std::array::from_fn(|i| decrypt[i] >> 1);
+    let digest = keys.digest;
     let mut key = 0x2748c39eu32;
-    let mut flag = 10;
-    for chunk in bytes.as_chunks_mut::<4>().0 {
-        let value = ((decrypt[flag] >> 1) ^ decrypt[((key >> 6) & 15) as usize] ^ word(chunk))
+    let mut flag = 10usize;
+    let mut decrypt_word = |chunk: &mut [u8; 4]| {
+        let value = (decrypt_shr[flag] ^ decrypt[((key >> 6) & 15) as usize] ^ word(chunk))
             .wrapping_sub(seed)
-            ^ keys.digest[(key & 3) as usize];
-        chunk.copy_from_slice(&value.to_le_bytes());
+            ^ digest[(key & 3) as usize];
+        *chunk = value.to_le_bytes();
         key = key.wrapping_add(seed).wrapping_add(value);
         flag = (flag + 1) & 15;
+    };
+    let (blocks, rest) = bytes.as_chunks_mut::<64>();
+    for block in blocks {
+        for chunk in block.as_chunks_mut::<4>().0 {
+            decrypt_word(chunk);
+        }
     }
-    let tail = bytes.len() / 4 * 4;
-    for byte in &mut bytes[tail..] {
+    let (words, tail) = rest.as_chunks_mut::<4>();
+    for chunk in words {
+        decrypt_word(chunk);
+    }
+    for byte in tail {
         *byte = table[(*byte ^ 0xae) as usize];
     }
 }

@@ -9,7 +9,7 @@
 // Format reference: pinned MIT CMVS-Engine PB3B.cpp/CPB.cpp/JBP1.cpp;
 // implementation checked against the analyzed binary.
 use crate::{FormatError, MAX_PAYLOAD, image::DecodeThreads, jbp1, raster::RgbaImage};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 const NAME_KEY: [u8; 16] = [
     0xa6, 0x75, 0xf3, 0x9c, 0xc5, 0x69, 0x78, 0xa3, 0x3e, 0xa5, 0x4f, 0x79, 0x59, 0xfe, 0x3a, 0xc7,
@@ -120,38 +120,36 @@ pub(crate) fn lzss_prefix(
     // before the first write reached that slot. No ring is kept.
     let mut at = 0;
     let mut token = 0;
-    let mut output = vec![0u8; expected];
-    let mut length = 0;
-    while length < expected {
+    let mut output = Vec::with_capacity(expected);
+    while output.len() < expected {
         let flag = *flags
-            .get(token / 8)
+            .get(token >> 3)
             .ok_or(FormatError("truncated PB3 LZSS flag plane"))?;
         if flag == 0
-            && token % 8 == 0
-            && expected - length >= 8
+            && (token & 7) == 0
+            && expected - output.len() >= 8
             && let Some(values) = data.get(at..at + 8)
         {
             // Eight literals.
-            let values: &[u8; 8] = values.try_into().unwrap();
-            let target: &mut [u8; 8] = (&mut output[length..length + 8]).try_into().unwrap();
-            *target = *values;
+            output.extend_from_slice(values);
             token += 8;
             at += 8;
-            length += 8;
             continue;
         }
         // A flag byte covers up to eight tokens; stop early once the output is complete.
-        for bit in token % 8..8 {
+        for bit in (token & 7)..8 {
+            let length = output.len();
             if length == expected {
                 break;
             }
             token += 1;
             if flag & (128 >> bit) == 0 {
-                output[length] = *data
-                    .get(at)
-                    .ok_or(FormatError("truncated PB3 LZSS literal"))?;
+                output.push(
+                    *data
+                        .get(at)
+                        .ok_or(FormatError("truncated PB3 LZSS literal"))?,
+                );
                 at += 1;
-                length += 1;
             } else {
                 let pair = u16_at(data, at)?;
                 at += 2;
@@ -165,19 +163,32 @@ pub(crate) fn lzss_prefix(
                     d => d,
                 };
                 if length >= distance {
-                    for i in length..length + n {
-                        output[i] = output[i - distance];
+                    if distance >= n {
+                        let start = length - distance;
+                        output.extend_from_within(start..start + n);
+                    } else if distance == 1 {
+                        let byte = output[length - 1];
+                        output.resize(length + n, byte);
+                    } else {
+                        let mut rem = n;
+                        while rem > 0 {
+                            let chunk = rem.min(distance);
+                            let start = output.len() - distance;
+                            output.extend_from_within(start..start + chunk);
+                            rem -= chunk;
+                        }
                     }
                 } else {
-                    for i in length..length + n {
-                        output[i] = if i >= distance {
-                            output[i - distance]
-                        } else {
-                            0
-                        };
+                    let zeros = (distance - length).min(n);
+                    output.resize(length + zeros, 0);
+                    let mut rem = n - zeros;
+                    while rem > 0 {
+                        let chunk = rem.min(distance);
+                        let start = output.len() - distance;
+                        output.extend_from_within(start..start + chunk);
+                        rem -= chunk;
                     }
                 }
-                length += n;
             }
         }
     }
@@ -190,15 +201,19 @@ fn decode_delta(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaIm
         return Err(FormatError("PB3 type 5 requires 32 bits per pixel"));
     }
     let count = usize::from(h.width) * usize::from(h.height);
-    let planes = map_planes(threads, count, &[0, 1, 2, 3], |&plane| {
+    let mut specs = Vec::with_capacity(4);
+    for plane in 0..4 {
         let flag_at = offset(84, u32_at(raw, 52 + plane * 8)?)?;
         let data_at = offset(84, u32_at(raw, 56 + plane * 8)?)?;
-        let flags = raw
-            .get(flag_at..data_at)
-            .ok_or(FormatError("invalid PB3 type-5 flag offsets"))?;
-        let data = raw
-            .get(data_at..)
-            .ok_or(FormatError("invalid PB3 type-5 data offset"))?;
+        if raw.get(flag_at..data_at).is_none() {
+            return Err(FormatError("invalid PB3 type-5 flag offsets"));
+        }
+        if raw.get(data_at..).is_none() {
+            return Err(FormatError("invalid PB3 type-5 data offset"));
+        }
+        specs.push((flag_at, data_at));
+    }
+    let decode_one = move |flags: &[u8], data: &[u8]| -> Result<Vec<u8>, FormatError> {
         let (mut values, _, _) = lzss_prefix(flags, data, count)?;
         let mut value = 0u8;
         for delta in &mut values {
@@ -206,7 +221,25 @@ fn decode_delta(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaIm
             *delta = value;
         }
         Ok(values)
-    })?;
+    };
+    let planes: Vec<Vec<u8>> = if threads.extra > 0 && count >= 1 << 16 {
+        let shared: Arc<[u8]> = Arc::from(raw);
+        let owned: Vec<(Arc<[u8]>, usize, usize)> = specs
+            .into_iter()
+            .map(|(flag_at, data_at)| (Arc::clone(&shared), flag_at, data_at))
+            .collect();
+        threads
+            .map_owned(owned, move |(buf, flag_at, data_at)| {
+                decode_one(&buf[flag_at..data_at], &buf[data_at..])
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, FormatError>>()?
+    } else {
+        specs
+            .into_iter()
+            .map(|(flag_at, data_at)| decode_one(&raw[flag_at..data_at], &raw[data_at..]))
+            .collect::<Result<Vec<_>, FormatError>>()?
+    };
     RgbaImage::new(
         u32::from(h.width),
         u32::from(h.height),
@@ -231,21 +264,261 @@ pub(crate) fn map_planes(
     threads.map(planes, decode).into_iter().collect()
 }
 
-/// RGBA from planes in file order; a missing alpha plane is opaque.
+/// RGBA from planes in file order (B, G, R[, A]); a missing alpha plane is opaque.
 pub(crate) fn interleave(planes: &[Vec<u8>], count: usize) -> Vec<u8> {
-    let mut pixels = vec![255; count * 4];
-    let [blue, green, red] = [&planes[0], &planes[1], &planes[2]];
-    let colors = red.iter().zip(green).zip(blue);
-    for ((pixel, ((r, g), b)), i) in pixels
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(colors)
-        .zip(0..)
+    let (blue, green, red) = (
+        &planes[0][..count],
+        &planes[1][..count],
+        &planes[2][..count],
+    );
+    let alpha = planes.get(3).map(|a| &a[..count]);
+
+    #[cfg(target_arch = "x86_64")]
     {
-        *pixel = [*r, *g, *b, planes.get(3).map_or(255, |alpha| alpha[i])];
+        if count >= 16 {
+            let mut pixels = Vec::with_capacity(count * 4);
+            // SAFETY: `pixels` has capacity `count * 4`; AVX2 + SSE2 write `done * 4`
+            // initialized bytes before `set_len`, and `interleave_tail` appends the rest.
+            #[allow(unsafe_code)]
+            unsafe {
+                let mut done = if is_x86_feature_detected!("avx2") && count >= 32 {
+                    interleave_avx2(blue, green, red, alpha, pixels.as_mut_ptr())
+                } else {
+                    0
+                };
+                done += interleave_sse2(
+                    &blue[done..],
+                    &green[done..],
+                    &red[done..],
+                    alpha.map(|a| &a[done..]),
+                    pixels.as_mut_ptr().add(done * 4),
+                );
+                pixels.set_len(done * 4);
+            }
+            let done = pixels.len() / 4;
+            interleave_tail(
+                &blue[done..],
+                &green[done..],
+                &red[done..],
+                alpha.map(|a| &a[done..]),
+                &mut pixels,
+            );
+            return pixels;
+        }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if count >= 16 {
+            let mut pixels = Vec::with_capacity(count * 4);
+            // SAFETY: NEON is baseline on AArch64; `pixels` has capacity `count * 4` and
+            // `interleave_neon` writes `done * 4` initialized bytes before `set_len`.
+            #[allow(unsafe_code)]
+            unsafe {
+                let done = interleave_neon(blue, green, red, alpha, pixels.as_mut_ptr());
+                pixels.set_len(done * 4);
+            }
+            let done = pixels.len() / 4;
+            interleave_tail(
+                &blue[done..],
+                &green[done..],
+                &red[done..],
+                alpha.map(|a| &a[done..]),
+                &mut pixels,
+            );
+            return pixels;
+        }
+    }
+
+    let mut pixels = Vec::with_capacity(count * 4);
+    interleave_tail(blue, green, red, alpha, &mut pixels);
     pixels
+}
+
+fn interleave_tail(
+    blue: &[u8],
+    green: &[u8],
+    red: &[u8],
+    alpha: Option<&[u8]>,
+    pixels: &mut Vec<u8>,
+) {
+    let count = blue.len();
+    if let Some(alpha) = alpha {
+        let mut i = 0;
+        let chunks = count / 8 * 8;
+        while i < chunks {
+            let mut block = [0u8; 32];
+            for k in 0..8 {
+                let p = i + k;
+                let off = k * 4;
+                block[off] = red[p];
+                block[off + 1] = green[p];
+                block[off + 2] = blue[p];
+                block[off + 3] = alpha[p];
+            }
+            pixels.extend_from_slice(&block);
+            i += 8;
+        }
+        for p in chunks..count {
+            pixels.extend_from_slice(&[red[p], green[p], blue[p], alpha[p]]);
+        }
+    } else {
+        let mut i = 0;
+        let chunks = count / 8 * 8;
+        while i < chunks {
+            let mut block = [0u8; 32];
+            for k in 0..8 {
+                let p = i + k;
+                let off = k * 4;
+                block[off] = red[p];
+                block[off + 1] = green[p];
+                block[off + 2] = blue[p];
+                block[off + 3] = 255;
+            }
+            pixels.extend_from_slice(&block);
+            i += 8;
+        }
+        for p in chunks..count {
+            pixels.extend_from_slice(&[red[p], green[p], blue[p], 255]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn interleave_avx2(
+    blue: &[u8],
+    green: &[u8],
+    red: &[u8],
+    alpha: Option<&[u8]>,
+    out: *mut u8,
+) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = blue.len() / 32;
+    let opaque = _mm256_set1_epi8(-1);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= blue.len()`, all planes have equal length, and `out` has
+        // space for `blue.len() * 4` bytes.
+        unsafe {
+            let vr = _mm256_loadu_si256(red.as_ptr().add(i).cast::<__m256i>());
+            let vg = _mm256_loadu_si256(green.as_ptr().add(i).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(blue.as_ptr().add(i).cast::<__m256i>());
+            let va = match alpha {
+                Some(a) => _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>()),
+                None => opaque,
+            };
+            let rg_lo = _mm256_unpacklo_epi8(vr, vg);
+            let rg_hi = _mm256_unpackhi_epi8(vr, vg);
+            let ba_lo = _mm256_unpacklo_epi8(vb, va);
+            let ba_hi = _mm256_unpackhi_epi8(vb, va);
+            let p0 = _mm256_unpacklo_epi16(rg_lo, ba_lo);
+            let p1 = _mm256_unpackhi_epi16(rg_lo, ba_lo);
+            let p2 = _mm256_unpacklo_epi16(rg_hi, ba_hi);
+            let p3 = _mm256_unpackhi_epi16(rg_hi, ba_hi);
+            let dst = out.add(i * 4);
+            _mm256_storeu_si256(
+                dst.cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(p0, p1),
+            );
+            _mm256_storeu_si256(
+                dst.add(32).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(p2, p3),
+            );
+            _mm256_storeu_si256(
+                dst.add(64).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x31>(p0, p1),
+            );
+            _mm256_storeu_si256(
+                dst.add(96).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x31>(p2, p3),
+            );
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn interleave_sse2(
+    blue: &[u8],
+    green: &[u8],
+    red: &[u8],
+    alpha: Option<&[u8]>,
+    out: *mut u8,
+) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = blue.len() / 16;
+    let opaque = _mm_set1_epi8(-1);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= blue.len()`, all planes have equal length, and `out` has
+        // space for `blue.len() * 4` bytes.
+        unsafe {
+            let vr = _mm_loadu_si128(red.as_ptr().add(i).cast::<__m128i>());
+            let vg = _mm_loadu_si128(green.as_ptr().add(i).cast::<__m128i>());
+            let vb = _mm_loadu_si128(blue.as_ptr().add(i).cast::<__m128i>());
+            let va = match alpha {
+                Some(a) => _mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>()),
+                None => opaque,
+            };
+            let rg_lo = _mm_unpacklo_epi8(vr, vg);
+            let rg_hi = _mm_unpackhi_epi8(vr, vg);
+            let ba_lo = _mm_unpacklo_epi8(vb, va);
+            let ba_hi = _mm_unpackhi_epi8(vb, va);
+            let dst = out.add(i * 4);
+            _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi16(rg_lo, ba_lo));
+            _mm_storeu_si128(
+                dst.add(16).cast::<__m128i>(),
+                _mm_unpackhi_epi16(rg_lo, ba_lo),
+            );
+            _mm_storeu_si128(
+                dst.add(32).cast::<__m128i>(),
+                _mm_unpacklo_epi16(rg_hi, ba_hi),
+            );
+            _mm_storeu_si128(
+                dst.add(48).cast::<__m128i>(),
+                _mm_unpackhi_epi16(rg_hi, ba_hi),
+            );
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn interleave_neon(
+    blue: &[u8],
+    green: &[u8],
+    red: &[u8],
+    alpha: Option<&[u8]>,
+    out: *mut u8,
+) -> usize {
+    use std::arch::aarch64::*;
+    let chunks = blue.len() / 16;
+    let opaque = vdupq_n_u8(255);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= blue.len()`, all planes have equal length, and `out` has
+        // space for `blue.len() * 4` bytes.
+        unsafe {
+            let vr = vld1q_u8(red.as_ptr().add(i));
+            let vg = vld1q_u8(green.as_ptr().add(i));
+            let vb = vld1q_u8(blue.as_ptr().add(i));
+            let va = match alpha {
+                Some(a) => vld1q_u8(a.as_ptr().add(i)),
+                None => opaque,
+            };
+            vst4q_u8(out.add(i * 4), uint8x16x4_t(vr, vg, vb, va));
+        }
+        i += 16;
+    }
+    i
 }
 
 fn offset(base: usize, relative: u32) -> Result<usize, FormatError> {
@@ -377,11 +650,11 @@ pub fn decode_with_base(raw: &[u8], base: RgbaImage) -> Result<RgbaImage, Format
 /// offset for 32 bits: 0x00/0xff bytes are followed by a repeat count, others stand alone.
 /// The original does not stop a run at the last pixel; Rust rejects such runs. The JBP1
 /// size must match the PB3 size, which the original uses unchecked for cropping.
-fn decode_jbp1(raw: &[u8], h: &Header) -> Result<RgbaImage, FormatError> {
+fn decode_jbp1(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaImage, FormatError> {
     if !matches!(h.bpp, 24 | 32) {
         return Err(FormatError("invalid PB3 JBP1 bit depth"));
     }
-    let image = jbp1::decode(&raw[52..])?;
+    let image = jbp1::decode_with(&raw[52..], threads)?;
     if image.width != h.width || image.height != h.height {
         return Err(FormatError("JBP1 size differs from the PB3 header"));
     }
@@ -445,7 +718,7 @@ pub fn decode(raw: &[u8]) -> Result<RgbaImage, FormatError> {
 pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, FormatError> {
     let h = Header::parse(raw)?;
     if matches!(h.kind, 2 | 3) {
-        return decode_jbp1(raw, &h);
+        return decode_jbp1(raw, &h, threads);
     }
     if h.kind == 7 {
         return decode_interleaved(raw, &h);
@@ -477,10 +750,7 @@ pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, Form
     }
     let block = h.block as usize;
     let tiles = width.div_ceil(block) * height.div_ceil(block);
-    let channels: Vec<usize> = (0..channels).collect();
-    let planes = map_planes(threads, count, &channels, |&channel| {
-        let f = &raw[flags[channel].clone()];
-        let c = &raw[data[channel].clone()];
+    let decode_channel = move |f: &[u8], c: &[u8]| -> Result<Vec<u8>, FormatError> {
         let flag_bytes = u32_at(f, 0)? as usize;
         let solid_bytes = u32_at(f, 4)? as usize;
         let literal_count = u32_at(f, 8)? as usize;
@@ -531,7 +801,21 @@ pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, Form
             return Err(FormatError("unused PB3 block values"));
         }
         Ok(plane)
-    })?;
+    };
+    let planes: Vec<Vec<u8>> = if threads.extra > 0 && count >= 1 << 16 {
+        let shared: Arc<[u8]> = Arc::from(raw);
+        let tasks = (0..channels)
+            .map(|ch| (Arc::clone(&shared), flags[ch].clone(), data[ch].clone()))
+            .collect();
+        threads
+            .map_owned(tasks, move |(buf, f, c)| decode_channel(&buf[f], &buf[c]))
+            .into_iter()
+            .collect::<Result<Vec<_>, FormatError>>()?
+    } else {
+        (0..channels)
+            .map(|ch| decode_channel(&raw[flags[ch].clone()], &raw[data[ch].clone()]))
+            .collect::<Result<Vec<_>, FormatError>>()?
+    };
     let pixels = interleave(&planes, count);
     RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
 }
@@ -692,5 +976,38 @@ mod tests {
         // 4096x4096 RGBA is exactly MAX_PAYLOAD bytes, so adding PB3 headers/flags exceeds MAX_PAYLOAD.
         let max_rgba = vec![255; MAX_PAYLOAD];
         assert!(encode_rgba(&max_rgba, 4096, 4096, EncodeDepth::Rgba32).is_err());
+    }
+}
+
+#[cfg(test)]
+mod interleave_tests {
+    use super::*;
+
+    #[test]
+    fn interleave_simd_matches_scalar_across_lengths_and_alpha_modes() {
+        for count in [
+            0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 95, 129,
+        ] {
+            let b: Vec<u8> = (0..count).map(|i| (i * 13 + 5) as u8).collect();
+            let g: Vec<u8> = (0..count).map(|i| (i * 29 + 11) as u8).collect();
+            let r: Vec<u8> = (0..count).map(|i| (i * 47 + 3) as u8).collect();
+            let a: Vec<u8> = (0..count).map(|i| (i * 71 + 19) as u8).collect();
+
+            let mut expected_opaque = Vec::with_capacity(count * 4);
+            interleave_tail(&b, &g, &r, None, &mut expected_opaque);
+            assert_eq!(
+                interleave(&[b.clone(), g.clone(), r.clone()], count),
+                expected_opaque,
+                "opaque mismatch at count={count}"
+            );
+
+            let mut expected_alpha = Vec::with_capacity(count * 4);
+            interleave_tail(&b, &g, &r, Some(&a), &mut expected_alpha);
+            assert_eq!(
+                interleave(&[b, g, r, a], count),
+                expected_alpha,
+                "alpha mismatch at count={count}"
+            );
+        }
     }
 }
