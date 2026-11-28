@@ -15,7 +15,8 @@ pub(super) struct DrawBindings {
     buffer: wgpu::Buffer,
     stride: u64,
     data: Vec<u8>,
-    groups: HashMap<[wgpu::TextureView; 3], Group>,
+    samplers: [wgpu::Sampler; 2],
+    groups: HashMap<([wgpu::TextureView; 3], bool), Group>,
 }
 
 impl DrawBindings {
@@ -26,6 +27,16 @@ impl DrawBindings {
             buffer: Self::buffer(device, stride),
             stride,
             data: Vec::new(),
+            samplers: [wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat].map(|address| {
+                device.create_sampler(&wgpu::SamplerDescriptor {
+                    address_mode_u: address,
+                    address_mode_v: address,
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    ..Default::default()
+                })
+            }),
             groups: HashMap::new(),
         }
     }
@@ -77,36 +88,46 @@ impl DrawBindings {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         views: [wgpu::TextureView; 3],
+        wrap: bool,
     ) -> wgpu::BindGroup {
-        let group = self.groups.entry(views).or_insert_with_key(|views| Group {
-            binding: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("scene textures"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.buffer,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(PARAM_BYTES),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&views[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&views[1]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&views[2]),
-                    },
-                ],
-            }),
-            used: true,
-        });
+        let group = self
+            .groups
+            .entry((views, wrap))
+            .or_insert_with_key(|(views, _)| Group {
+                binding: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("scene textures"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.buffer,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(PARAM_BYTES),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&views[0]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&views[1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&views[2]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(
+                                &self.samplers[usize::from(wrap)],
+                            ),
+                        },
+                    ],
+                }),
+                used: true,
+            });
         group.used = true;
         group.binding.clone()
     }
@@ -124,7 +145,7 @@ impl DrawBindings {
         // Keep only this scene's combinations of cached textures. Neither old
         // combinations nor evicted/oversized textures may extend cache residency.
         self.groups
-            .retain(|views, group| group.used && views.iter().all(|view| live.contains(view)));
+            .retain(|(views, _), group| group.used && views.iter().all(|view| live.contains(view)));
     }
 
     pub fn clear(&mut self) {

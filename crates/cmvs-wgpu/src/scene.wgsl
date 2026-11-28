@@ -3,6 +3,7 @@ struct Params { v: array<vec4<f32>, 70> }
 @group(0) @binding(1) var image: texture_2d<f32>;
 @group(0) @binding(2) var mask: texture_2d<f32>;
 @group(0) @binding(3) var screen: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn vs(@builtin(vertex_index) index: u32) -> Vertex {
     let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
@@ -39,6 +40,8 @@ fn load_filtered(
     if (opaque) {
         return vec4<f32>(c.rgb, 255.0);
     }
+    // AA source variants are uploaded premultiplied. High-res 1:1 bicubic uses the original.
+    if (p.v[0].w == 2.0) { return c; }
     return vec4<f32>(c.rgb * (c.a / 255.0), c.a);
 }
 fn catmull_rom(d: f32) -> f32 {
@@ -103,22 +106,9 @@ fn sample_linear_filtered(
     wrap: bool,
     opaque: bool,
 ) -> vec4<f32> {
-    let q = uv - 0.5;
-    let f = fract(q);
-    let xy = vec2<i32>(floor(q));
-    return mix(
-        mix(
-            load_filtered(t, xy, size, lo, hi, wrap, opaque),
-            load_filtered(t, xy + vec2<i32>(1, 0), size, lo, hi, wrap, opaque),
-            f.x,
-        ),
-        mix(
-            load_filtered(t, xy + vec2<i32>(0, 1), size, lo, hi, wrap, opaque),
-            load_filtered(t, xy + vec2<i32>(1, 1), size, lo, hi, wrap, opaque),
-            f.x,
-        ),
-        f.y,
-    );
+    let at = select(clamp(uv, vec2<f32>(lo) + 0.5, vec2<f32>(hi) + 0.5), uv, wrap);
+    let c = textureSampleLevel(t, linear_sampler, at / vec2<f32>(size), 0.0) * 255.0;
+    return select(c, vec4<f32>(c.rgb, 255.0), opaque);
 }
 fn sample_aa(
     t: texture_2d<f32>,
@@ -144,6 +134,14 @@ fn sample_aa(
         let s2 = sample_linear_filtered(t, uv + du * 0.375 + dv * 0.125, size, lo, hi, wrap, opaque);
         let s3 = sample_linear_filtered(t, uv + du * -0.125 + dv * 0.375, size, lo, hi, wrap, opaque);
         return (s0 + s1 + s2 + s3) * 0.25;
+    }
+    // Mip chains are only bound for whole static images. Keep directional taps
+    // for narrow footprints so thin edges retain their detail.
+    let area = abs(du.x * dv.y - du.y * dv.x);
+    if (textureNumLevels(t) > 1u && area >= 0.5 * step * step) {
+        let dim = vec2<f32>(size);
+        let c = textureSampleGrad(t, linear_sampler, uv / dim, du / dim, dv / dim) * 255.0;
+        return select(c, vec4<f32>(c.rgb, 255.0), opaque);
     }
     var sum = vec4<f32>(0.0);
     for (var yi = 0; yi < 4; yi += 1) {

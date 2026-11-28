@@ -15,7 +15,9 @@ use std::{
 pub use wgpu;
 mod bindings;
 mod frame_cache;
+mod sampling;
 use frame_cache::FrameKey;
+use sampling::{Mipmaps, Sampling};
 mod textures;
 use textures::{Shared, Texture, TexturePool, Weak};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -242,9 +244,10 @@ pub struct Renderer {
     bindings: bindings::DrawBindings,
     scaling: Option<present::Scaling>,
     pipelines: [wgpu::RenderPipeline; 3],
-    cache: HashMap<(u128, u32, u32), Cached>,
+    cache: HashMap<(CacheKey, Sampling), Cached>,
+    mipmaps: Option<Mipmaps>,
     cache_bytes: usize,
-    frames: HashMap<u64, Cached>,
+    frames: HashMap<(u64, bool), Cached>,
     canvases: TexturePool,
     movie_textures: TexturePool,
     white: Shared<Texture>,
@@ -316,13 +319,21 @@ impl Renderer {
                 binding,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Float {
+                        filterable: binding == 1,
+                    },
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
                 count: None,
             });
         }
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene bindings"),
             entries: &entries,
@@ -404,6 +415,7 @@ impl Renderer {
             scaling: None,
             pipelines,
             cache: HashMap::new(),
+            mipmaps: None,
             cache_bytes: 0,
             frames: HashMap::new(),
             canvases: TexturePool::new(
@@ -468,23 +480,24 @@ impl Renderer {
         }
         Ok(())
     }
-    fn texture(&mut self, image: &RgbaImage) -> Result<Shared<Texture>> {
+    fn texture(&mut self, image: &RgbaImage, sampling: Sampling) -> Result<Shared<Texture>> {
         let [w, h] = [image.width(), image.height()];
         if w > self.device.limits().max_texture_dimension_2d
             || h > self.device.limits().max_texture_dimension_2d
         {
             return Err("GPU image exceeds device texture limits".into());
         }
-        let key = match image.cache_key() {
-            CacheKey::Frame(id) => return Ok(self.frame_texture(id, image)),
-            CacheKey::Content(digest, w, h) => (digest, w, h),
-        };
+        let key = image.cache_key();
+        if let CacheKey::Frame(id) = key {
+            return Ok(self.frame_texture((id, sampling.premultiplied), image));
+        }
+        let key = (key, sampling);
         self.clock += 1;
         if let Some(cached) = self.cache.get_mut(&key) {
             cached.used = self.clock;
             return Ok(Shared::clone(&cached.target));
         }
-        let bytes = image.pixels().len();
+        let bytes = sampling.texture_bytes(w, h);
         while self.cache_bytes + bytes > CACHE_LIMIT {
             let Some(oldest) = self
                 .cache
@@ -497,7 +510,7 @@ impl Renderer {
             };
             self.cache_bytes -= self.cache.remove(&oldest).expect("cache entry").bytes;
         }
-        let texture = self.upload(image);
+        let texture = self.upload(image, sampling);
         if bytes <= CACHE_LIMIT && self.cache_bytes + bytes <= CACHE_LIMIT {
             self.cache.insert(
                 key,
@@ -511,17 +524,17 @@ impl Renderer {
         }
         Ok(texture)
     }
-    fn touch(&mut self, image: &RgbaImage) {
+    fn touch(&mut self, image: &RgbaImage, sampling: Sampling) {
         let cached = match image.cache_key() {
-            CacheKey::Frame(id) => self.frames.get_mut(&id),
-            CacheKey::Content(digest, w, h) => self.cache.get_mut(&(digest, w, h)),
+            CacheKey::Frame(id) => self.frames.get_mut(&(id, sampling.premultiplied)),
+            key => self.cache.get_mut(&(key, sampling)),
         };
         if let Some(cached) = cached {
             self.clock += 1;
             cached.used = self.clock;
         }
     }
-    fn frame_texture(&mut self, id: u64, image: &RgbaImage) -> Shared<Texture> {
+    fn frame_texture(&mut self, id: (u64, bool), image: &RgbaImage) -> Shared<Texture> {
         self.clock += 1;
         if let Some(cached) = self.frames.get_mut(&id) {
             cached.used = self.clock;
@@ -542,7 +555,7 @@ impl Renderer {
         let texture = self
             .movie_textures
             .acquire(&self.device, [image.width(), image.height()]);
-        self.write_image(&texture, image);
+        self.write_image(&texture, image, id.1);
         self.frames.insert(
             id,
             Cached {
@@ -553,22 +566,48 @@ impl Renderer {
         );
         texture
     }
-    fn upload(&mut self, image: &RgbaImage) -> Shared<Texture> {
-        let texture = Texture::new(
+    fn upload(&mut self, image: &RgbaImage, sampling: Sampling) -> Shared<Texture> {
+        let size = [image.width(), image.height()];
+        let levels = sampling.levels(size);
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+        if levels > 1 {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
+        let texture = Texture::with_levels(
             &self.device,
-            [image.width(), image.height()],
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+            size,
+            usage,
+            wgpu::TextureFormat::Rgba8Unorm,
+            levels,
         );
-        self.write_image(&texture, image);
+        self.write_image(&texture, image, sampling.premultiplied);
+        if levels > 1 {
+            self.mipmaps
+                .get_or_insert_with(|| Mipmaps::new(&self.device))
+                .generate(&self.device, &self.queue, &texture.texture);
+        }
         texture
     }
-    fn write_image(&mut self, target: &Texture, image: &RgbaImage) {
+    fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
+        let mut converted;
+        let pixels = if premultiplied {
+            converted = image.pixels().to_vec();
+            for pixel in converted.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(pixel[3]);
+                for c in &mut pixel[..3] {
+                    *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
+                }
+            }
+            &converted[..]
+        } else {
+            image.pixels()
+        };
         self.queue.write_texture(
             target.texture.as_image_copy(),
-            image.pixels(),
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(w * 4),
@@ -632,7 +671,7 @@ impl Renderer {
         }
         self.bindings.clear();
         let target = self.movie_textures.acquire(&self.device, [w, h]);
-        self.write_image(&target, image);
+        self.write_image(&target, image, false);
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -648,7 +687,7 @@ impl Renderer {
     pub fn preview_image(&mut self, image: &RgbaImage) -> Result<GpuFrame> {
         self.frame_start = self.clock;
         self.bindings.clear();
-        let target = self.texture(image)?;
+        let target = self.texture(image, Sampling::default())?;
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -722,37 +761,46 @@ impl Renderer {
                     draw.params[3] = 3.0;
                 }
             }
-            for image in draw.textures.into_iter().flatten() {
-                self.touch(image);
+            let sampling = Sampling::for_draw(&draw, size, render_size);
+            let sampling = [sampling, Sampling::default(), Sampling::default()];
+            for (image, &mode) in draw.textures.iter().zip(&sampling) {
+                if let Some(image) = image {
+                    self.touch(image, mode);
+                }
             }
-            resolved.push(draw);
+            resolved.push((draw, sampling));
         }
         // Pin every input until submission: an eviction or transient uncached upload
         // must remain alive until the command encoder is submitted.
         let mut inputs = HashMap::new();
-        for (index, draw) in resolved.into_iter().enumerate() {
+        for (index, (draw, sampling)) in resolved.into_iter().enumerate() {
             let mode = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
             };
             let mut views = [dummy.view.clone(), dummy.view.clone(), dummy.view.clone()];
-            for (view, image) in views.iter_mut().zip(draw.textures) {
+            for ((view, image), sampling) in views.iter_mut().zip(draw.textures).zip(sampling) {
                 if let Some(image) = image {
-                    let texture = match inputs.entry(image.cache_key()) {
+                    let texture = match inputs.entry((image.cache_key(), sampling)) {
                         std::collections::hash_map::Entry::Occupied(entry) => {
-                            self.touch(image);
+                            self.touch(image, sampling);
                             entry.into_mut()
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(self.texture(image)?)
+                            entry.insert(self.texture(image, sampling)?)
                         }
                     };
                     *view = texture.view.clone();
                 }
             }
             let offset = self.bindings.write(index, draw.used_params());
-            let group = self.bindings.group(&self.device, &self.layout, views);
+            let group = self.bindings.group(
+                &self.device,
+                &self.layout,
+                views,
+                draw.flags() & shader_flags::WRAP != 0,
+            );
             draws.push((mode, group, offset));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());

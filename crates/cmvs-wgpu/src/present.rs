@@ -478,7 +478,7 @@ pub(crate) fn scale_image(
         return Err("GPU canvas exceeds device limits".into());
     }
     renderer.bindings.clear();
-    let source = renderer.texture(image)?;
+    let source = renderer.texture(image, Sampling::default())?;
     let target = renderer.canvases.acquire(&renderer.device, size);
     let scaling = renderer
         .scaling
