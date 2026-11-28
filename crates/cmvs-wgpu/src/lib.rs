@@ -14,6 +14,8 @@ use std::{
 };
 pub use wgpu;
 mod bindings;
+mod frame_cache;
+use frame_cache::FrameKey;
 mod textures;
 use textures::{Shared, Texture, TexturePool, Weak};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -28,6 +30,7 @@ const FLAG_OPAQUE_FILTER: u32 = 128;
 
 /// An immutable submitted frame. Readback is performed only on demand and always
 /// returns the logical canvas dimensions (downsampling high-resolution renders).
+#[derive(Clone)]
 pub struct GpuFrame {
     // Raw handles stay private so an untracked clone cannot outlive its pool lease.
     target: Shared<Texture>,
@@ -251,6 +254,8 @@ pub struct Renderer {
     anti_aliasing: bool,
     render_scale: RenderScale,
     viewport_size: Option<[u32; 2]>,
+    last_composition: Option<(FrameKey, GpuFrame)>,
+    draw_bytes: Vec<u8>,
     pub uploaded_bytes: u64,
 }
 impl Renderer {
@@ -422,6 +427,8 @@ impl Renderer {
             anti_aliasing: false,
             render_scale: RenderScale::Original,
             viewport_size: None,
+            last_composition: None,
+            draw_bytes: Vec::new(),
             uploaded_bytes: 0,
         };
         renderer.check()?;
@@ -572,13 +579,44 @@ impl Renderer {
         self.uploaded_bytes += image.pixels().len() as u64;
     }
     pub fn render(&mut self, frame: &RenderFrame<'_>) -> Result<GpuFrame> {
+        self.check()?;
         if let Some(image) = frame.precomposited() {
+            self.last_composition = None;
             return self.render_precomposited(image);
         }
         if frame.cvns_source_exceeds(self.device.limits().max_texture_dimension_2d) {
+            self.last_composition = None;
             return self.render_precomposited(&frame.render_cpu()?);
         }
-        self.compose(frame.dimensions(), frame.clear_color(), frame.commands())
+        let size = frame.dimensions();
+        let clear = frame.clear_color();
+        let key = FrameKey::Scene {
+            size,
+            clear,
+            render_size: self.resolved_render_size(size),
+            aa: self.anti_aliasing,
+            scale: self.render_scale,
+            draws: frame_cache::draw_fingerprint(frame.commands(), size, &mut self.draw_bytes),
+        };
+        self.reuse_or_render(key, |renderer| {
+            renderer.compose(size, clear, frame.commands())
+        })
+    }
+
+    fn reuse_or_render(
+        &mut self,
+        key: FrameKey,
+        render: impl FnOnce(&mut Self) -> Result<GpuFrame>,
+    ) -> Result<GpuFrame> {
+        if let Some((previous, frame)) = &self.last_composition
+            && previous == &key
+        {
+            return Ok(frame.clone());
+        }
+        self.last_composition = None;
+        let frame = render(self)?;
+        self.last_composition = Some((key, frame.clone()));
+        Ok(frame)
     }
     /// Uploads a CPU-composited scene (e.g. CVNS) into a transient pooled texture so
     /// animated frames never hash or evict the static content cache.
@@ -630,7 +668,12 @@ impl Renderer {
         filter: impl Into<ScaleFilter>,
     ) -> Result<GpuFrame> {
         self.frame_start = self.clock;
-        present::scale_image(self, image, size, filter.into())
+        self.check()?;
+        let filter = filter.into();
+        let key = FrameKey::Movie(image.cache_key(), size, filter);
+        self.reuse_or_render(key, |renderer| {
+            present::scale_image(renderer, image, size, filter)
+        })
     }
     fn compose(
         &mut self,
@@ -836,8 +879,9 @@ mod tests {
             let first = result.read().unwrap();
             assert_eq!(first, result.read().unwrap());
             let uploaded = gpu.uploaded_bytes;
-            let again = gpu.render(&frame).unwrap().read().unwrap();
-            assert_eq!(first, again);
+            let again = gpu.render(&frame).unwrap();
+            assert!(Shared::ptr_eq(&result.target, &again.target));
+            assert_eq!(first, again.read().unwrap());
             assert_eq!(uploaded, gpu.uploaded_bytes);
             let expected = frame.render_cpu().unwrap();
             for (i, (a, b)) in first.pixels().iter().zip(expected.pixels()).enumerate() {

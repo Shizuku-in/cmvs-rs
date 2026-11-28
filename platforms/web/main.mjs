@@ -98,11 +98,13 @@ $('fullscreen').onclick = () => $('stage').requestFullscreen()
   .then(() => canvas.focus({preventScroll:true}))
   .catch(error => status(String(error)));
 function resizeOutput() {
-  if (!outputObserver) return;
+  if (!worker) return;
   const bounds = canvas.getBoundingClientRect();
   send({type:'resize',width:Math.round(bounds.width*devicePixelRatio),height:Math.round(bounds.height*devicePixelRatio)});
 }
 window.addEventListener('resize', resizeOutput);
+document.addEventListener('fullscreenchange', resizeOutput);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) resizeOutput(); });
 function point(event) {
   const bounds = canvas.getBoundingClientRect();
   return [Math.floor((event.clientX-bounds.left)*logicalSize[0]/bounds.width),Math.floor((event.clientY-bounds.top)*logicalSize[1]/bounds.height)];

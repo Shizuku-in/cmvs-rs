@@ -183,7 +183,8 @@ mod tests {
             let uploaded = gpu.uploaded_bytes;
             let duplicate = gpu.render_image(&image, [1, 1], false).unwrap();
             assert_eq!(gpu.uploaded_bytes, uploaded);
-            assert_eq!(frame.read().unwrap(), duplicate.read().unwrap());
+            assert!(Shared::ptr_eq(&frame.target, &duplicate.target));
+            assert_eq!(duplicate.read().unwrap().pixels(), &[red, 20, 30, 255]);
         }
         assert_eq!(gpu.movie_textures.created, FRAME_TEXTURES as u64);
 

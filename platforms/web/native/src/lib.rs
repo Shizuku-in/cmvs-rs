@@ -195,6 +195,10 @@ impl WebRuntime {
         self.scale_filter.is_some() || gpu_scaled
     }
     pub fn resize_output(&mut self, width: u32, height: u32) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = &mut self.backend.gpu {
+            gpu.invalidate();
+        }
         if !self.uses_custom_scale_filter() || width == 0 || height == 0 {
             return;
         }
@@ -301,11 +305,19 @@ impl WebRuntime {
                     input_state.set_pointer(x, y);
                     input_state.sample(bindings, input);
                 });
+            #[cfg(target_arch = "wasm32")]
+            let display = backend.preferences();
             let outcome = session
                 .driver
                 .run_slice(&mut session.runtime, budget, |runtime| {
                     runtime.tick(backend)
                 })?;
+            #[cfg(target_arch = "wasm32")]
+            if (outcome == FrameOutcome::Inactive || display != backend.preferences())
+                && let Some(gpu) = &mut backend.gpu
+            {
+                gpu.invalidate();
+            }
             match outcome {
                 FrameOutcome::Yield => {
                     session

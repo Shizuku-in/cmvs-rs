@@ -108,6 +108,7 @@ fn warp_native_cursor(
 
 #[cfg(feature = "wgpu-renderer")]
 struct GpuDesktop {
+    frame: Option<cmvs_wgpu::GpuFrame>,
     renderer: cmvs_wgpu::Renderer,
     presenter: cmvs_wgpu::Presenter,
     instance: cmvs_wgpu::wgpu::Instance,
@@ -287,7 +288,7 @@ impl App {
         )
     }
     #[cfg(feature = "wgpu-renderer")]
-    fn redraw_gpu(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+    fn redraw_gpu(&mut self, force: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         let window = self.window.as_ref().ok_or("no window")?.clone();
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -322,7 +323,14 @@ impl App {
             .map(|view| [view.width, view.height]);
             gpu.renderer.set_viewport_size(viewport);
         }
-        let frame = self.gpu_frame()?;
+        let preview = self.preview_image.is_some();
+        let frame = if preview || self.driver.ready() {
+            self.gpu_frame()?
+        } else if let Some(frame) = self.gpu.as_ref().and_then(|gpu| gpu.frame.clone()) {
+            frame
+        } else {
+            return Ok(());
+        };
         let gpu = self.gpu.as_mut().ok_or("GPU is not initialized")?;
         if gpu.presenter.lost {
             gpu.presenter = cmvs_wgpu::Presenter::new(
@@ -331,16 +339,20 @@ impl App {
                 &gpu.renderer,
             )?;
         }
-        if gpu.presenter.present(
+        if force || self.startup.capture_due() {
+            gpu.presenter.invalidate();
+        }
+        if gpu.presenter.present_if_changed(
             &gpu.renderer,
             &frame,
             [size.width, size.height],
             aspect_mode,
             filter,
-            self.preview_image.is_some(),
-        )? && self.preview_image.is_none()
+            preview,
+        )? && !preview
         {
-            if self.startup.capture_due() {
+            gpu.frame = Some(frame.clone());
+            if self.driver.ready() && self.startup.capture_due() {
                 self.startup.supply_capture(frame.read()?)?;
             }
             self.device_frame = Some(Box::new(frame));
@@ -353,15 +365,13 @@ impl App {
         self.error = Some(error.to_string());
         el.exit();
     }
-    fn redraw(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // A resize/redraw can arrive between VM budget slices. Keep the previous
-        // presented canvas until the engine, rather than the host budget, yields.
-        if self.preview_image.is_none() && !self.driver.ready() {
-            return Ok(());
-        }
+    fn redraw(&mut self, _force: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         #[cfg(feature = "wgpu-renderer")]
         if self.use_gpu {
-            return self.redraw_gpu();
+            return self.redraw_gpu(_force);
+        }
+        if self.preview_image.is_none() && !self.driver.ready() {
+            return Ok(());
         }
         let image = self.frame()?;
         let window = self.window.as_ref().ok_or("no window")?;
@@ -452,7 +462,8 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
+            window.request_redraw();
             return;
         }
         let result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -495,6 +506,7 @@ impl ApplicationHandler for App {
                 }
                 let presenter = cmvs_wgpu::Presenter::new(surface, &adapter, &renderer)?;
                 self.gpu = Some(GpuDesktop {
+                    frame: None,
                     renderer,
                     presenter,
                     instance,
@@ -563,7 +575,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = self.redraw() {
+                if let Err(error) = self.redraw(true) {
                     let renderer = if self.use_gpu { "wgpu" } else { "cpu" };
                     let vm = self.startup.machine();
                     let message = format!(
@@ -575,7 +587,9 @@ impl ApplicationHandler for App {
                     self.fail(el, message)
                 }
             }
-            WindowEvent::Resized(_) => self.window.as_ref().expect("window").request_redraw(),
+            WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
+                self.window.as_ref().expect("window").request_redraw()
+            }
             WindowEvent::Focused(focus) => {
                 self.last_frame = Instant::now();
                 self.input.push(InputEvent::Focus(focus));
@@ -882,30 +896,31 @@ impl ApplicationHandler for App {
                         "# fade completed and removed; elapsed wall time drives frame updates"
                     );
                 }
+                if yielded
+                    && (self.use_gpu || self.startup.capture_due())
+                    && let Err(error) = self.redraw(false)
+                {
+                    self.fail(el, error);
+                    return;
+                }
                 if yielded && self.startup.capture_due() {
-                    if let Err(error) = self.redraw() {
+                    // Minimized/zero-sized surfaces skip presentation; still satisfy the
+                    // pending capture from the off-screen logical frame when font/GPU owns it.
+                    #[cfg(feature = "wgpu-renderer")]
+                    let frame = if self.use_gpu {
+                        self.gpu_frame().and_then(|gpu| gpu.read())
+                    } else {
+                        self.frame()
+                    };
+                    #[cfg(not(feature = "wgpu-renderer"))]
+                    let frame = self.frame();
+                    if let Err(error) = frame.and_then(|img| self.startup.supply_capture(img)) {
                         self.fail(el, error);
                         return;
                     }
-                    // Minimized/zero-sized surfaces skip presentation; still satisfy the
-                    // pending capture from the off-screen logical frame when font/GPU owns it.
-                    if self.startup.capture_due() {
-                        #[cfg(feature = "wgpu-renderer")]
-                        let frame = if self.use_gpu {
-                            self.gpu_frame().and_then(|gpu| gpu.read())
-                        } else {
-                            self.frame()
-                        };
-                        #[cfg(not(feature = "wgpu-renderer"))]
-                        let frame = self.frame();
-                        if let Err(error) = frame.and_then(|img| self.startup.supply_capture(img)) {
-                            self.fail(el, error);
-                            return;
-                        }
-                    }
                 }
             }
-            if !inactive {
+            if !inactive && (!self.use_gpu || self.halted) {
                 window.request_redraw();
             }
         }

@@ -45,6 +45,10 @@ impl Metal {
             }),
         })
     }
+    pub fn invalidate(&mut self) {
+        self.presenter.invalidate();
+    }
+
     pub fn draw(
         &mut self,
         session: &mut HostSession,
@@ -73,8 +77,11 @@ impl Metal {
         if self.presenter.lost {
             self.presenter = (self.rebuild)(&self.renderer)?;
         }
+        if session.runtime.capture_due() {
+            self.presenter.invalidate();
+        }
         self.presenter
-            .present(&self.renderer, &frame, size, mode, filter, false)?;
+            .present_if_changed(&self.renderer, &frame, size, mode, filter, false)?;
         Ok(Frame::Metal(frame))
     }
 }

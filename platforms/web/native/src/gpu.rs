@@ -51,6 +51,10 @@ impl BrowserGpu {
             capture: None,
         })
     }
+    pub fn invalidate(&mut self) {
+        self.presenter.invalidate();
+    }
+
     pub fn texture_limit(&self) -> u32 {
         self.renderer.device.limits().max_texture_dimension_2d
     }
@@ -96,17 +100,23 @@ impl BrowserGpu {
             GpuTarget::Scene(scene) => self.renderer.render(&scene),
         })?;
         if self.canvas.width() != output[0] {
+            self.presenter.invalidate();
             self.canvas.set_width(output[0]);
         }
         if self.canvas.height() != output[1] {
+            self.presenter.invalidate();
             self.canvas.set_height(output[1]);
         }
-        let presented = self.presenter.present(
+        let filter = filter.unwrap_or_else(|| linear.into());
+        if startup.capture_due() {
+            self.presenter.invalidate();
+        }
+        let presented = self.presenter.present_if_changed(
             &self.renderer,
             &frame,
             output,
             mode,
-            filter.unwrap_or_else(|| linear.into()),
+            filter,
             false,
         )?;
         if presented {

@@ -178,6 +178,12 @@ impl Player {
         })
     }
     fn pause(&mut self, value: bool) {
+        if self.paused
+            && !value
+            && let Some(metal) = &mut self.metal
+        {
+            metal.invalidate();
+        }
         self.paused = value;
         self.session.runtime.set_focused(!value);
         self.touch.focus(!value, self.session.runtime.input_mut());
@@ -254,11 +260,17 @@ impl Player {
                 self.cursor_visible = shown;
             }
         });
+        let display = self.backend.display;
         let outcome = s.driver.run_slice(
             &mut s.runtime,
             &mut FrameBudget::time(Duration::from_millis(8)),
             |rt| rt.tick(&mut self.backend),
         )?;
+        if display != self.backend.display
+            && let Some(metal) = &mut self.metal
+        {
+            metal.invalidate();
+        }
         let mode = self.backend.mode();
         self.backend.full_move = s.runtime.platform().window_full_move();
         if mode != self.backend.mode() {

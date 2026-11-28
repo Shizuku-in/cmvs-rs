@@ -176,6 +176,9 @@ extern "C" fn cmvs_apple_resize(
         let p = h.player()?;
         let output = [width, height];
         if p.backend.output != output {
+            if let Some(metal) = &mut p.metal {
+                metal.invalidate();
+            }
             p.backend.output = output;
             p.touch.reset_contacts();
             p.touching = false;
@@ -206,8 +209,12 @@ extern "C" fn cmvs_apple_resize(
 extern "C" fn cmvs_apple_fullscreen(h: *mut Handle, fullscreen: bool) -> i32 {
     use cmvs_core::host::platform::{PlatformBackend, PlatformRequest};
     call(h, |h| {
-        let backend = &mut h.player()?.backend;
+        let p = h.player()?;
+        let backend = &mut p.backend;
         if backend.display.fullscreen != fullscreen {
+            if let Some(metal) = &mut p.metal {
+                metal.invalidate();
+            }
             backend.apply(&PlatformRequest::Fullscreen(fullscreen))?;
         }
         Ok(0)

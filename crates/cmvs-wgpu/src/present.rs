@@ -219,6 +219,14 @@ fn encode_scale(
     pass.draw(0..3, 0..1);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Output {
+    size: [u32; 2],
+    aspect_mode: u32,
+    filter: ScaleFilter,
+    preview: bool,
+}
+
 /// Window presentation is separate from the logical CMVS canvas.
 pub struct Presenter {
     surface: Option<wgpu::Surface<'static>>,
@@ -226,6 +234,7 @@ pub struct Presenter {
     config: wgpu::SurfaceConfiguration,
     scaling: Scaling,
     configured: bool,
+    last_presented: Option<(GpuFrame, Output)>,
 }
 impl Presenter {
     pub fn new(
@@ -252,9 +261,15 @@ impl Presenter {
             config,
             scaling,
             configured: false,
+            last_presented: None,
         })
     }
-    /// Returns false when no frame was presented (zero size, timeout, or surface recovery).
+    /// Request a repaint even if the canvas and output settings still match.
+    pub fn invalidate(&mut self) {
+        self.last_presented = None;
+    }
+
+    /// Force a redraw, including when the window system requests the same frame again.
     pub fn present(
         &mut self,
         renderer: &Renderer,
@@ -264,7 +279,40 @@ impl Presenter {
         filter: impl Into<ScaleFilter>,
         preview: bool,
     ) -> Result<bool> {
+        self.invalidate();
+        self.present_if_changed(renderer, frame, size, aspect_mode, filter, preview)
+    }
+
+    /// Returns true only after presentation. An unchanged frame skips surface acquisition.
+    pub fn present_if_changed(
+        &mut self,
+        renderer: &Renderer,
+        frame: &GpuFrame,
+        size: [u32; 2],
+        aspect_mode: u32,
+        filter: impl Into<ScaleFilter>,
+        preview: bool,
+    ) -> Result<bool> {
         renderer.check()?;
+        let filter = filter.into();
+        let settings = Output {
+            size,
+            aspect_mode,
+            filter,
+            preview,
+        };
+        // The retained frame prevents its texture from being recycled for other pixels.
+        if self.configured
+            && !self.lost
+            && self.last_presented.as_ref().is_some_and(|(last, output)| {
+                *output == settings
+                    && last.logical_size == frame.logical_size
+                    && Shared::ptr_eq(&last.target, &frame.target)
+            })
+        {
+            return Ok(false);
+        }
+        self.invalidate();
         if size.contains(&0) {
             return Ok(false);
         }
@@ -316,12 +364,15 @@ impl Presenter {
             &target,
             ScaleOptions {
                 view,
-                filter: filter.into(),
+                filter,
                 preview,
             },
         );
         renderer.queue.present(output);
         renderer.check()?;
+        if self.configured {
+            self.last_presented = Some((frame.clone(), settings));
+        }
         Ok(true)
     }
 }
