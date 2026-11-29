@@ -1,9 +1,11 @@
-struct Params { v: array<vec4<f32>, 70> }
+struct Params { v: array<vec4<f32>, 8> }
+struct MaskLut { v: array<vec4<f32>, 64> }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var image: texture_2d<f32>;
 @group(0) @binding(2) var mask: texture_2d<f32>;
 @group(0) @binding(3) var screen: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
+@group(0) @binding(5) var<uniform> mask_lut: MaskLut;
 struct Vertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
 @vertex fn vs(@builtin(vertex_index) index: u32) -> Vertex {
     let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
@@ -219,7 +221,7 @@ fn div255(x: f32) -> f32 {
     var alpha = select(div255(texel.a * p.v[0].z + 127.0), texel.a * p.v[0].z / 255.0, aa);
     if ((flags & 4u)!=0u) {
         let green=u32(load(mask,vec2<i32>(floor(in.uv))).g);
-        let cov = p.v[6u+green/4u][green%4u];
+        let cov = mask_lut.v[green/4u][green%4u];
         alpha = select(round(alpha * cov), alpha * cov, aa);
     }
     if ((flags & 8u)!=0u) {

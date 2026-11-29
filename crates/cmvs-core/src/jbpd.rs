@@ -496,14 +496,6 @@ fn jbp_signed_from_lsb(raw_lsb: usize, width: u32) -> i16 {
     }
 }
 
-fn compact_children(tree: &Tree) -> [[u8; 2]; 31] {
-    let mut children = [[0u8; 2]; 31];
-    for (dst, src) in children.iter_mut().zip(&tree.children) {
-        *dst = [src[0] as u8, src[1] as u8];
-    }
-    children
-}
-
 const DC_BITS: u32 = 10;
 const DC_MASK: u64 = (1u64 << DC_BITS) - 1;
 
@@ -551,8 +543,14 @@ impl DcTable {
                 table[lsb_code] = 0x40 | (DC_BITS as i32) | ((node as i32) << 8);
             } else {
                 let [left, right] = tree.children[node];
-                fill(tree, left, depth + 1, lsb_code, table);
-                fill(tree, right, depth + 1, lsb_code | (1usize << depth), table);
+                fill(tree, usize::from(left), depth + 1, lsb_code, table);
+                fill(
+                    tree,
+                    usize::from(right),
+                    depth + 1,
+                    lsb_code | (1usize << depth),
+                    table,
+                );
             }
         }
         let mut table: Box<[i32; 1 << DC_BITS]> = vec![0i32; 1 << DC_BITS]
@@ -561,7 +559,7 @@ impl DcTable {
             .expect("DC table length");
         fill(&tree, 30, 0, 0, &mut table);
         Self {
-            children: compact_children(&tree),
+            children: tree.children,
             table,
         }
     }
@@ -670,11 +668,11 @@ impl AcTable {
                 table[lsb_code] = AC_TAG_SLOW | (AC_BITS as i32) | ((node as i32) << 8);
             } else {
                 let [left, right] = tree.children[node];
-                fill(tree, runs, left, depth + 1, lsb_code, table);
+                fill(tree, runs, usize::from(left), depth + 1, lsb_code, table);
                 fill(
                     tree,
                     runs,
-                    right,
+                    usize::from(right),
                     depth + 1,
                     lsb_code | (1usize << depth),
                     table,
@@ -687,7 +685,7 @@ impl AcTable {
             .expect("AC table length");
         fill(&tree, &runs, 30, 0, 0, &mut table);
         Self {
-            children: compact_children(&tree),
+            children: tree.children,
             runs,
             table,
         }
@@ -723,31 +721,45 @@ impl AcTable {
 /// Frequency tree shared by JBPD (0x1400a0960) and JBP1 (0x1400b3b40): repeatedly join the
 /// two lowest weights, lower node index first, the first one on bit 0.
 pub(crate) struct Tree {
-    children: Vec<[usize; 2]>,
+    children: [[u8; 2]; 31],
 }
 impl Tree {
     pub(crate) fn new(data: &[u8]) -> Result<Self, FormatError> {
-        let mut weights: Vec<u32> = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| u32::from_le_bytes(*b))
-            .collect();
-        let mut children = vec![[0, 0]; 16];
-        let mut active = vec![true; 16];
+        let mut weights = [0u32; 31];
+        let mut active = [false; 31];
+        let mut children = [[0u8; 2]; 31];
+        let chunks = data.as_chunks::<4>().0;
+        let leaf_count = chunks.len().min(16);
+        for i in 0..leaf_count {
+            weights[i] = u32::from_le_bytes(chunks[i]);
+            active[i] = true;
+        }
+        let mut count = leaf_count;
         for _ in 0..15 {
-            let mut ids: Vec<_> = (0..weights.len()).filter(|&i| active[i]).collect();
-            ids.sort_by_key(|&i| (weights[i], i));
-            let (a, b) = (ids[0], ids[1]);
+            let mut a = usize::MAX;
+            let mut b = usize::MAX;
+            for i in 0..count {
+                if !active[i] {
+                    continue;
+                }
+                let w = weights[i];
+                if a == usize::MAX || w < weights[a] {
+                    b = a;
+                    a = i;
+                } else if b == usize::MAX || w < weights[b] {
+                    b = i;
+                }
+            }
             let sum = weights[a]
                 .checked_add(weights[b])
                 .filter(|&v| v < 2099999999)
                 .ok_or(FormatError("JBP Huffman frequencies overflow"))?;
             active[a] = false;
             active[b] = false;
-            weights.push(sum);
-            active.push(true);
-            children.push([a, b]);
+            weights[count] = sum;
+            active[count] = true;
+            children[count] = [a as u8, b as u8];
+            count += 1;
         }
         Ok(Self { children })
     }
@@ -898,21 +910,47 @@ fn render_mcu_into(
     pixels: &mut [u8],
 ) -> Result<(), FormatError> {
     let (bh, bw) = ((h - y0).min(16), (w - x0).min(16));
+    let mut row_at = ((y0 - y_base) * w + x0) * 4;
+    let row_stride = w * 4;
+    if bw == 16 && !alpha {
+        for y in 0..bh {
+            let luma_top = (y >> 3) * 2;
+            let luma_off = (y & 7) * 8;
+            let mut luma = [0i16; 16];
+            luma[..8].copy_from_slice(&samples[luma_top][luma_off..luma_off + 8]);
+            luma[8..].copy_from_slice(&samples[luma_top + 1][luma_off..luma_off + 8]);
+            let chroma_off = (y >> 1) * 8;
+            let cb: &[i16; 8] = samples[4][chroma_off..chroma_off + 8].try_into().unwrap();
+            let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
+            let dst: &mut [u8; 64] = (&mut pixels[row_at..row_at + 64]).try_into().unwrap();
+            crate::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, dst);
+            row_at += row_stride;
+        }
+        return Ok(());
+    }
     for y in 0..bh {
+        let luma_top = (y >> 3) * 2;
+        let luma_off = (y & 7) * 8;
         let mut luma = [0i16; 16];
-        luma[..8].copy_from_slice(&samples[y / 8 * 2][y % 8 * 8..][..8]);
-        luma[8..].copy_from_slice(&samples[y / 8 * 2 + 1][y % 8 * 8..][..8]);
-        let cb: &[i16; 8] = samples[4][y / 2 * 8..][..8].try_into().unwrap();
-        let cr: &[i16; 8] = samples[5][y / 2 * 8..][..8].try_into().unwrap();
+        luma[..8].copy_from_slice(&samples[luma_top][luma_off..luma_off + 8]);
+        luma[8..].copy_from_slice(&samples[luma_top + 1][luma_off..luma_off + 8]);
+        let chroma_off = (y >> 1) * 8;
+        let cb: &[i16; 8] = samples[4][chroma_off..chroma_off + 8].try_into().unwrap();
+        let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
         let mut out = [0u8; 64];
         crate::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, &mut out);
         if alpha {
+            let alpha_top = 6 + luma_top;
             for x in 0..bw {
-                out[x * 4 + 3] = alpha_sample(samples[6 + y / 8 * 2 + x / 8][y % 8 * 8 + x % 8])?;
+                out[x * 4 + 3] = alpha_sample(samples[alpha_top + (x >> 3)][luma_off + (x & 7)])?;
             }
         }
-        let at = ((y0 - y_base + y) * w + x0) * 4;
-        pixels[at..at + bw * 4].copy_from_slice(&out[..bw * 4]);
+        if bw == 16 {
+            pixels[row_at..row_at + 64].copy_from_slice(&out);
+        } else {
+            pixels[row_at..row_at + bw * 4].copy_from_slice(&out[..bw * 4]);
+        }
+        row_at += row_stride;
     }
     Ok(())
 }
@@ -1341,7 +1379,7 @@ mod tests {
         }
         let tree_dc = Tree::new(&freq_bytes).unwrap();
         let tree_ac = Tree::new(&freq_bytes).unwrap();
-        let ref_children = tree_dc.children.clone();
+        let ref_children = tree_dc.children;
         let runs: [u8; 16] = std::array::from_fn(|i| (i as u8).min(5));
         let dc_table = DcTable::new(tree_dc);
         let ac_table = AcTable::new(tree_ac, runs);
@@ -1361,7 +1399,7 @@ mod tests {
         let ref_symbol = |bit_pos: &mut usize| -> usize {
             let mut node = 30usize;
             while node >= 16 {
-                node = ref_children[node][read_bit(bit_pos) as usize];
+                node = usize::from(ref_children[node][read_bit(bit_pos) as usize]);
             }
             node
         };
@@ -1565,6 +1603,121 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "jbpd idct mismatch on case {case} rows={rows:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn tree_new_matches_sort_reference_and_render_mcu_handles_interior_and_edges() {
+        // Verify zero-alloc Tree::new matches the original Vec+sort_by_key tie-breaking.
+        let ref_tree = |bytes: &[u8]| -> Vec<[usize; 2]> {
+            let mut weights = Vec::with_capacity(31);
+            for &c in bytes.as_chunks::<4>().0 {
+                weights.push(u32::from_le_bytes(c));
+            }
+            let mut active = vec![true; 16];
+            let mut children = vec![[0usize; 2]; 16];
+            for _ in 0..15 {
+                let mut order: Vec<usize> = (0..weights.len()).filter(|&i| active[i]).collect();
+                order.sort_by_key(|&i| (weights[i], i));
+                let (a, b) = (order[0], order[1]);
+                active[a] = false;
+                active[b] = false;
+                weights.push(weights[a].wrapping_add(weights[b]));
+                active.push(true);
+                children.push([a, b]);
+            }
+            children
+        };
+        let cases: [[u32; 16]; 4] = [
+            [1; 16],
+            [0, 0, 5, 5, 1, 1, 9, 2, 2, 0, 3, 3, 7, 7, 4, 4],
+            std::array::from_fn(|i| 1u32 << i),
+            [
+                u32::MAX / 4,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+            ],
+        ];
+        for weights in cases {
+            let mut raw = [0u8; 64];
+            for (dst, w) in raw.as_chunks_mut::<4>().0.iter_mut().zip(weights) {
+                *dst = w.to_le_bytes();
+            }
+            let tree = Tree::new(&raw).unwrap();
+            let expected = ref_tree(&raw);
+            for i in 16..31 {
+                assert_eq!(
+                    [
+                        usize::from(tree.children[i][0]),
+                        usize::from(tree.children[i][1])
+                    ],
+                    expected[i],
+                    "node {i} mismatch for weights={weights:?}"
+                );
+            }
+        }
+
+        // Verify render_mcu_into direct 64B interior path and clipped right/bottom edge paths.
+        let mut samples = [[0i16; 64]; 10];
+        for (b, block) in samples.iter_mut().enumerate() {
+            for (k, v) in block.iter_mut().enumerate() {
+                *v = if !(4..6).contains(&b) {
+                    ((b * 23 + k * 7) % 256) as i16
+                } else {
+                    (((b * 31 + k * 13) % 256) as i16) - 128
+                };
+            }
+        }
+        for (w, h, mx, my, alpha) in [
+            (32, 32, 0, 0, false),
+            (32, 32, 16, 16, true),
+            (25, 19, 16, 0, false),
+            (25, 19, 0, 16, false),
+            (25, 19, 16, 16, true),
+        ] {
+            let mut actual = vec![0xabu8; w * h * 4];
+            render_mcu_into(&samples, [mx, my], 0, [w, h], alpha, &mut actual).unwrap();
+            let mut expected = vec![0xabu8; w * h * 4];
+            let bh = (h - my).min(16);
+            let bw = (w - mx).min(16);
+            for y in 0..bh {
+                let luma_top = (y >> 3) * 2;
+                let luma_off = (y & 7) * 8;
+                let chroma_off = (y >> 1) * 8;
+                let mut luma = [0i16; 16];
+                luma[..8].copy_from_slice(&samples[luma_top][luma_off..luma_off + 8]);
+                luma[8..].copy_from_slice(&samples[luma_top + 1][luma_off..luma_off + 8]);
+                let cb: &[i16; 8] = samples[4][chroma_off..chroma_off + 8].try_into().unwrap();
+                let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
+                let mut row = [0u8; 64];
+                crate::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, &mut row);
+                if alpha {
+                    for x in 0..bw {
+                        row[x * 4 + 3] =
+                            alpha_sample(samples[6 + luma_top + (x >> 3)][luma_off + (x & 7)])
+                                .unwrap();
+                    }
+                }
+                let at = ((my + y) * w + mx) * 4;
+                expected[at..at + bw * 4].copy_from_slice(&row[..bw * 4]);
+            }
+            assert_eq!(
+                actual, expected,
+                "w={w} h={h} mx={mx} my={my} alpha={alpha}"
             );
         }
     }

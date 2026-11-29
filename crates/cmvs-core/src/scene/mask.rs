@@ -138,14 +138,24 @@ impl MaskTransition {
     /// Shader factor for a mask texel's green byte m: Put keeps min(p − m, 1) where p > m,
     /// Cut keeps min(p − (1 − m), 1) where p > 1 − m, else 0. It scales the texel alpha
     /// times the vertex (opacity) alpha.
-    pub fn coverage(&self, green: u8) -> f32 {
+    #[inline]
+    fn coverage_at(&self, green: u8, progress: f32) -> f32 {
         let m = f32::from(green) / 255.0;
         let threshold = if self.put { m } else { 1.0 - m };
-        let p = self.progress();
-        if threshold - p >= 0.0 {
+        if threshold - progress >= 0.0 {
             0.0
         } else {
-            (p - threshold).min(1.0)
+            (progress - threshold).min(1.0)
+        }
+    }
+    pub fn coverage(&self, green: u8) -> f32 {
+        self.coverage_at(green, self.progress())
+    }
+    /// Fills the 256-entry green-channel coverage lookup table in one pass.
+    pub fn fill_coverage(&self, out: &mut [f32; 256]) {
+        let progress = self.progress();
+        for (green, slot) in out.iter_mut().enumerate() {
+            *slot = self.coverage_at(green as u8, progress);
         }
     }
     /// 0x140051810: true once the elapsed time reaches the duration (and is clamped).

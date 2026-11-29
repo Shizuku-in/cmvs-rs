@@ -31,7 +31,7 @@ const MAX_FONT: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 struct CachedGlyphScene {
     fingerprint: u128,
-    objects: Vec<SceneObject>,
+    objects: Arc<[SceneObject]>,
 }
 
 /// Deterministic two-lane 128-bit streaming hasher for visible glyph-scene state.
@@ -1325,17 +1325,15 @@ impl FontRenderer {
             scene,
             cameras,
             messages,
-            glyphs: self.prepare_objects(messages)?,
+            glyphs: self.prepare_objects_shared(messages)?,
         })
     }
 
-    /// Builds glyph objects without compositing a frame.
-    /// Visible message windows must also be passed to the shared scene queue.
-    /// Prefer [`Self::compose`] when preparing a complete game scene.
-    pub fn prepare_objects(
+    /// Builds shared glyph objects without cloning cached `SceneObject` entries on hit or miss.
+    pub fn prepare_objects_shared(
         &mut self,
         messages: &MessageHost,
-    ) -> Result<Vec<SceneObject>, FormatError> {
+    ) -> Result<Arc<[SceneObject]>, FormatError> {
         self.sync_library_generation();
         let fingerprint = self.glyph_scene_fingerprint(messages);
         if let (Some(fp), Some(cached)) = (fingerprint, self.scene_cache.as_ref())
@@ -1345,23 +1343,33 @@ impl FontRenderer {
             {
                 self.scene_cache_hits += 1;
             }
-            return Ok(cached.objects.clone());
+            return Ok(Arc::clone(&cached.objects));
         }
         #[cfg(test)]
         {
             self.glyph_build_calls += 1;
         }
         self.scene_used_transient_fallback = false;
-        let objects = messages.build_glyph_objects(self)?;
+        let objects: Arc<[SceneObject]> = Arc::from(messages.build_glyph_objects(self)?);
         if let Some(fingerprint) = fingerprint
             && !self.scene_used_transient_fallback
         {
             self.scene_cache = Some(CachedGlyphScene {
                 fingerprint,
-                objects: objects.clone(),
+                objects: Arc::clone(&objects),
             });
         }
         Ok(objects)
+    }
+
+    /// Builds glyph objects without compositing a frame.
+    /// Visible message windows must also be passed to the shared scene queue.
+    /// Prefer [`Self::compose`] when preparing a complete game scene.
+    pub fn prepare_objects(
+        &mut self,
+        messages: &MessageHost,
+    ) -> Result<Vec<SceneObject>, FormatError> {
+        Ok(self.prepare_objects_shared(messages)?.to_vec())
     }
 
     fn glyph_scene_fingerprint(&self, messages: &MessageHost) -> Option<u128> {

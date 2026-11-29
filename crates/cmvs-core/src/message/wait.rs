@@ -73,10 +73,9 @@ impl MessageHost {
         let slot = call_window_slot(call)?;
         let _read = call.argument(8, "read identifier")?;
         let voice = call.argument(12, "voice channel")? as i32;
-        let mut window = self
+        let window = self
             .window(slot)
-            .ok_or_else(|| error(pc, 0x2153, "missing message window sets an unmodeled flag"))?
-            .clone();
+            .ok_or_else(|| error(pc, 0x2153, "missing message window sets an unmodeled flag"))?;
         let text = self
             .text(window.text)
             .ok_or_else(|| error(pc, 0x2153, "message window without its text object"))?;
@@ -90,9 +89,10 @@ impl MessageHost {
         let mut consume = false;
         let mut advance = false;
         let mut elapsed = self.auto_elapsed;
+        let mut pressed_button = window.pressed_button;
         if !done {
             if input.pressed(0) {
-                window.pressed_button = -1;
+                pressed_button = -1;
             }
             let [px, py] = input.pointer();
             let [px, py] = [px, py].map(|value| value as u32);
@@ -111,17 +111,17 @@ impl MessageHost {
                 {
                     hovered = true;
                     if input.pressed(0) {
-                        window.pressed_button = index as i32;
+                        pressed_button = index as i32;
                     }
                     consume |= input.released(0);
                 }
             }
-            if input.released(0) && window.pressed_button >= 0 {
+            if input.released(0) && pressed_button >= 0 {
                 consume = true;
-                window.pressed_button = -1;
+                pressed_button = -1;
             }
             if !input.held(0) {
-                window.pressed_button = -1;
+                pressed_button = -1;
             }
             // 0x14005e48f: an action 0 release left after the button checks, or an action 20
             // release, advances and consumes both actions (0x140054d90, 0x140055160).
@@ -166,17 +166,33 @@ impl MessageHost {
                 }
             }
         }
-        if !done && window.cursor_mode == 3 {
+        let cursor_position = if !done && window.cursor_mode == 3 {
             let position = [
                 text.cursor[0].wrapping_add(i32::from(window.cursor_offset[0])),
                 text.cursor[1].wrapping_add(i32::from(window.cursor_offset[1])),
             ];
             for id in [2, 3] {
+                if let Some(child) = window.object.children.get(&id)
+                    && child.draw.is_none()
+                {
+                    return Err(error(pc, 0x2153, "wait cursor child has no draw state"));
+                }
+            }
+            Some(position)
+        } else {
+            None
+        };
+        let step = if done {
+            call.finish(0x400c)?
+        } else {
+            call.wait(12)?
+        };
+        let window = self.windows[slot].as_mut().expect("checked above");
+        window.pressed_button = pressed_button;
+        if let Some(position) = cursor_position {
+            for id in [2, 3] {
                 if let Some(child) = window.object.children.get_mut(&id) {
-                    let draw = child
-                        .draw
-                        .as_mut()
-                        .ok_or_else(|| error(pc, 0x2153, "wait cursor child has no draw state"))?;
+                    let draw = child.draw.as_mut().expect("checked above");
                     draw.words[8] = position[0] as u32;
                     draw.words[9] = position[1] as u32;
                 }
@@ -187,12 +203,6 @@ impl MessageHost {
                 child.shown = !done;
             }
         }
-        let step = if done {
-            call.finish(0x400c)?
-        } else {
-            call.wait(12)?
-        };
-        self.windows[slot] = Some(window);
         self.auto_elapsed = if done { 0 } else { elapsed };
         if consume {
             input.consume(0);
@@ -214,10 +224,9 @@ impl MessageHost {
         let slot = call_window_slot(call)?;
         let voice = call.argument(12, "voice channel")? as i32;
         call.ignore_argument(8, "unused read identifier")?;
-        let mut window = self
+        let window = self
             .window(slot)
-            .ok_or_else(|| error(pc, 0x2158, "missing window sets an unmodeled flag"))?
-            .clone();
+            .ok_or_else(|| error(pc, 0x2158, "missing window sets an unmodeled flag"))?;
         let text = self
             .text(window.text)
             .ok_or_else(|| error(pc, 0x2158, "window without text object"))?;
@@ -249,17 +258,32 @@ impl MessageHost {
                     .text_delay_ms(text.glyphs.len())
                     .map_err(|why| error(pc, 0x2158, why))?
         };
-        if !done && window.cursor_mode == 3 {
+        let cursor_position = if !done && window.cursor_mode == 3 {
             let position = [
                 text.cursor[0].wrapping_add(i32::from(window.cursor_offset[0])),
                 text.cursor[1].wrapping_add(i32::from(window.cursor_offset[1])),
             ];
             for id in [2, 3] {
+                if let Some(child) = window.object.children.get(&id)
+                    && child.draw.is_none()
+                {
+                    return Err(error(pc, 0x2158, "wait cursor child has no draw state"));
+                }
+            }
+            Some(position)
+        } else {
+            None
+        };
+        let step = if done {
+            call.finish(0x400c)?
+        } else {
+            call.wait(12)?
+        };
+        let window = self.windows[slot].as_mut().expect("checked above");
+        if let Some(position) = cursor_position {
+            for id in [2, 3] {
                 if let Some(child) = window.object.children.get_mut(&id) {
-                    let draw = child
-                        .draw
-                        .as_mut()
-                        .ok_or_else(|| error(pc, 0x2158, "wait cursor child has no draw state"))?;
+                    let draw = child.draw.as_mut().expect("checked above");
                     draw.words[8] = position[0] as u32;
                     draw.words[9] = position[1] as u32;
                 }
@@ -270,12 +294,6 @@ impl MessageHost {
                 child.shown = !done;
             }
         }
-        let step = if done {
-            call.finish(0x400c)?
-        } else {
-            call.wait(12)?
-        };
-        self.windows[slot] = Some(window);
         self.timed_elapsed = if done { 0 } else { elapsed };
         Ok(step)
     }

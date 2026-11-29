@@ -29,6 +29,7 @@ pub struct Cpz6Index {
     lookup: LookupTable,
     pub(super) entry_keys: Vec<(u32, u32)>,
     keys: crypto::Keys,
+    cipher: crypto::ResourceCipher,
     file_bytes: u64,
 }
 
@@ -169,6 +170,7 @@ impl Cpz6Index {
             entries,
             lookup,
             entry_keys,
+            cipher: crypto::ResourceCipher::for_cpz67(&keys),
             keys,
             file_bytes,
         })
@@ -213,8 +215,9 @@ impl Cpz6Index {
         index: usize,
     ) -> Result<Vec<u8>, ArchiveError> {
         let (entry, mut bytes) = self.read_raw(reader, index)?;
-        let checksum =
-            crypto::resource_with_checksum(&mut bytes, &self.keys, self.resource_seed(index));
+        let checksum = self
+            .cipher
+            .decrypt_with_checksum(&mut bytes, self.resource_seed(index));
         if checksum != entry.checksum_raw {
             return Err(FormatError("CPZ6 resource checksum mismatch").into());
         }
@@ -255,7 +258,7 @@ impl Cpz6Index {
     }
 
     fn decrypt(&self, index: usize, bytes: &mut [u8]) {
-        crypto::resource(bytes, &self.keys, self.resource_seed(index));
+        self.cipher.decrypt(bytes, self.resource_seed(index));
     }
 }
 

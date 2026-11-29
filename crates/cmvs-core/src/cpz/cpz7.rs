@@ -86,6 +86,7 @@ pub struct Cpz7Index {
     lookup: LookupTable,
     pub(super) entry_keys: Vec<(u32, u32)>,
     keys: crypto::Keys,
+    cipher: crypto::ResourceCipher,
     pub(super) parameters: Cpz7Parameters,
     file_bytes: u64,
 }
@@ -256,6 +257,7 @@ impl Cpz7Index {
             entries,
             lookup,
             entry_keys,
+            cipher: crypto::ResourceCipher::for_cpz67(&keys),
             keys,
             parameters,
             file_bytes,
@@ -299,7 +301,8 @@ impl Cpz7Index {
     ) -> Result<Vec<u8>, ArchiveError> {
         let (entry, mut bytes) = self.read_raw(reader, index)?;
         let checksum = if self.layout.encryption_mode == 1 {
-            crypto::resource_with_checksum(&mut bytes, &self.keys, self.resource_seed(index))
+            self.cipher
+                .decrypt_with_checksum(&mut bytes, self.resource_seed(index))
         } else {
             data_checksum(&bytes)
         };
@@ -344,7 +347,7 @@ impl Cpz7Index {
 
     fn decrypt(&self, index: usize, bytes: &mut [u8]) {
         if self.layout.encryption_mode == 1 {
-            crypto::resource(bytes, &self.keys, self.resource_seed(index));
+            self.cipher.decrypt(bytes, self.resource_seed(index));
         }
     }
 }

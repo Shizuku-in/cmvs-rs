@@ -118,74 +118,164 @@ pub(crate) fn lzss_prefix(
     // i lands in slot (2014 + i) & 2047. Reading slot `offset` is therefore reading the
     // output `distance` bytes back (2048 for the slot about to be written), or zero
     // before the first write reached that slot. No ring is kept.
-    let mut at = 0;
-    let mut token = 0;
-    let mut output = Vec::with_capacity(expected);
-    while output.len() < expected {
+    let mut output = vec![0u8; expected];
+    let out = output.as_mut_slice();
+    let mut at = 0usize;
+    let mut pos = 0usize;
+    let mut flag_idx = 0usize;
+    let mut token = 0usize;
+
+    while pos < expected {
+        // Inner bounds-hoisted loop once past the 2048-byte ring warm-up, with enough
+        // output slack for 8 max-length matches plus 8-byte wild-copy overshoot (280 bytes)
+        // and enough input data for 8 two-byte match tokens (16 bytes).
+        while pos >= 2048
+            && expected - pos >= 280
+            && data.len() - at >= 16
+            && flag_idx < flags.len()
+        {
+            let mut flag = flags[flag_idx];
+            flag_idx += 1;
+            token += 8;
+            if flag == 0 {
+                let lit: [u8; 8] = data[at..at + 8].try_into().unwrap();
+                out[pos..pos + 8].copy_from_slice(&lit);
+                pos += 8;
+                at += 8;
+                continue;
+            }
+            for _ in 0..8 {
+                if flag & 0x80 == 0 {
+                    out[pos] = data[at];
+                    pos += 1;
+                    at += 1;
+                } else {
+                    let pair = u16::from_le_bytes([data[at], data[at + 1]]);
+                    at += 2;
+                    let offset = usize::from(pair >> 5);
+                    let n = usize::from(pair & 31) + 3;
+                    let distance = match (2014 + pos).wrapping_sub(offset) & 2047 {
+                        0 => 2048,
+                        d => d,
+                    };
+                    let start = pos - distance;
+                    if distance >= 8 {
+                        // 8-byte wild-copy: safe because `start + copied + 8 <= pos + copied`
+                        // and `pos + 280 <= expected` guarantees slack beyond `pos + n`.
+                        let w0: [u8; 8] = out[start..start + 8].try_into().unwrap();
+                        out[pos..pos + 8].copy_from_slice(&w0);
+                        if n > 8 {
+                            let mut copied = 8;
+                            while copied < n {
+                                let w: [u8; 8] =
+                                    out[start + copied..start + copied + 8].try_into().unwrap();
+                                out[pos + copied..pos + copied + 8].copy_from_slice(&w);
+                                copied += 8;
+                            }
+                        }
+                    } else if distance == 1 {
+                        let fill = [out[start]; 8];
+                        let mut copied = 0;
+                        while copied < n {
+                            out[pos + copied..pos + copied + 8].copy_from_slice(&fill);
+                            copied += 8;
+                        }
+                    } else if distance == 2 {
+                        let a = out[start];
+                        let b = out[start + 1];
+                        let fill = [a, b, a, b, a, b, a, b];
+                        let mut copied = 0;
+                        while copied < n {
+                            out[pos + copied..pos + copied + 8].copy_from_slice(&fill);
+                            copied += 8;
+                        }
+                    } else if distance == 4 {
+                        let a = out[start];
+                        let b = out[start + 1];
+                        let c = out[start + 2];
+                        let d = out[start + 3];
+                        let fill = [a, b, c, d, a, b, c, d];
+                        let mut copied = 0;
+                        while copied < n {
+                            out[pos + copied..pos + copied + 8].copy_from_slice(&fill);
+                            copied += 8;
+                        }
+                    } else {
+                        for k in 0..n {
+                            out[pos + k] = out[start + k];
+                        }
+                    }
+                    pos += n;
+                }
+                flag <<= 1;
+            }
+        }
+        if pos >= expected {
+            break;
+        }
+
+        // Checked prefix (< 2048 bytes) and tail path.
         let flag = *flags
-            .get(token >> 3)
+            .get(flag_idx)
             .ok_or(FormatError("truncated PB3 LZSS flag plane"))?;
+        flag_idx += 1;
         if flag == 0
-            && expected - output.len() >= 8
+            && expected - pos >= 8
             && let Some(values) = data.get(at..at + 8)
         {
-            // Eight literals.
-            output.extend_from_slice(values);
+            out[pos..pos + 8].copy_from_slice(values);
             token += 8;
+            pos += 8;
             at += 8;
             continue;
         }
         // A flag byte covers up to eight tokens; stop early once the output is complete.
         for bit in 0..8 {
-            let length = output.len();
-            if length == expected {
+            if pos == expected {
                 break;
             }
             token += 1;
             if flag & (128 >> bit) == 0 {
-                output.push(
-                    *data
-                        .get(at)
-                        .ok_or(FormatError("truncated PB3 LZSS literal"))?,
-                );
+                out[pos] = *data
+                    .get(at)
+                    .ok_or(FormatError("truncated PB3 LZSS literal"))?;
+                pos += 1;
                 at += 1;
             } else {
                 let pair = u16_at(data, at)?;
                 at += 2;
                 let offset = usize::from(pair >> 5);
                 let n = usize::from(pair & 31) + 3;
-                if n > expected - length {
+                if n > expected - pos {
                     return Err(FormatError("PB3 LZSS reference exceeds output"));
                 }
-                let distance = match (2014 + length).wrapping_sub(offset) & 2047 {
+                let distance = match (2014 + pos).wrapping_sub(offset) & 2047 {
                     0 => 2048,
                     d => d,
                 };
-                if length >= distance {
-                    if distance >= n {
-                        let start = length - distance;
-                        output.extend_from_within(start..start + n);
-                    } else if distance == 1 {
-                        let byte = output[length - 1];
-                        output.resize(length + n, byte);
+                if pos >= distance {
+                    let start = pos - distance;
+                    if distance == 1 {
+                        let byte = out[start];
+                        out[pos..pos + n].fill(byte);
                     } else {
-                        let mut rem = n;
-                        while rem > 0 {
-                            let chunk = rem.min(distance);
-                            let start = output.len() - distance;
-                            output.extend_from_within(start..start + chunk);
-                            rem -= chunk;
+                        for k in 0..n {
+                            out[pos + k] = out[start + k];
                         }
                     }
+                    pos += n;
                 } else {
-                    let zeros = (distance - length).min(n);
-                    output.resize(length + zeros, 0);
-                    let mut rem = n - zeros;
-                    while rem > 0 {
-                        let chunk = rem.min(distance);
-                        let start = output.len() - distance;
-                        output.extend_from_within(start..start + chunk);
-                        rem -= chunk;
+                    // Unwritten ring bytes are zero; `out` is zero-initialized before fast-path
+                    // entry (which only runs once `pos >= 2048`).
+                    let zeros = (distance - pos).min(n);
+                    pos += zeros;
+                    let rem = n - zeros;
+                    if rem > 0 {
+                        let start = pos - distance;
+                        for k in 0..rem {
+                            out[pos + k] = out[start + k];
+                        }
+                        pos += rem;
                     }
                 }
             }
@@ -1159,5 +1249,185 @@ mod interleave_tests {
                 assert_eq!(sse2, expected, "prefix_sum_u8_sse2 mismatch at len={len}");
             }
         }
+    }
+
+    #[test]
+    fn lzss_prefix_fast_path_matches_reference_across_ring_and_tail_boundaries() {
+        fn reference_lzss(
+            flags: &[u8],
+            data: &[u8],
+            expected: usize,
+        ) -> Result<(Vec<u8>, usize, usize), FormatError> {
+            let mut out = Vec::with_capacity(expected);
+            let mut at = 0usize;
+            let mut token = 0usize;
+            for &flag in flags {
+                for bit in 0..8 {
+                    if out.len() == expected {
+                        return Ok((out, token, at));
+                    }
+                    token += 1;
+                    if flag & (128 >> bit) == 0 {
+                        out.push(*data.get(at).ok_or(FormatError("literal"))?);
+                        at += 1;
+                    } else {
+                        let pair = u16_at(data, at)?;
+                        at += 2;
+                        let offset = usize::from(pair >> 5);
+                        let n = usize::from(pair & 31) + 3;
+                        let distance = match (2014 + out.len()).wrapping_sub(offset) & 2047 {
+                            0 => 2048,
+                            d => d,
+                        };
+                        for _ in 0..n {
+                            let b = if out.len() >= distance {
+                                out[out.len() - distance]
+                            } else {
+                                0
+                            };
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            Ok((out, token, at))
+        }
+
+        // Build a synthetic stream spanning <2048 prefix (including ring-zero references),
+        // fast-path all-literal flags, all short/overlapping/long match distances
+        // (1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 1024, 2047, 2048), and exact tail slack.
+        let mut flags = Vec::new();
+        let mut data = Vec::new();
+        let mut cur_flag = 0u8;
+        let mut cur_bit = 0u8;
+        let mut produced = 0usize;
+
+        let push_lit = |b: u8,
+                        flags: &mut Vec<u8>,
+                        data: &mut Vec<u8>,
+                        cur_flag: &mut u8,
+                        cur_bit: &mut u8,
+                        produced: &mut usize| {
+            data.push(b);
+            *cur_bit += 1;
+            *produced += 1;
+            if *cur_bit == 8 {
+                flags.push(*cur_flag);
+                *cur_flag = 0;
+                *cur_bit = 0;
+            }
+        };
+        let push_match = |distance: usize,
+                          n: usize,
+                          flags: &mut Vec<u8>,
+                          data: &mut Vec<u8>,
+                          cur_flag: &mut u8,
+                          cur_bit: &mut u8,
+                          produced: &mut usize| {
+            let offset = (2014 + *produced).wrapping_sub(distance) & 2047;
+            let pair = ((offset as u16) << 5) | ((n - 3) as u16);
+            data.extend_from_slice(&pair.to_le_bytes());
+            *cur_flag |= 128 >> *cur_bit;
+            *cur_bit += 1;
+            *produced += n;
+            if *cur_bit == 8 {
+                flags.push(*cur_flag);
+                *cur_flag = 0;
+                *cur_bit = 0;
+            }
+        };
+
+        // Prefix: zero-ring reference + varied literals to fill past 2048 bytes.
+        push_match(
+            100,
+            11,
+            &mut flags,
+            &mut data,
+            &mut cur_flag,
+            &mut cur_bit,
+            &mut produced,
+        );
+        for i in 0..2100usize {
+            push_lit(
+                (i.wrapping_mul(37).wrapping_add(13)) as u8,
+                &mut flags,
+                &mut data,
+                &mut cur_flag,
+                &mut cur_bit,
+                &mut produced,
+            );
+        }
+        // Exercise all distance branches and lengths 3..=34 inside the fast path.
+        let distances = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 63, 255, 1024, 2047, 2048,
+        ];
+        for (idx, &dist) in distances.iter().enumerate() {
+            for &len in &[3, 4, 7, 8, 9, 16, 23, 34] {
+                push_match(
+                    dist,
+                    len,
+                    &mut flags,
+                    &mut data,
+                    &mut cur_flag,
+                    &mut cur_bit,
+                    &mut produced,
+                );
+                if (idx + len) % 5 == 0 {
+                    push_lit(
+                        (idx as u8).wrapping_mul(19).wrapping_add(len as u8),
+                        &mut flags,
+                        &mut data,
+                        &mut cur_flag,
+                        &mut cur_bit,
+                        &mut produced,
+                    );
+                }
+            }
+        }
+        // All-literal flag byte inside fast path, then final matches into the tail.
+        for i in 0..32u8 {
+            push_lit(
+                i.wrapping_mul(11).wrapping_add(7),
+                &mut flags,
+                &mut data,
+                &mut cur_flag,
+                &mut cur_bit,
+                &mut produced,
+            );
+        }
+        push_match(
+            1,
+            20,
+            &mut flags,
+            &mut data,
+            &mut cur_flag,
+            &mut cur_bit,
+            &mut produced,
+        );
+        push_match(
+            3,
+            19,
+            &mut flags,
+            &mut data,
+            &mut cur_flag,
+            &mut cur_bit,
+            &mut produced,
+        );
+        push_match(
+            8,
+            34,
+            &mut flags,
+            &mut data,
+            &mut cur_flag,
+            &mut cur_bit,
+            &mut produced,
+        );
+        if cur_bit != 0 {
+            flags.push(cur_flag);
+        }
+
+        let expected = reference_lzss(&flags, &data, produced).unwrap();
+        let actual = lzss_prefix(&flags, &data, produced).unwrap();
+        assert_eq!(actual, expected);
     }
 }

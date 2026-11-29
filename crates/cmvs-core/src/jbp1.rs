@@ -767,6 +767,27 @@ fn render_jbp1_mcu(
     rgba: &mut [u8],
 ) -> Result<(), FormatError> {
     let cols = (stored_width - mx * 16).min(16);
+    let y0 = my * 16;
+    if cols == 16 && y0 + 16 <= stored_height {
+        let mut row_at = ((y0 - y_base) * stored_width + mx * 16) * 4;
+        let row_stride = stored_width * 4;
+        for y in 0..16 {
+            let mut luma = [0i16; 16];
+            let luma_row = (y & 7) * 8;
+            let luma_top = (y >> 3) * 2;
+            luma[..8].copy_from_slice(&samples[luma_top][luma_row..luma_row + 8]);
+            luma[8..].copy_from_slice(&samples[luma_top + 1][luma_row..luma_row + 8]);
+            let chroma_row = (y >> 1) * 8;
+            let cb: &[i16; 8] = samples[4][chroma_row..chroma_row + 8].try_into().unwrap();
+            let cr: &[i16; 8] = samples[5][chroma_row..chroma_row + 8].try_into().unwrap();
+            let dst: &mut [u8; 64] = (&mut rgba[row_at..row_at + 64]).try_into().unwrap();
+            if ycbcr_row_to_rgba::<true>(&luma, cb, cr, dst) {
+                return Err(FormatError("JBP1 sample outside the original clamp table"));
+            }
+            row_at += row_stride;
+        }
+        return Ok(());
+    }
     for y in 0..16 {
         // The 0x1400e47b0 lookup is indexed by luma + 384 + a chroma term: 0..256
         // gives 0, 256..512 index - 256, 512..768 255. Outside it the original reads
@@ -784,12 +805,16 @@ fn render_jbp1_mcu(
             return Err(FormatError("JBP1 sample outside the original clamp table"));
         }
         // Padding samples still pass the clamp-table check above.
-        let abs_y = my * 16 + y;
+        let abs_y = y0 + y;
         if abs_y >= stored_height {
             continue;
         }
         let at = ((abs_y - y_base) * stored_width + mx * 16) * 4;
-        rgba[at..at + cols * 4].copy_from_slice(&out[..cols * 4]);
+        if cols == 16 {
+            rgba[at..at + 64].copy_from_slice(&out);
+        } else {
+            rgba[at..at + cols * 4].copy_from_slice(&out[..cols * 4]);
+        }
     }
     Ok(())
 }

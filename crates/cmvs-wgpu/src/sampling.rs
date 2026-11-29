@@ -1,6 +1,6 @@
 //! Enhanced sprite filtering. Masks, video previews and exact draws keep their original texels.
 use super::*;
-use cmvs_core::render::scene_render::shader::ShaderDraw;
+use cmvs_core::render::scene_render::shader::COMPACT_FLOATS;
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 pub(super) struct Sampling {
@@ -9,12 +9,18 @@ pub(super) struct Sampling {
 }
 
 impl Sampling {
-    pub fn for_draw(draw: &ShaderDraw<'_>, logical: [u32; 2], render: [u32; 2]) -> Self {
-        let p = &draw.params;
-        if p[3] != 2.0 || draw.flags() & shader_flags::CVNS != 0 {
+    pub fn for_draw(
+        params: &[f32; COMPACT_FLOATS],
+        blend: ShaderBlend,
+        source: Option<&RgbaImage>,
+        logical: [u32; 2],
+        render: [u32; 2],
+    ) -> Self {
+        let flags = params[19] as u32;
+        if params[3] != 2.0 || flags & shader_flags::CVNS != 0 {
             return Self::default();
         }
-        let Some(image) = draw.textures[0] else {
+        let Some(image) = source else {
             return Self::default();
         };
         let [w, h] = [image.width(), image.height()];
@@ -22,15 +28,20 @@ impl Sampling {
         // Allocate a chain when the complete source is first drawn strongly minified.
         let mipmapped = image.frame_id().is_none()
             && w.max(h) >= 512
-            && p[4..8] == [0.0, 0.0, w as f32, h as f32]
+            && params[4..8] == [0.0, 0.0, w as f32, h as f32]
             && {
                 let sx = render[0] as f32 / logical[0] as f32;
                 let sy = render[1] as f32 / logical[1] as f32;
-                let edge = |i| f32::hypot((p[i] - p[8]) * sx, (p[i + 1] - p[9]) * sy);
+                let edge = |i| {
+                    f32::hypot(
+                        (params[i] - params[8]) * sx,
+                        (params[i + 1] - params[9]) * sy,
+                    )
+                };
                 edge(10) * 2.5 < w as f32 && edge(12) * 2.5 < h as f32
             };
         Self {
-            premultiplied: draw.blend != ShaderBlend::Replace && !image.is_opaque(),
+            premultiplied: blend != ShaderBlend::Replace && !image.is_opaque(),
             mipmapped,
         }
     }
