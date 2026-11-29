@@ -948,64 +948,71 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
         });
     }
 
-    // Pipelined parallel path: stream each horizontal MCU-row band into the persistent
-    // worker pool as soon as its entropy finishes, overlapping Phase 1 and Phase 2.
+    // Pipelined parallel path: stream each horizontal MCU-row band directly into its
+    // disjoint slice of the final RGBA buffer, avoiding per-band allocations and copies.
     let rows_per_band = rows.div_ceil(num_bands);
-    let mut batch = threads.streaming_batch::<Result<Vec<u8>, FormatError>>();
-    let mut dc_index = 0;
-    for band in 0..num_bands {
-        let my_start = band * rows_per_band;
-        let my_end = ((band + 1) * rows_per_band).min(rows);
-        if my_start >= my_end {
-            break;
-        }
-        let mut band_mcus = vec![Jbp1Mcu::default(); (my_end - my_start) * columns];
-        for mcu in &mut band_mcus {
-            let mut dc_only_bits = 0u8;
-            for (n, block) in mcu.samples.iter_mut().enumerate() {
-                block[0] = values[dc_index];
-                dc_index += 1;
-                let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_table, block)?;
-                if dc_only {
-                    dc_only_bits |= 1 << n;
-                }
-                mcu.ac_cols[n] = ac_cols;
+    let mut rgba = vec![0u8; stored_width * stored_height * 4];
+    let mut band_errors: Vec<Result<(), FormatError>> = vec![Ok(()); num_bands];
+    let phase1 = threads.scope(|scope| -> Result<(), FormatError> {
+        let mut remaining_rgba = rgba.as_mut_slice();
+        let mut dc_index = 0;
+        for (band, band_err) in band_errors.iter_mut().enumerate() {
+            let my_start = band * rows_per_band;
+            let my_end = ((band + 1) * rows_per_band).min(rows);
+            if my_start >= my_end {
+                break;
             }
-            ac.check()?;
-            mcu.dc_only = dc_only_bits;
-        }
-        batch.submit(move || {
             let y_start = (my_start * 16).min(stored_height);
             let y_end = (my_end * 16).min(stored_height);
-            let mut buf = vec![0u8; (y_end - y_start) * stored_width * 4];
-            let mut idx = 0;
-            for my in my_start..my_end {
-                for mx in 0..columns {
-                    let mcu = &mut band_mcus[idx];
-                    idx += 1;
-                    for (n, block) in mcu.samples.iter_mut().enumerate() {
-                        let q = if n < 4 { &quant_luma } else { &quant_chroma };
-                        idct(block, q, mcu.dc_only & (1 << n) != 0, mcu.ac_cols[n]);
+            let band_bytes = (y_end - y_start) * stored_width * 4;
+            let (band_dst, rest) = remaining_rgba.split_at_mut(band_bytes);
+            remaining_rgba = rest;
+            let mut band_mcus = vec![Jbp1Mcu::default(); (my_end - my_start) * columns];
+            for mcu in &mut band_mcus {
+                let mut dc_only_bits = 0u8;
+                for (n, block) in mcu.samples.iter_mut().enumerate() {
+                    block[0] = values[dc_index];
+                    dc_index += 1;
+                    let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_table, block)?;
+                    if dc_only {
+                        dc_only_bits |= 1 << n;
                     }
-                    render_jbp1_mcu(
-                        &mcu.samples,
-                        mx,
-                        my,
-                        y_start,
-                        stored_width,
-                        stored_height,
-                        &mut buf,
-                    )?;
+                    mcu.ac_cols[n] = ac_cols;
                 }
+                ac.check()?;
+                mcu.dc_only = dc_only_bits;
             }
-            Ok(buf)
-        });
-    }
-
-    let rendered = batch.finish();
-    let mut rgba = Vec::with_capacity(stored_width * stored_height * 4);
-    for band in rendered {
-        rgba.extend_from_slice(&band?);
+            scope.spawn(move |_| {
+                let mut idx = 0;
+                for my in my_start..my_end {
+                    for mx in 0..columns {
+                        let mcu = &mut band_mcus[idx];
+                        idx += 1;
+                        for (n, block) in mcu.samples.iter_mut().enumerate() {
+                            let q = if n < 4 { &quant_luma } else { &quant_chroma };
+                            idct(block, q, mcu.dc_only & (1 << n) != 0, mcu.ac_cols[n]);
+                        }
+                        if let Err(err) = render_jbp1_mcu(
+                            &mcu.samples,
+                            mx,
+                            my,
+                            y_start,
+                            stored_width,
+                            stored_height,
+                            band_dst,
+                        ) {
+                            *band_err = Err(err);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        Ok(())
+    });
+    phase1?;
+    for err in band_errors {
+        err?;
     }
     Ok(Jbp1 {
         width,

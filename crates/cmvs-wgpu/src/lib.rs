@@ -16,6 +16,7 @@ pub use wgpu;
 mod bindings;
 mod frame_cache;
 mod sampling;
+use bindings::FastHashMap;
 use frame_cache::FrameKey;
 use sampling::{Mipmaps, Readback, Sampling};
 mod textures;
@@ -492,11 +493,11 @@ pub struct Renderer {
     bindings: bindings::DrawBindings,
     scaling: Option<present::Scaling>,
     pipelines: [wgpu::RenderPipeline; 3],
-    cache: HashMap<(CacheKey, Sampling), Cached>,
+    cache: FastHashMap<(CacheKey, Sampling), Cached>,
     mipmaps: Option<Mipmaps>,
     readback: Option<Arc<Readback>>,
     cache_bytes: usize,
-    frames: HashMap<(u64, bool), Cached>,
+    frames: FastHashMap<(u64, bool), Cached>,
     canvases: TexturePool,
     movie_textures: TexturePool,
     white: Shared<Texture>,
@@ -509,9 +510,8 @@ pub struct Renderer {
     last_composition: Option<(FrameKey, GpuFrame)>,
     draw_bytes: Vec<u8>,
     upload_scratch: Vec<u8>,
-    draws_scratch: Vec<(usize, wgpu::BindGroup, u32)>,
-    inputs_scratch: HashMap<(CacheKey, Sampling), Shared<Texture>>,
-    has_uncached_bindings: bool,
+    draws_scratch: Vec<(usize, usize, u32)>,
+    inputs_scratch: FastHashMap<(CacheKey, Sampling), Shared<Texture>>,
     pub uploaded_bytes: u64,
 }
 impl Renderer {
@@ -667,11 +667,11 @@ impl Renderer {
             bindings,
             scaling: None,
             pipelines,
-            cache: HashMap::new(),
+            cache: FastHashMap::default(),
             mipmaps: None,
             readback: None,
             cache_bytes: 0,
-            frames: HashMap::new(),
+            frames: FastHashMap::default(),
             canvases: TexturePool::new(
                 4,
                 128 << 20,
@@ -697,8 +697,7 @@ impl Renderer {
             draw_bytes: Vec::new(),
             upload_scratch: Vec::new(),
             draws_scratch: Vec::new(),
-            inputs_scratch: HashMap::new(),
-            has_uncached_bindings: false,
+            inputs_scratch: FastHashMap::default(),
             uploaded_bytes: 0,
         };
         renderer.check()?;
@@ -779,8 +778,6 @@ impl Renderer {
                 },
             );
             self.cache_bytes += bytes;
-        } else {
-            self.has_uncached_bindings = true;
         }
         Ok(texture)
     }
@@ -928,7 +925,6 @@ impl Renderer {
             return Err("invalid GPU canvas size".into());
         }
         self.bindings.clear();
-        self.has_uncached_bindings = false;
         let target = self.movie_textures.acquire(&self.device, [w, h]);
         self.write_image(&target, image, false);
         if let Some(scaling) = &mut self.scaling {
@@ -947,7 +943,6 @@ impl Renderer {
     pub fn preview_image(&mut self, image: &RgbaImage) -> Result<GpuFrame> {
         self.frame_start = self.clock;
         self.bindings.clear();
-        self.has_uncached_bindings = false;
         let target = self.texture(image, Sampling::default())?;
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
@@ -1035,38 +1030,45 @@ impl Renderer {
             resolved.push((draw, sampling));
         }
         // Pin every input until submission: an eviction or transient uncached upload
-        // must remain alive until the command encoder is submitted.
+        // must remain alive until the command encoder is submitted. Every resident
+        // texture in `resolved` was already touched above, so uploads cannot evict them.
         let mut inputs = std::mem::take(&mut self.inputs_scratch);
         inputs.clear();
+        for (draw, sampling) in &resolved {
+            for (image, &mode) in draw.textures.iter().zip(sampling) {
+                if let Some(image) = image {
+                    let key = (image.cache_key(), mode);
+                    match inputs.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(_) => {
+                            self.touch(image, mode);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(self.texture(image, mode)?);
+                        }
+                    }
+                }
+            }
+        }
         for (index, (draw, sampling)) in resolved.into_iter().enumerate() {
             let mode = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
             };
-            let mut views = [dummy.view.clone(), dummy.view.clone(), dummy.view.clone()];
-            for ((view, image), sampling) in views.iter_mut().zip(draw.textures).zip(sampling) {
-                if let Some(image) = image {
-                    let texture = match inputs.entry((image.cache_key(), sampling)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            self.touch(image, sampling);
-                            entry.into_mut()
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(self.texture(image, sampling)?)
-                        }
-                    };
-                    *view = texture.view.clone();
+            let tex = |slot: usize| -> &Shared<Texture> {
+                match draw.textures[slot] {
+                    Some(image) => &inputs[&(image.cache_key(), sampling[slot])],
+                    None => &dummy,
                 }
-            }
+            };
             let offset = self.bindings.write(index, draw.used_params());
-            let group = self.bindings.group(
+            let group_slot = self.bindings.ensure_group(
                 &self.device,
                 &self.layout,
-                views,
+                [tex(0), tex(1), tex(2)],
                 draw.flags() & shader_flags::WRAP != 0,
             );
-            draws.push((mode, group, offset));
+            draws.push((mode, group_slot, offset));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -1089,12 +1091,12 @@ impl Renderer {
                 ..Default::default()
             });
             let mut bound_mode = None;
-            for (mode, group, offset) in &draws {
-                if bound_mode != Some(*mode) {
-                    pass.set_pipeline(&self.pipelines[*mode]);
-                    bound_mode = Some(*mode);
+            for &(mode, group_slot, offset) in &draws {
+                if bound_mode != Some(mode) {
+                    pass.set_pipeline(&self.pipelines[mode]);
+                    bound_mode = Some(mode);
                 }
-                pass.set_bind_group(0, group, &[*offset]);
+                pass.set_bind_group(0, self.bindings.group_by_index(group_slot), &[offset]);
                 pass.draw(0..4, 0..1);
             }
         }
@@ -1112,20 +1114,8 @@ impl Renderer {
                 .map(|(id, _)| *id)
                 .expect("frame entry");
             self.frames.remove(&oldest);
-            self.has_uncached_bindings = true;
         }
-        if self.has_uncached_bindings {
-            self.bindings.retain(
-                self.cache
-                    .values()
-                    .chain(self.frames.values())
-                    .map(|c| &c.target.view)
-                    .chain(std::iter::once(&self.white.view)),
-            );
-            self.has_uncached_bindings = false;
-        } else {
-            self.bindings.retain_used();
-        }
+        self.bindings.prune_expired();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }

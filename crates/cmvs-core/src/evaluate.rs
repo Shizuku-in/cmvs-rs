@@ -9,12 +9,23 @@ use std::{collections::BTreeMap, fmt};
 /// Float variables flt_14012df00..0x14012ff00 hold 2048 entries.
 const FLOAT_LIMIT: u32 = 2048;
 
+pub(crate) type EvalResult<T> = Result<T, Box<DecodeError>>;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EvalResult<i32>>() <= 16);
+
 pub(crate) fn error(pc: usize, opcode: u16, reason: &'static str) -> DecodeError {
     DecodeError {
         pc,
         opcode: Some(opcode),
         reason,
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn boxed_error(pc: usize, opcode: u16, reason: &'static str) -> Box<DecodeError> {
+    Box::new(error(pc, opcode, reason))
 }
 
 #[derive(Debug)]
@@ -382,15 +393,19 @@ pub(crate) struct Env<'a, 's> {
 }
 
 impl Env<'_, '_> {
-    fn data_offset(&self, raw: u32, pc: usize, tag: u16) -> Result<usize, DecodeError> {
+    fn data_offset(&self, raw: u32, pc: usize, tag: u16) -> EvalResult<usize> {
         let data = self
             .data
             .as_deref()
-            .ok_or_else(|| error(pc, tag, "script data operand needs a machine image"))?;
+            .ok_or_else(|| boxed_error(pc, tag, "script data operand needs a machine image"))?;
         let offset = usize::try_from(raw as i32)
-            .map_err(|_| error(pc, tag, "negative script data offset"))?;
+            .map_err(|_| boxed_error(pc, tag, "negative script data offset"))?;
         if offset.checked_add(4).is_none_or(|end| end > data.len()) {
-            return Err(error(pc, tag, "script data word outside data segment"));
+            return Err(boxed_error(
+                pc,
+                tag,
+                "script data word outside data segment",
+            ));
         }
         Ok(offset)
     }
@@ -408,20 +423,20 @@ impl Env<'_, '_> {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     /// Tags 0x103/0x129 address base-raw (arguments); 0x108/0x12c address base+raw (locals).
-    fn offset(&self, tag: u16, raw: u32, pc: usize) -> Result<usize, DecodeError> {
+    fn offset(&self, tag: u16, raw: u32, pc: usize) -> EvalResult<usize> {
         let frame = self
             .frame
             .as_ref()
-            .ok_or_else(|| error(pc, tag, "frame operand needs the machine stack"))?;
+            .ok_or_else(|| boxed_error(pc, tag, "frame operand needs the machine stack"))?;
         frame_offset(frame.base, raw, matches!(tag, 0x103 | 0x129))
-            .ok_or_else(|| error(pc, tag, "frame operand outside the stack"))
+            .ok_or_else(|| boxed_error(pc, tag, "frame operand outside the stack"))
     }
-    fn load(&self, offset: usize, pc: usize, op: u16) -> Result<u32, DecodeError> {
+    fn load(&self, offset: usize, pc: usize, op: u16) -> EvalResult<u32> {
         let frame = self.frame.as_ref().expect("offset checked the frame");
         frame
             .stack
             .read_u32_at(offset)
-            .map_err(|e| error(pc, op, e.0))
+            .map_err(|e| boxed_error(pc, op, e.0))
     }
     fn store(
         &mut self,
@@ -430,12 +445,12 @@ impl Env<'_, '_> {
         journal: &mut Journal,
         pc: usize,
         op: u16,
-    ) -> Result<(), DecodeError> {
+    ) -> EvalResult<()> {
         let frame = self.frame.as_mut().expect("offset checked the frame");
         let old = frame
             .stack
             .write_u32_at(offset, value)
-            .map_err(|e| error(pc, op, e.0))?;
+            .map_err(|e| boxed_error(pc, op, e.0))?;
         journal.entries.push(Undo::Stack(offset, old));
         Ok(())
     }
@@ -795,7 +810,7 @@ impl State {
         if outcome.is_err() {
             self.rollback(&mut journal, None, None);
         }
-        outcome
+        outcome.map_err(|e| *e)
     }
     /// Evaluation inside a larger transaction; the caller owns rollback.
     pub(crate) fn evaluate_in(
@@ -804,21 +819,21 @@ impl State {
         env: &mut Env,
         scratch: &mut EvalScratch,
         journal: &mut Journal,
-    ) -> Result<i32, DecodeError> {
+    ) -> EvalResult<i32> {
         self.evaluate(expr, 0, env, &mut scratch.int_stack, journal)
     }
-    fn read(&self, cell: Cell, env: &Env, pc: usize, op: u16) -> Result<i32, DecodeError> {
+    fn read(&self, cell: Cell, env: &Env, pc: usize, op: u16) -> EvalResult<i32> {
         match cell {
             Cell::Value(value) | Cell::Literal(value) => Ok(value),
             Cell::Frame(offset) => Ok(env.load(offset, pc, op)? as i32),
             Cell::Data(offset) => Ok(env.load_data(offset)),
             Cell::Integer(index) => self
                 .integer(index)
-                .ok_or_else(|| error(pc, op, "read of unknown integer variable")),
+                .ok_or_else(|| boxed_error(pc, op, "read of unknown integer variable")),
             Cell::Bit(index) => self
                 .bit(index)
                 .map(i32::from)
-                .ok_or_else(|| error(pc, op, "read of unknown bit variable")),
+                .ok_or_else(|| boxed_error(pc, op, "read of unknown bit variable")),
         }
     }
     fn write(
@@ -829,7 +844,7 @@ impl State {
         pc: usize,
         op: u16,
         journal: &mut Journal,
-    ) -> Result<(), DecodeError> {
+    ) -> EvalResult<()> {
         match cell {
             Cell::Data(offset) => {
                 env.store_data(offset, value, journal);
@@ -843,7 +858,7 @@ impl State {
             Cell::Literal(_) => Ok(()),
             Cell::Value(_) => Err("assignment requires a writable variable"),
         }
-        .map_err(|why| error(pc, op, why))
+        .map_err(|why| boxed_error(pc, op, why))
     }
     #[inline(always)]
     fn finish_integer_eval(
@@ -851,10 +866,10 @@ impl State {
         expr: &Expression,
         value: i32,
         journal: &mut Journal,
-    ) -> Result<i32, DecodeError> {
+    ) -> EvalResult<i32> {
         // The original integer evaluator writes its result to global integer 4096.
         if 4096 >= self.integer_limit {
-            return Err(error(
+            return Err(boxed_error(
                 expr.pc,
                 expr.kind,
                 "integer variable outside research limit",
@@ -874,16 +889,16 @@ impl State {
         env: &mut Env,
         int_stack: &mut Vec<Cell>,
         journal: &mut Journal,
-    ) -> Result<i32, DecodeError> {
+    ) -> EvalResult<i32> {
         if depth >= 64 {
-            return Err(error(
+            return Err(boxed_error(
                 expr.pc,
                 expr.kind,
                 "expression evaluation depth limit",
             ));
         }
         if expr.kind != 0x200 {
-            return Err(error(expr.pc, expr.kind, "not an integer expression"));
+            return Err(boxed_error(expr.pc, expr.kind, "not an integer expression"));
         }
         if expr.terms.is_empty() {
             // CVNS sub_425810 skips the term loop and computes default result 0 for empty 0x200 0x20f.
@@ -900,10 +915,9 @@ impl State {
                     tag: 0x10e,
                     raw,
                 } => {
-                    let target = env
-                        .labels
-                        .get(*raw as usize)
-                        .ok_or_else(|| error(*pc, 0x10e, "label operand index out of bounds"))?;
+                    let target = env.labels.get(*raw as usize).ok_or_else(|| {
+                        boxed_error(*pc, 0x10e, "label operand index out of bounds")
+                    })?;
                     stack.push(Cell::Value(*target as i32));
                 }
                 Term::Scalar {
@@ -912,11 +926,11 @@ impl State {
                     raw,
                 } => {
                     let value = match *raw {
-                        0..=6 => self
-                            .system_integer(*raw)
-                            .ok_or_else(|| error(*pc, 0x10f, "unknown integer system result"))?,
+                        0..=6 => self.system_integer(*raw).ok_or_else(|| {
+                            boxed_error(*pc, 0x10f, "unknown integer system result")
+                        })?,
                         7..=10 => {
-                            return Err(error(
+                            return Err(boxed_error(
                                 *pc,
                                 0x10f,
                                 "floating system result conversion not implemented",
@@ -963,7 +977,7 @@ impl State {
                                 .wrapping_add((idx1 as u32).wrapping_mul(4))
                         }
                         _ => {
-                            return Err(error(
+                            return Err(boxed_error(
                                 *pc,
                                 *tag,
                                 if two_d {
@@ -1002,7 +1016,13 @@ impl State {
                         0x102 if value >= 0 && (value as u32) < self.bit_limit => {
                             Cell::Bit(value as u32)
                         }
-                        _ => return Err(error(*pc, *tag, "variable index outside research limit")),
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                "variable index outside research limit",
+                            ));
+                        }
                     };
                     stack.push(cell);
                 }
@@ -1012,7 +1032,7 @@ impl State {
                 } => {
                     let cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *op, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *op, "expression stack underflow"))?;
                     let old = self.read(cell, env, *pc, *op)?;
                     let value = if *op == 0x173 {
                         old.wrapping_add(1)
@@ -1025,10 +1045,10 @@ impl State {
                 Term::Operator { pc, opcode } => {
                     let right_cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     let left_cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     let value = if *opcode == 0x170 {
                         let right = self.read(right_cell, env, *pc, *opcode)?;
                         self.write(left_cell, right, env, *pc, *opcode, journal)?;
@@ -1050,7 +1070,7 @@ impl State {
                             0x17e => 0x169,
                             other => *other,
                         };
-                        let value = binary_value(*pc, binary, left, right)?;
+                        let value = binary_value_boxed(*pc, binary, left, right)?;
                         if (0x175..=0x17e).contains(opcode) {
                             self.write(left_cell, value, env, *pc, *opcode, journal)?;
                         }
@@ -1061,12 +1081,16 @@ impl State {
                 Term::Scalar { pc, tag, .. }
                 | Term::Nested { pc, tag, .. }
                 | Term::Indexed { pc, tag, .. } => {
-                    return Err(error(*pc, *tag, "operand storage/type is not implemented"));
+                    return Err(boxed_error(
+                        *pc,
+                        *tag,
+                        "operand storage/type is not implemented",
+                    ));
                 }
             }
         }
         let Some(top) = stack.single() else {
-            return Err(error(
+            return Err(boxed_error(
                 expr.pc,
                 expr.kind,
                 "expression does not produce exactly one value",
@@ -1092,40 +1116,35 @@ impl State {
         if outcome.is_err() {
             self.rollback(&mut journal, None, None);
         }
-        outcome
+        outcome.map_err(|e| *e)
     }
     /// Operand reader 0x1400659b0: integer storage converts to float.
-    fn read_float(
-        &self,
-        cell: FloatCell,
-        env: &Env,
-        pc: usize,
-        op: u16,
-    ) -> Result<f32, DecodeError> {
+    fn read_float(&self, cell: FloatCell, env: &Env, pc: usize, op: u16) -> EvalResult<f32> {
         Ok(match cell {
             FloatCell::Value(value) => value,
             FloatCell::Integer(index) => self
                 .integer(index)
-                .ok_or_else(|| error(pc, op, "read of unknown integer variable"))?
+                .ok_or_else(|| boxed_error(pc, op, "read of unknown integer variable"))?
                 as f32,
-            FloatCell::Bit(index) => f32::from(u8::from(
-                self.bit(index)
-                    .ok_or_else(|| error(pc, op, "read of unknown bit variable"))?,
-            )),
+            FloatCell::Bit(index) => {
+                f32::from(u8::from(self.bit(index).ok_or_else(|| {
+                    boxed_error(pc, op, "read of unknown bit variable")
+                })?))
+            }
             FloatCell::Float(index) => f32::from_bits(
                 self.float_bits(index)
-                    .ok_or_else(|| error(pc, op, "read of unknown float variable"))?,
+                    .ok_or_else(|| boxed_error(pc, op, "read of unknown float variable"))?,
             ),
             FloatCell::FrameInt(offset) => env.load(offset, pc, op)? as i32 as f32,
             FloatCell::FrameFloat(offset) => f32::from_bits(env.load(offset, pc, op)?),
             FloatCell::System(index) => match index {
                 0..=6 => self
                     .system_integer(index)
-                    .ok_or_else(|| error(pc, op, "unknown integer system result"))?
+                    .ok_or_else(|| boxed_error(pc, op, "unknown integer system result"))?
                     as i32 as f32,
                 7..=10 => f32::from_bits(
                     self.system_float_bits(index)
-                        .ok_or_else(|| error(pc, op, "unknown float system result"))?,
+                        .ok_or_else(|| boxed_error(pc, op, "unknown float system result"))?,
                 ),
                 _ => 0.0,
             },
@@ -1140,7 +1159,7 @@ impl State {
         pc: usize,
         op: u16,
         journal: &mut Journal,
-    ) -> Result<(), DecodeError> {
+    ) -> EvalResult<()> {
         match cell {
             FloatCell::Integer(index) => {
                 self.set_integer_journaled(index, truncate(value), journal)
@@ -1174,7 +1193,7 @@ impl State {
             }
             FloatCell::Value(_) => Err("assignment requires a writable variable"),
         }
-        .map_err(|why| error(pc, op, why))
+        .map_err(|why| boxed_error(pc, op, why))
     }
     /// 0x0202 / 0x140066e60: float postfix evaluation; result bits go to +82812 and the
     /// condition bit to `result != 0.0`. Integer 4096 changes only through nested integers.
@@ -1184,9 +1203,9 @@ impl State {
         env: &mut Env,
         scratch: &mut EvalScratch,
         journal: &mut Journal,
-    ) -> Result<f32, DecodeError> {
+    ) -> EvalResult<f32> {
         if expr.kind != 0x202 {
-            return Err(error(expr.pc, expr.kind, "not a float expression"));
+            return Err(boxed_error(expr.pc, expr.kind, "not a float expression"));
         }
         let mut stack = StackFrame::new(&mut scratch.float_stack);
         for term in &expr.terms {
@@ -1227,7 +1246,13 @@ impl State {
                         }
                         0x102 if value >= 0 && index < self.bit_limit => FloatCell::Bit(index),
                         0x12b if value >= 0 && index < FLOAT_LIMIT => FloatCell::Float(index),
-                        _ => return Err(error(*pc, *tag, "variable index outside research limit")),
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                "variable index outside research limit",
+                            ));
+                        }
                     });
                 }
                 Term::Operator {
@@ -1236,7 +1261,7 @@ impl State {
                 } => {
                     let cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *op, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *op, "expression stack underflow"))?;
                     let old = self.read_float(cell, env, *pc, *op)?;
                     let value = if *op == 0x173 { old + 1.0 } else { old - 1.0 };
                     self.write_float(cell, value, env, *pc, *op, journal)?;
@@ -1245,10 +1270,10 @@ impl State {
                 Term::Operator { pc, opcode } => {
                     let right_cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     let left_cell = stack
                         .pop()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     let value = if *opcode == 0x170 {
                         let right = self.read_float(right_cell, env, *pc, *opcode)?;
                         self.write_float(left_cell, right, env, *pc, *opcode, journal)?;
@@ -1282,7 +1307,7 @@ impl State {
                 Term::Scalar { pc, tag, .. }
                 | Term::Nested { pc, tag, .. }
                 | Term::Indexed { pc, tag, .. } => {
-                    return Err(error(
+                    return Err(boxed_error(
                         *pc,
                         *tag,
                         "float operand storage/type is not implemented",
@@ -1291,7 +1316,7 @@ impl State {
             }
         }
         let Some(top) = stack.single() else {
-            return Err(error(
+            return Err(boxed_error(
                 expr.pc,
                 expr.kind,
                 "expression does not produce exactly one value",
@@ -1317,17 +1342,23 @@ enum FloatCell {
 }
 
 /// Float operators of 0x140066e60; bitwise, remainder and shifts truncate both sides first.
-fn float_binary(pc: usize, opcode: u16, left: f32, right: f32) -> Result<f32, DecodeError> {
+fn float_binary(pc: usize, opcode: u16, left: f32, right: f32) -> EvalResult<f32> {
     let flag = |value: bool| f32::from(u8::from(value));
     if matches!(opcode, 0x16a..=0x16f | 0x171 | 0x172) && (left.is_nan() || right.is_nan()) {
-        return Err(error(pc, opcode, "NaN comparison semantics not verified"));
+        return Err(boxed_error(
+            pc,
+            opcode,
+            "NaN comparison semantics not verified",
+        ));
     }
     Ok(match opcode {
         0x160 => left * right,
         0x161 => left / right,
         0x163 => left + right,
         0x164 => left - right,
-        0x162 | 0x165..=0x169 => binary_value(pc, opcode, truncate(left), truncate(right))? as f32,
+        0x162 | 0x165..=0x169 => {
+            binary_value_boxed(pc, opcode, truncate(left), truncate(right))? as f32
+        }
         0x16a => flag(left > right),
         0x16b => flag(left >= right),
         0x16c => flag(left < right),
@@ -1336,7 +1367,7 @@ fn float_binary(pc: usize, opcode: u16, left: f32, right: f32) -> Result<f32, De
         0x16f => flag(left != 0.0 || right != 0.0),
         0x171 => flag(left == right),
         0x172 => flag(left != right),
-        _ => return Err(error(pc, opcode, "unsupported float operator")),
+        _ => return Err(boxed_error(pc, opcode, "unsupported float operator")),
     })
 }
 
@@ -1351,20 +1382,16 @@ enum Cell {
     Data(usize),
 }
 
-pub(crate) fn binary_value(
-    pc: usize,
-    opcode: u16,
-    left: i32,
-    right: i32,
-) -> Result<i32, DecodeError> {
+#[inline(always)]
+fn binary_value_boxed(pc: usize, opcode: u16, left: i32, right: i32) -> EvalResult<i32> {
     Ok(match opcode {
         0x160 => left.wrapping_mul(right),
         0x161 => left
             .checked_div(right)
-            .ok_or_else(|| error(pc, opcode, "invalid signed division"))?,
+            .ok_or_else(|| boxed_error(pc, opcode, "invalid signed division"))?,
         0x162 => left
             .checked_rem(right)
-            .ok_or_else(|| error(pc, opcode, "invalid signed remainder"))?,
+            .ok_or_else(|| boxed_error(pc, opcode, "invalid signed remainder"))?,
         0x163 => left.wrapping_add(right),
         0x164 => left.wrapping_sub(right),
         0x165 => left & right,
@@ -1380,8 +1407,17 @@ pub(crate) fn binary_value(
         0x16f => i32::from(left != 0 || right != 0),
         0x171 => i32::from(left == right),
         0x172 => i32::from(left != right),
-        _ => return Err(error(pc, opcode, "unsupported integer operator")),
+        _ => return Err(boxed_error(pc, opcode, "unsupported integer operator")),
     })
+}
+
+pub(crate) fn binary_value(
+    pc: usize,
+    opcode: u16,
+    left: i32,
+    right: i32,
+) -> Result<i32, DecodeError> {
+    binary_value_boxed(pc, opcode, left, right).map_err(|e| *e)
 }
 
 #[cfg(test)]

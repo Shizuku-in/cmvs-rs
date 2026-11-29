@@ -9,7 +9,7 @@
 // Format reference: pinned MIT CMVS-Engine PB3B.cpp/CPB.cpp/JBP1.cpp;
 // implementation checked against the analyzed binary.
 use crate::{FormatError, MAX_PAYLOAD, image::DecodeThreads, jbp1, raster::RgbaImage};
-use std::{ops::Range, sync::Arc};
+use std::ops::Range;
 
 const NAME_KEY: [u8; 16] = [
     0xa6, 0x75, 0xf3, 0x9c, 0xc5, 0x69, 0x78, 0xa3, 0x3e, 0xa5, 0x4f, 0x79, 0x59, 0xfe, 0x3a, 0xc7,
@@ -342,14 +342,9 @@ fn decode_delta(raw: &[u8], h: &Header, threads: DecodeThreads) -> Result<RgbaIm
         Ok(values)
     };
     let planes: Vec<Vec<u8>> = if threads.extra > 0 && count >= 1 << 16 {
-        let shared: Arc<[u8]> = Arc::from(raw);
-        let owned: Vec<(Arc<[u8]>, usize, usize)> = specs
-            .into_iter()
-            .map(|(flag_at, data_at)| (Arc::clone(&shared), flag_at, data_at))
-            .collect();
         threads
-            .map_owned(owned, move |(buf, flag_at, data_at)| {
-                decode_one(&buf[flag_at..data_at], &buf[data_at..])
+            .map(&specs, |&(flag_at, data_at)| {
+                decode_one(&raw[flag_at..data_at], &raw[data_at..])
             })
             .into_iter()
             .collect::<Result<Vec<_>, FormatError>>()?
@@ -924,12 +919,11 @@ pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, Form
         Ok(plane)
     };
     let planes: Vec<Vec<u8>> = if threads.extra > 0 && count >= 1 << 16 {
-        let shared: Arc<[u8]> = Arc::from(raw);
-        let tasks = (0..channels)
-            .map(|ch| (Arc::clone(&shared), flags[ch].clone(), data[ch].clone()))
-            .collect();
+        let indices: Vec<usize> = (0..channels).collect();
         threads
-            .map_owned(tasks, move |(buf, f, c)| decode_channel(&buf[f], &buf[c]))
+            .map(&indices, |&ch| {
+                decode_channel(&raw[flags[ch].clone()], &raw[data[ch].clone()])
+            })
             .into_iter()
             .collect::<Result<Vec<_>, FormatError>>()?
     } else {

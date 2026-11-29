@@ -161,4 +161,139 @@ impl Cmv9Index {
             .ok_or(FormatError("CMV9 frame truncated"))?;
         jbpd::decode_masked_with(frame_data, mask, false, Some(image), threads)
     }
+
+    /// Decodes the static base image and initial frame concurrently inside a single flat
+    /// worker scope, overlapping both entropy streams and all IDCT tile rows, then copies
+    /// the complementary static MCUs from `base` into the initial frame.
+    pub(crate) fn decode_base_and_frame_threads(
+        &self,
+        data: &[u8],
+        frame: u32,
+        threads: crate::image::DecodeThreads,
+    ) -> Result<(RgbaImage, RgbaImage), FormatError> {
+        if threads.extra == 0 {
+            let base = self.decode_base_with_threads(data, threads)?;
+            let first = self.decode_with_base_threads(data, frame, &base, threads)?;
+            return Ok((base, first));
+        }
+        // Validate base block metadata before frame metadata to match sequential error order.
+        let base_block = data
+            .get(self.base_offset..self.base_offset + self.base_size)
+            .ok_or(FormatError("CMV9 static block truncated"))?;
+        let grid = jbpd::word(base_block, 4)?;
+        let (mcu_cols, mcu_rows) = ((grid & 65535) as usize, (grid >> 16) as usize);
+        let (w, h) = (self.width as usize, self.height as usize);
+        if mcu_cols != w.div_ceil(16) || mcu_rows != h.div_ceil(16) {
+            return Err(FormatError("CMV9 static grid differs from dimensions"));
+        }
+        let mask_end = 8 + (mcu_cols * mcu_rows).div_ceil(8);
+        let mask = base_block
+            .get(8..mask_end)
+            .ok_or(FormatError("CMV9 static bitmap truncated"))?;
+        let base_jbpd = base_block
+            .get(mask_end..)
+            .ok_or(FormatError("CMV9 static image truncated"))?;
+        let entry = self
+            .entries
+            .get(frame as usize)
+            .filter(|e| frame < self.max_sequence && e.sequence == frame && e.kind == 2);
+        let Some(entry) = entry else {
+            // Defer frame error until after base validation, matching sequential open + decode.
+            let base = self.decode_base_with_threads(data, threads)?;
+            let first = self.decode_with_base_threads(data, frame, &base, threads)?;
+            return Ok((base, first));
+        };
+        let frame_start = self.resource_offset + entry.offset as usize;
+        let Some(frame_jbpd) = data.get(frame_start..frame_start + entry.stored_size as usize)
+        else {
+            let base = self.decode_base_with_threads(data, threads)?;
+            let first = self.decode_with_base_threads(data, frame, &base, threads)?;
+            return Ok((base, first));
+        };
+
+        let tile_rows = h.div_ceil(256);
+        let mut base_pixels = vec![0u8; w * h * 4];
+        let mut frame_pixels = vec![0u8; w * h * 4];
+        let mut base_band_errors = vec![Ok(()); tile_rows];
+        let mut frame_band_errors = vec![Ok(()); tile_rows];
+        let mut base_phase1: Result<(), FormatError> = Ok(());
+        let expected_dims = (self.width, self.height);
+
+        let frame_phase1 = threads.scope(|scope| {
+            let base_pixels_ref = base_pixels.as_mut_slice();
+            let base_band_errors_ref = base_band_errors.as_mut_slice();
+            let base_phase1_ref = &mut base_phase1;
+            scope.spawn(move |inner| {
+                *base_phase1_ref = jbpd::decode_masked_in_scope(
+                    inner,
+                    base_jbpd,
+                    mask,
+                    true,
+                    expected_dims,
+                    base_pixels_ref,
+                    base_band_errors_ref,
+                );
+            });
+            jbpd::decode_masked_in_scope(
+                scope,
+                frame_jbpd,
+                mask,
+                false,
+                expected_dims,
+                frame_pixels.as_mut_slice(),
+                frame_band_errors.as_mut_slice(),
+            )
+        });
+
+        base_phase1?;
+        for err in base_band_errors {
+            err?;
+        }
+        frame_phase1?;
+        for err in frame_band_errors {
+            err?;
+        }
+
+        // Copy complementary static MCUs (mask bit == 1) in CMV9 256x256 tile-major order.
+        let tile_cols = w.div_ceil(256);
+        let mut mcu_index = 0usize;
+        for tile_row in 0..tile_rows {
+            let ty = tile_row * 256;
+            let nr = (h - ty).min(256).div_ceil(16);
+            for tile_col in 0..tile_cols {
+                let tx = tile_col * 256;
+                let nc = (w - tx).min(256).div_ceil(16);
+                for by in 0..nr {
+                    let y0 = ty + by * 16;
+                    let bh = (h - y0).min(16);
+                    let mut bx = 0usize;
+                    while bx < nc {
+                        if (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) == 0 {
+                            mcu_index += 1;
+                            bx += 1;
+                            continue;
+                        }
+                        let run_start = bx;
+                        while bx < nc && (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) != 0 {
+                            mcu_index += 1;
+                            bx += 1;
+                        }
+                        let x0 = tx + run_start * 16;
+                        let x1 = (tx + bx * 16).min(w);
+                        let row_bytes = (x1 - x0) * 4;
+                        for y in y0..y0 + bh {
+                            let off = (y * w + x0) * 4;
+                            frame_pixels[off..off + row_bytes]
+                                .copy_from_slice(&base_pixels[off..off + row_bytes]);
+                        }
+                    }
+                }
+            }
+        }
+
+        let base = RgbaImage::new(self.width, self.height, base_pixels)?;
+        // Every MCU is either static (written by base with alpha=255) or dynamic (written by frame with alpha=255).
+        let first = RgbaImage::new_opaque(self.width, self.height, frame_pixels)?;
+        Ok((base, first))
+    }
 }

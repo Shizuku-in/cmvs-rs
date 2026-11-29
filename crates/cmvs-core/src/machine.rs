@@ -10,7 +10,7 @@
 //! variable or executing an unsupported instruction produces [`DecodeError`].
 use crate::{
     bytecode::{self, DecodeError, Expression, Instruction, InstructionKind, Term},
-    evaluate::{Env, EvalScratch, Frame, Journal, State, error},
+    evaluate::{Env, EvalResult, EvalScratch, Frame, Journal, State, boxed_error, error},
     ps3::Script,
     vm::{ParameterStack, StringRef, SystemResult},
     vm_core::frame_offset,
@@ -58,19 +58,39 @@ const MAX_CALL_DEPTH: usize = 63;
 /// The +82864 accumulator and each string slot are 1024 bytes including the NUL.
 pub const STRING_CAPACITY: usize = 1023;
 
-fn c_string(bytes: &[u8], offset: u32, pc: usize, tag: u16) -> Result<&[u8], DecodeError> {
+const PC_CACHE_LEN: usize = 512;
+const PC_CACHE_EMPTY: u32 = u32::MAX;
+
+/// Compact 1-byte step status returned by [`Machine::step_code`] so `Result<StepCode, Box<DecodeError>>`
+/// is a 2-scalar register pair (`RAX:RDX`), avoiding `sret` stack copies on every VM step.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepCode {
+    Continue = 0,
+    Yield = 1,
+    System = 2,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EvalResult<StepCode>>() <= 16);
+
+fn c_string(bytes: &[u8], offset: u32, pc: usize, tag: u16) -> EvalResult<&[u8]> {
     let tail = bytes
         .get(offset as usize..)
-        .ok_or_else(|| error(pc, tag, "string reference out of bounds"))?;
+        .ok_or_else(|| boxed_error(pc, tag, "string reference out of bounds"))?;
     let end = tail
         .iter()
         .position(|b| *b == 0)
-        .ok_or_else(|| error(pc, tag, "unterminated string reference"))?;
+        .ok_or_else(|| boxed_error(pc, tag, "unterminated string reference"))?;
     Ok(&tail[..end])
 }
-fn append(buffer: &mut Vec<u8>, bytes: &[u8], pc: usize, tag: u16) -> Result<(), DecodeError> {
+fn append(buffer: &mut Vec<u8>, bytes: &[u8], pc: usize, tag: u16) -> EvalResult<()> {
     if buffer.len() + bytes.len() > STRING_CAPACITY {
-        return Err(error(pc, tag, "string accumulator exceeds 1023 bytes"));
+        return Err(boxed_error(
+            pc,
+            tag,
+            "string accumulator exceeds 1023 bytes",
+        ));
     }
     buffer.extend_from_slice(bytes);
     Ok(())
@@ -83,13 +103,13 @@ fn append_slot(
     index: u32,
     pc: usize,
     tag: u16,
-) -> Result<(), DecodeError> {
+) -> EvalResult<()> {
     if index >= state.string_slots() {
         return Ok(());
     }
     let bytes = state
         .string(index)
-        .ok_or_else(|| error(pc, tag, "read of unknown string slot"))?;
+        .ok_or_else(|| boxed_error(pc, tag, "read of unknown string slot"))?;
     append(buffer, bytes, pc, tag)
 }
 
@@ -98,6 +118,10 @@ struct Image {
     data: Vec<u8>,
     /// Contiguous decoded instruction slice indexed directly by `step()`.
     instructions: Box<[Instruction]>,
+    /// Dense instruction start PCs parallel to `instructions`, for L1/L2-friendly cache-miss search.
+    pcs: Box<[u32]>,
+    /// Direct-mapped `(pc, instruction_index)` cache for jump/call/return targets.
+    pc_cache: Box<[(u32, u32); PC_CACHE_LEN]>,
     labels: Vec<u32>,
     name: Vec<u8>,
 }
@@ -109,17 +133,62 @@ impl Image {
         let labels = script.labels();
         let instructions =
             bytecode::decode_layout(script.code(), entry, &labels)?.into_boxed_slice();
+        let pcs = instructions
+            .iter()
+            .map(|i| u32::try_from(i.pc).expect("script PC fits in u32"))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let pc_cache = vec![(PC_CACHE_EMPTY, 0u32); PC_CACHE_LEN]
+            .into_boxed_slice()
+            .try_into()
+            .expect("exact cache length");
         Ok(Self {
             data: script.data().to_vec(),
             script,
             instructions,
+            pcs,
+            pc_cache,
             labels,
             name,
         })
     }
 
+    #[inline(always)]
+    fn pc_cache_slot(pc: usize) -> usize {
+        ((pc >> 1) ^ (pc >> 10)) & (PC_CACHE_LEN - 1)
+    }
+
     fn instruction_index(&self, pc: usize) -> Option<usize> {
-        self.instructions.binary_search_by_key(&pc, |i| i.pc).ok()
+        let target = u32::try_from(pc).ok()?;
+        if target != PC_CACHE_EMPTY {
+            let (cached_pc, cached_idx) = self.pc_cache[Self::pc_cache_slot(pc)];
+            if cached_pc == target {
+                return Some(cached_idx as usize);
+            }
+        }
+        self.pcs.binary_search(&target).ok()
+    }
+
+    #[inline]
+    fn resolve_pc(&mut self, pc: usize) -> Option<usize> {
+        let target = u32::try_from(pc).ok()?;
+        if target == PC_CACHE_EMPTY {
+            return None;
+        }
+        let slot = Self::pc_cache_slot(pc);
+        let (cached_pc, cached_idx) = self.pc_cache[slot];
+        if cached_pc == target {
+            return Some(cached_idx as usize);
+        }
+        self.resolve_pc_miss(target, slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_pc_miss(&mut self, target: u32, slot: usize) -> Option<usize> {
+        let idx = self.pcs.binary_search(&target).ok()?;
+        self.pc_cache[slot] = (target, idx as u32);
+        Some(idx)
     }
 }
 
@@ -581,7 +650,9 @@ impl Machine {
                 ));
             }
         };
-        Ok(c_string(bytes, offset, self.pc, 0x201)?.to_vec())
+        Ok(c_string(bytes, offset, self.pc, 0x201)
+            .map_err(|e| *e)?
+            .to_vec())
     }
 }
 
@@ -604,12 +675,12 @@ impl EvalContext<'_> {
     }
 
     /// Word at the current call frame minus `distance`, as tag 0x122/0x103 operands read it.
-    fn frame_word(&self, distance: u32, pc: usize, tag: u16) -> Result<u32, DecodeError> {
+    fn frame_word(&self, distance: u32, pc: usize, tag: u16) -> EvalResult<u32> {
         let offset = frame_offset(self.frame_base(), distance, true)
-            .ok_or_else(|| error(pc, tag, "frame operand below stack base"))?;
+            .ok_or_else(|| boxed_error(pc, tag, "frame operand below stack base"))?;
         self.stack
             .read_u32_at(offset)
-            .map_err(|e| error(pc, tag, e.0))
+            .map_err(|e| boxed_error(pc, tag, e.0))
     }
 
     /// Operand reader 0x1400652e0 for string tags: appends to the accumulator.
@@ -617,7 +688,7 @@ impl EvalContext<'_> {
         &self,
         buffer: &mut Vec<u8>,
         (tag, value, pc): (u16, u32, usize),
-    ) -> Result<(), DecodeError> {
+    ) -> EvalResult<()> {
         let bytes = match tag {
             // Placeholder left by a previous operator: the original reader returns 0.
             0 => return Ok(()),
@@ -631,17 +702,17 @@ impl EvalContext<'_> {
                     return append_slot(self.state, buffer, index, pc, tag);
                 }
                 StringRef::Frame(_) => {
-                    return Err(error(pc, tag, "frame-local string not implemented"));
+                    return Err(boxed_error(pc, tag, "frame-local string not implemented"));
                 }
             },
-            _ => return Err(error(pc, tag, "string operand type not implemented")),
+            _ => return Err(boxed_error(pc, tag, "string operand type not implemented")),
         };
         append(buffer, bytes, pc, tag)
     }
 
     /// 0x0201 / 0x140066b00: clears the accumulator, appends operands as operators read them,
     /// and sets the result only from the tag of the bottom entry. Commits all writes or none.
-    fn string_expression(&mut self, expr: &Expression) -> Result<(), DecodeError> {
+    fn string_expression(&mut self, expr: &Expression) -> EvalResult<()> {
         self.string_entries.clear();
         let mut buffer = self.eval_scratch.take_string_buffer();
         let outcome = self.string_expression_in(expr, &mut buffer);
@@ -655,11 +726,7 @@ impl EvalContext<'_> {
         outcome
     }
 
-    fn string_expression_in(
-        &mut self,
-        expr: &Expression,
-        buffer: &mut Vec<u8>,
-    ) -> Result<(), DecodeError> {
+    fn string_expression_in(&mut self, expr: &Expression, buffer: &mut Vec<u8>) -> EvalResult<()> {
         for term in &expr.terms {
             match term {
                 Term::Nested {
@@ -691,11 +758,11 @@ impl EvalContext<'_> {
                     let top = self
                         .string_entries
                         .pop()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     let second = *self
                         .string_entries
                         .last()
-                        .ok_or_else(|| error(*pc, *opcode, "expression stack underflow"))?;
+                        .ok_or_else(|| boxed_error(*pc, *opcode, "expression stack underflow"))?;
                     if *opcode == 0x170 {
                         self.append_operand(buffer, top)?;
                         match second {
@@ -704,9 +771,9 @@ impl EvalContext<'_> {
                             (0x121, value, at) => self
                                 .state
                                 .set_string_journaled(value & 0x3fff_ffff, buffer, self.journal)
-                                .map_err(|why| error(at, 0x121, why))?,
+                                .map_err(|why| boxed_error(at, 0x121, why))?,
                             (tag, _, at) => {
-                                return Err(error(
+                                return Err(boxed_error(
                                     at,
                                     tag,
                                     "string assignment target not implemented",
@@ -723,14 +790,18 @@ impl EvalContext<'_> {
                 Term::Nested { pc, tag, .. }
                 | Term::Indexed { pc, tag, .. }
                 | Term::Operator { pc, opcode: tag } => {
-                    return Err(error(*pc, *tag, "string expression term not implemented"));
+                    return Err(boxed_error(
+                        *pc,
+                        *tag,
+                        "string expression term not implemented",
+                    ));
                 }
             }
         }
         let &(tag, value, pc) = self
             .string_entries
             .first()
-            .ok_or_else(|| error(expr.pc, expr.kind, "empty string expression"))?;
+            .ok_or_else(|| boxed_error(expr.pc, expr.kind, "empty string expression"))?;
         let result = match tag {
             0x120 => {
                 c_string(self.script.text(), value, pc, tag)?;
@@ -754,8 +825,8 @@ impl EvalContext<'_> {
     /// Runs a numeric evaluation with the current labels and frame; rolls back on failure.
     fn numeric<T>(
         &mut self,
-        run: impl FnOnce(&mut State, &mut Env, &mut EvalScratch, &mut Journal) -> Result<T, DecodeError>,
-    ) -> Result<T, DecodeError> {
+        run: impl FnOnce(&mut State, &mut Env, &mut EvalScratch, &mut Journal) -> EvalResult<T>,
+    ) -> EvalResult<T> {
         let base = self.frame_base();
         let outcome = {
             let mut env = Env {
@@ -777,7 +848,7 @@ impl EvalContext<'_> {
         outcome
     }
 
-    fn expression(&mut self, expr: &Expression) -> Result<(), DecodeError> {
+    fn expression(&mut self, expr: &Expression) -> EvalResult<()> {
         match expr.kind {
             0x200 => {
                 self.numeric(|state, env, scratch, journal| {
@@ -791,7 +862,7 @@ impl EvalContext<'_> {
                 })?;
             }
             _ => {
-                return Err(error(
+                return Err(boxed_error(
                     expr.pc,
                     expr.kind,
                     "expression type/operation not implemented",
@@ -809,8 +880,21 @@ impl Machine {
     /// does not advance frame time or limit the total number of instructions;
     /// callers must impose their own execution budget.
     pub fn step(&mut self) -> Result<Step, DecodeError> {
-        if let Some((pc, command)) = self.pending {
-            return Ok(Step::System { pc, command });
+        match self.step_code().map_err(|e| *e)? {
+            StepCode::Continue => Ok(Step::Continue),
+            StepCode::Yield => Ok(Step::Yield),
+            StepCode::System => {
+                let (pc, command) = self.pending.expect("pending system command");
+                Ok(Step::System { pc, command })
+            }
+        }
+    }
+
+    /// Register-returned internal step used by `Runtime::tick` to avoid `sret` copies.
+    /// On [`StepCode::System`], the pending `(pc, command)` is stored in `self.pending`.
+    pub(crate) fn step_code(&mut self) -> EvalResult<StepCode> {
+        if self.pending.is_some() {
+            return Ok(StepCode::System);
         }
         let image = self.images[usize::from(self.slot)]
             .as_mut()
@@ -820,18 +904,14 @@ impl Machine {
             .get(self.pc_hint)
             .filter(|i| i.pc == self.pc)
             .map(|_| self.pc_hint)
-            .or_else(|| {
-                image
-                    .instructions
-                    .binary_search_by_key(&self.pc, |i| i.pc)
-                    .ok()
-            })
-            .ok_or_else(|| error(self.pc, 0, "PC outside decoded instruction boundaries"))?;
+            .or_else(|| image.resolve_pc(self.pc))
+            .ok_or_else(|| boxed_error(self.pc, 0, "PC outside decoded instruction boundaries"))?;
         let insn = &image.instructions[index];
         let pc = insn.pc;
         let op = insn.opcode;
         let end = insn.end;
         let mut next = end;
+        let mut next_hint = index + 1;
         match &insn.kind {
             InstructionKind::Expression(expr) => EvalContext {
                 script: &image.script,
@@ -846,47 +926,55 @@ impl Machine {
             }
             .expression(expr)?,
             InstructionKind::Jump { target } | InstructionKind::LongJump { target, .. } => {
-                next = *target as usize
+                next = *target as usize;
+                next_hint = 0;
             }
             InstructionKind::ConditionalJump { target } => {
                 let condition = self
                     .state
                     .condition
-                    .ok_or_else(|| error(pc, op, "condition flag is unknown"))?;
+                    .ok_or_else(|| boxed_error(pc, op, "condition flag is unknown"))?;
                 if (op == 0x401 && !condition) || (op == 0x402 && condition) {
                     next = *target as usize;
+                    next_hint = 0;
                 }
             }
             InstructionKind::CompareJump { value, target } => {
                 if self
                     .state
                     .result
-                    .ok_or_else(|| error(pc, op, "result register is unknown"))?
+                    .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?
                     == *value
                 {
                     next = *target as usize;
+                    next_hint = 0;
                 }
             }
             InstructionKind::Label { index } => {
                 next = image.labels[*index as usize] as usize;
+                next_hint = 0;
                 if op == 0x410 {
                     if self.frames.len() >= MAX_CALL_DEPTH {
-                        return Err(error(pc, op, "call frame table holds 63 nested calls"));
+                        return Err(boxed_error(
+                            pc,
+                            op,
+                            "call frame table holds 63 nested calls",
+                        ));
                     }
                     self.stack
                         .push_u32(end as u32)
-                        .map_err(|e| error(pc, op, e.0))?;
+                        .map_err(|e| boxed_error(pc, op, e.0))?;
                     self.frames.push(self.stack.len_bytes());
                 }
             }
             InstructionKind::StackAdjust { bytes } if op == 0x412 => {
                 self.stack
                     .discard(*bytes as usize)
-                    .map_err(|e| error(pc, op, e.0))?;
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
             }
             InstructionKind::StackAdjust { bytes } if matches!(op, 0x411 | 0x413) => {
                 if self.frames.is_empty() {
-                    return Err(error(pc, op, "return without a caller"));
+                    return Err(boxed_error(pc, op, "return without a caller"));
                 }
                 let discard_args = if op == 0x411 {
                     usize::from(*bytes)
@@ -894,34 +982,49 @@ impl Machine {
                     let count = self
                         .state
                         .result
-                        .ok_or_else(|| error(pc, op, "result register is unknown"))?;
+                        .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?;
                     usize::from((count as u16).wrapping_mul(4))
                 };
-                next = self.stack.peek_u32(4).map_err(|e| error(pc, op, e.0))? as usize;
-                if image.instruction_index(next).is_none() {
-                    return Err(error(pc, op, "invalid return address"));
-                }
+                next = self
+                    .stack
+                    .peek_u32(4)
+                    .map_err(|e| boxed_error(pc, op, e.0))? as usize;
+                let Some(ret_index) = image.resolve_pc(next) else {
+                    return Err(boxed_error(pc, op, "invalid return address"));
+                };
+                next_hint = ret_index;
                 self.stack
                     .discard(4 + discard_args)
-                    .map_err(|e| error(pc, op, e.0))?;
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
                 self.frames.pop();
             }
             InstructionKind::Simple if op == 0x430 => {
                 let raw = self
                     .state
                     .result
-                    .ok_or_else(|| error(pc, op, "result register is unknown"))?;
-                self.stack.push_u32(raw).map_err(|e| error(pc, op, e.0))?;
+                    .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?;
+                self.stack
+                    .push_u32(raw)
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
             }
             InstructionKind::StackImmediate { bytes, raw } => {
                 self.stack
                     .reserve(*raw, usize::from(*bytes))
-                    .map_err(|e| error(pc, op, e.0))?;
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
             }
             InstructionKind::ScriptReturn { .. } => {
-                let slot = self.stack.peek_u32(4).map_err(|e| error(pc, op, e.0))?;
-                next = self.stack.peek_u32(8).map_err(|e| error(pc, op, e.0))? as usize;
-                let repeat = self.stack.peek_u32(12).map_err(|e| error(pc, op, e.0))?;
+                let slot = self
+                    .stack
+                    .peek_u32(4)
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
+                next = self
+                    .stack
+                    .peek_u32(8)
+                    .map_err(|e| boxed_error(pc, op, e.0))? as usize;
+                let repeat = self
+                    .stack
+                    .peek_u32(12)
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
                 // Frames pushed since the last restore are checked against their record;
                 // a frame restored with a saved stack has none and is taken as stored.
                 if slot > 3
@@ -931,18 +1034,21 @@ impl Machine {
                         .last()
                         .is_some_and(|&caller| caller != slot as u8)
                 {
-                    return Err(error(pc, op, "invalid cross-script return context"));
+                    return Err(boxed_error(pc, op, "invalid cross-script return context"));
                 }
-                self.stack.discard(12).map_err(|e| error(pc, op, e.0))?;
+                self.stack
+                    .discard(12)
+                    .map_err(|e| boxed_error(pc, op, e.0))?;
                 self.slot = slot as u8;
                 self.repeat_count = repeat;
                 self.cross_calls.pop();
+                next_hint = 0;
             }
             InstructionKind::System { command: 0 } => {
                 self.pc = next;
                 self.pc_hint = index + 1;
                 self.repeat_count = 0;
-                return Ok(Step::Yield);
+                return Ok(StepCode::Yield);
             }
             &InstructionKind::System { command } => {
                 let command = self
@@ -951,13 +1057,19 @@ impl Machine {
                     .map_or(command, |map| map.runtime(command));
                 self.pc_hint = index;
                 self.pending = Some((pc, command));
-                return Ok(Step::System { pc, command });
+                return Ok(StepCode::System);
             }
-            _ => return Err(error(pc, op, "instruction execution is not implemented")),
+            _ => {
+                return Err(boxed_error(
+                    pc,
+                    op,
+                    "instruction execution is not implemented",
+                ));
+            }
         }
         self.pc = next;
-        self.pc_hint = if next == end { index + 1 } else { 0 };
-        Ok(Step::Continue)
+        self.pc_hint = next_hint;
+        Ok(StepCode::Continue)
     }
 
     fn transfer_stack(

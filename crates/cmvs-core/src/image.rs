@@ -18,6 +18,7 @@ use std::{
 mod cache;
 mod pool;
 use cache::Cache;
+pub(crate) use pool::Scope as DecodeScope;
 /// 0x2011 / 0x1400717c0: image manager has ten registration slots.
 pub const IMAGE_ENTRIES: u32 = ResourceKind::Image.slot_count();
 /// Maximum number of files in one contextual image load, including its root.
@@ -48,67 +49,37 @@ impl DecodeThreads {
         }
     }
 
-    /// `run` over `tasks`, results in task order. Each thread takes the next
-    /// unclaimed task; a thread the system refuses to start is simply not used.
+    /// `run` over `tasks`, results in task order, using the persistent decode worker pool
+    /// without cloning borrowed inputs or spawning per-decode OS threads.
     pub(crate) fn map<T: Sync, R: Send>(self, tasks: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
-        let extra = self.extra.min(tasks.len().saturating_sub(1));
-        if extra == 0 {
+        if self.extra == 0 || tasks.len() <= 1 {
             return tasks.iter().map(run).collect();
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
-            let mut done = Vec::new();
-            loop {
-                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(task) = tasks.get(index) else {
-                    return done;
-                };
-                done.push((index, run(task)));
+        let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(tasks.len()).collect();
+        let run = &run;
+        self.scope(|s| {
+            let (first_task, rest_tasks) = tasks.split_first().expect("non-empty");
+            let (first_slot, rest_slots) = slots.split_first_mut().expect("non-empty");
+            for (task, slot) in rest_tasks.iter().zip(rest_slots.iter_mut()) {
+                s.spawn(move |_| {
+                    *slot = Some(run(task));
+                });
             }
-        };
-        let mut done = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..extra)
-                .filter_map(|thread| {
-                    std::thread::Builder::new()
-                        .name("image decode".into())
-                        .stack_size(256 << 10)
-                        .spawn_scoped(scope, move || {
-                            if let Some(on_start) = self.on_start {
-                                on_start(thread);
-                            }
-                            work()
-                        })
-                        .ok()
-                })
-                .collect();
-            let mut done = work();
-            for worker in workers {
-                match worker.join() {
-                    Ok(results) => done.extend(results),
-                    Err(panic) => std::panic::resume_unwind(panic),
-                }
-            }
-            done
+            *first_slot = Some(run(first_task));
         });
-        done.sort_by_key(|(index, _)| *index);
-        done.into_iter().map(|(_, result)| result).collect()
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("every task ran"))
+            .collect()
     }
 
-    /// Runs `run` over owned `tasks` in order using the persistent decode worker pool,
-    /// avoiding per-decode OS thread creation and teardown.
-    pub(crate) fn map_owned<T, R, F>(self, tasks: Vec<T>, run: F) -> Vec<R>
+    /// Runs `f` with a scoped submitter backed by the persistent decode worker pool so
+    /// workers can borrow inputs and disjoint output slices directly with zero copies.
+    pub(crate) fn scope<'env, F, R>(self, f: F) -> R
     where
-        T: Send + 'static,
-        R: Send + 'static,
-        F: Fn(T) -> R + Send + Sync + 'static,
+        F: for<'scope> FnOnce(&DecodeScope<'scope, 'env>) -> R,
     {
-        pool::map_owned(self, tasks, run)
-    }
-
-    /// Creates a streaming batch backed by the persistent worker pool so callers can
-    /// overlap sequential entropy decoding with parallel IDCT / color conversion.
-    pub(crate) fn streaming_batch<R: Send + 'static>(self) -> pool::StreamingBatch<R> {
-        pool::streaming_batch(self)
+        pool::scope(self, f)
     }
 }
 

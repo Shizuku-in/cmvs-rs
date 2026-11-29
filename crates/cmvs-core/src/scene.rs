@@ -264,38 +264,340 @@ impl ObjectImage {
         }
         // Original BGRA, ours RGBA. Colour modes leave alpha untouched.
         let [b, g, r, _] = color.to_le_bytes();
-        let mut pixels = self.pixels.pixels().to_vec();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            if mode == 1 {
-                // cmvs-20071117 0x41c640: integer RGB mean + 1, then tint /256.
-                // White maps exactly to the tint, and the original alpha is untouched.
+        let src = self.pixels.pixels();
+        let pixels = filter_color_pixels(src, mode, [r, g, b]);
+        self.pixels = if self.pixels.is_opaque() {
+            RgbaImage::new_opaque(self.pixels.width(), self.pixels.height(), pixels)?
+        } else {
+            RgbaImage::new(self.pixels.width(), self.pixels.height(), pixels)?
+        };
+        self.filter = Some(parameters);
+        Ok(())
+    }
+}
+
+fn filter_color_pixels(src: &[u8], mode: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
+    let mut dst = Vec::with_capacity(src.len());
+    let done = match mode {
+        2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if src.len() >= 16 {
+                    // SAFETY: `dst` has capacity `src.len()`; AVX2/SSE2 write `done`
+                    // initialized bytes before `set_len`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let ptr = dst.as_mut_ptr();
+                        let mut done = if is_x86_feature_detected!("avx2") && src.len() >= 32 {
+                            filter_mode2_avx2(src, ptr, r, g, b)
+                        } else {
+                            0
+                        };
+                        done += filter_mode2_sse2(&src[done..], ptr.add(done), r, g, b);
+                        dst.set_len(done);
+                        done
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if src.len() >= 64 {
+                    // SAFETY: NEON is baseline on AArch64; `dst` has capacity `src.len()`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let done = filter_mode2_neon(src, dst.as_mut_ptr(), r, g, b);
+                        dst.set_len(done);
+                        done
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                0
+            }
+        }
+        17 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if src.len() >= 16 {
+                    // SAFETY: `dst` has capacity `src.len()`; AVX2/SSE2 write `done`
+                    // initialized bytes before `set_len`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let ptr = dst.as_mut_ptr();
+                        let mut done = if is_x86_feature_detected!("avx2") && src.len() >= 32 {
+                            filter_mode17_avx2(src, ptr, r, g, b)
+                        } else {
+                            0
+                        };
+                        done += filter_mode17_sse2(&src[done..], ptr.add(done), r, g, b);
+                        dst.set_len(done);
+                        done
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if src.len() >= 64 {
+                    // SAFETY: NEON is baseline on AArch64; `dst` has capacity `src.len()`.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let done = filter_mode17_neon(src, dst.as_mut_ptr(), r, g, b);
+                        dst.set_len(done);
+                        done
+                    }
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                0
+            }
+        }
+        _ => 0,
+    };
+    filter_color_tail(&src[done..], mode, [r, g, b], &mut dst);
+    dst
+}
+
+fn filter_color_tail(src: &[u8], mode: u32, [r, g, b]: [u8; 3], dst: &mut Vec<u8>) {
+    let (rf, gf, bf) = (u32::from(r), u32::from(g), u32::from(b));
+    match mode {
+        1 => {
+            // cmvs-20071117 0x41c640: integer RGB mean + 1, then tint /256.
+            // White maps exactly to the tint, and the original alpha is untouched.
+            for pixel in src.as_chunks::<4>().0 {
                 let gray =
                     (u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3 + 1;
-                for (channel, factor) in pixel[..3].iter_mut().zip([r, g, b]) {
-                    *channel = ((gray * u32::from(factor)) >> 8) as u8;
-                }
-                continue;
+                dst.extend_from_slice(&[
+                    ((gray * rf) >> 8) as u8,
+                    ((gray * gf) >> 8) as u8,
+                    ((gray * bf) >> 8) as u8,
+                    pixel[3],
+                ]);
             }
-            if mode == 17 {
-                // Base 0x14003359e / Aoitori 0x140037b2e: truncate twice,
-                // including the 255/256 colour factor for white.
+        }
+        17 => {
+            // Base 0x14003359e / Aoitori 0x140037b2e: truncate twice,
+            // including the 255/256 colour factor for white.
+            for pixel in src.as_chunks::<4>().0 {
                 let gray = (76 * u32::from(pixel[0])
                     + 150 * u32::from(pixel[1])
                     + 29 * u32::from(pixel[2]))
                     >> 8;
-                for (channel, factor) in pixel[..3].iter_mut().zip([r, g, b]) {
-                    *channel = ((gray * u32::from(factor)) >> 8) as u8;
-                }
-                continue;
-            }
-            for (channel, factor) in pixel[..3].iter_mut().zip([r, g, b]) {
-                *channel = ((u32::from(*channel) * u32::from(factor)) >> 7).min(255) as u8;
+                dst.extend_from_slice(&[
+                    ((gray * rf) >> 8) as u8,
+                    ((gray * gf) >> 8) as u8,
+                    ((gray * bf) >> 8) as u8,
+                    pixel[3],
+                ]);
             }
         }
-        self.pixels = RgbaImage::new(self.pixels.width(), self.pixels.height(), pixels)?;
-        self.filter = Some(parameters);
-        Ok(())
+        _ => {
+            for pixel in src.as_chunks::<4>().0 {
+                dst.extend_from_slice(&[
+                    ((u32::from(pixel[0]) * rf) >> 7).min(255) as u8,
+                    ((u32::from(pixel[1]) * gf) >> 7).min(255) as u8,
+                    ((u32::from(pixel[2]) * bf) >> 7).min(255) as u8,
+                    pixel[3],
+                ]);
+            }
+        }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_mode2_avx2(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let (r, g, b) = (i16::from(r), i16::from(g), i16::from(b));
+    let factor = _mm256_setr_epi16(r, g, b, 128, r, g, b, 128, r, g, b, 128, r, g, b, 128);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let lo =
+                _mm256_srli_epi16::<7>(_mm256_mullo_epi16(_mm256_unpacklo_epi8(v, zero), factor));
+            let hi =
+                _mm256_srli_epi16::<7>(_mm256_mullo_epi16(_mm256_unpackhi_epi8(v, zero), factor));
+            _mm256_storeu_si256(out.add(i).cast::<__m256i>(), _mm256_packus_epi16(lo, hi));
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn filter_mode2_sse2(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 16;
+    let zero = _mm_setzero_si128();
+    let (r, g, b) = (i16::from(r), i16::from(g), i16::from(b));
+    let factor = _mm_setr_epi16(r, g, b, 128, r, g, b, 128);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let lo = _mm_srli_epi16::<7>(_mm_mullo_epi16(_mm_unpacklo_epi8(v, zero), factor));
+            let hi = _mm_srli_epi16::<7>(_mm_mullo_epi16(_mm_unpackhi_epi8(v, zero), factor));
+            _mm_storeu_si128(out.add(i).cast::<__m128i>(), _mm_packus_epi16(lo, hi));
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn filter_mode2_neon(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::aarch64::*;
+    let chunks = src.len() / 64;
+    let vr = vdup_n_u8(r);
+    let vg = vdup_n_u8(g);
+    let vb = vdup_n_u8(b);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 64 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let px = vld4q_u8(src.as_ptr().add(i));
+            let scale = |ch: uint8x16_t, f: uint8x8_t| -> uint8x16_t {
+                let lo = vqshrn_n_u16::<7>(vmull_u8(vget_low_u8(ch), f));
+                let hi = vqshrn_n_u16::<7>(vmull_u8(vget_high_u8(ch), f));
+                vcombine_u8(lo, hi)
+            };
+            vst4q_u8(
+                out.add(i),
+                uint8x16x4_t(scale(px.0, vr), scale(px.1, vg), scale(px.2, vb), px.3),
+            );
+        }
+        i += 64;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_mode17_avx2(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let weights = _mm256_setr_epi16(
+        76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0, 76, 150, 29, 0,
+    );
+    let (r, g, b) = (i16::from(r), i16::from(g), i16::from(b));
+    let factor = _mm256_setr_epi16(r, g, b, 0, r, g, b, 0, r, g, b, 0, r, g, b, 0);
+    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let half = |px16: __m256i| -> __m256i {
+                let m = _mm256_madd_epi16(px16, weights);
+                let sum = _mm256_add_epi32(m, _mm256_shuffle_epi32::<0xb1>(m));
+                let gray = _mm256_srli_epi32::<8>(sum);
+                let rep = _mm256_shufflehi_epi16::<0x00>(_mm256_shufflelo_epi16::<0x00>(gray));
+                _mm256_srli_epi16::<8>(_mm256_mullo_epi16(rep, factor))
+            };
+            let lo = half(_mm256_unpacklo_epi8(v, zero));
+            let hi = half(_mm256_unpackhi_epi8(v, zero));
+            let rgb = _mm256_packus_epi16(lo, hi);
+            let res = _mm256_or_si256(rgb, _mm256_and_si256(v, alpha_mask));
+            _mm256_storeu_si256(out.add(i).cast::<__m256i>(), res);
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn filter_mode17_sse2(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 16;
+    let zero = _mm_setzero_si128();
+    let weights = _mm_setr_epi16(76, 150, 29, 0, 76, 150, 29, 0);
+    let (r, g, b) = (i16::from(r), i16::from(g), i16::from(b));
+    let factor = _mm_setr_epi16(r, g, b, 0, r, g, b, 0);
+    let alpha_mask = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let half = |px16: __m128i| -> __m128i {
+                let m = _mm_madd_epi16(px16, weights);
+                let sum = _mm_add_epi32(m, _mm_shuffle_epi32::<0xb1>(m));
+                let gray = _mm_srli_epi32::<8>(sum);
+                let rep = _mm_shufflehi_epi16::<0x00>(_mm_shufflelo_epi16::<0x00>(gray));
+                _mm_srli_epi16::<8>(_mm_mullo_epi16(rep, factor))
+            };
+            let lo = half(_mm_unpacklo_epi8(v, zero));
+            let hi = half(_mm_unpackhi_epi8(v, zero));
+            let rgb = _mm_packus_epi16(lo, hi);
+            let res = _mm_or_si128(rgb, _mm_and_si128(v, alpha_mask));
+            _mm_storeu_si128(out.add(i).cast::<__m128i>(), res);
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn filter_mode17_neon(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> usize {
+    use std::arch::aarch64::*;
+    let chunks = src.len() / 64;
+    let w_r = vdup_n_u8(76);
+    let w_g = vdup_n_u8(150);
+    let w_b = vdup_n_u8(29);
+    let vr = vdup_n_u8(r);
+    let vg = vdup_n_u8(g);
+    let vb = vdup_n_u8(b);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 64 <= src.len()` and `out` has capacity `src.len()`.
+        unsafe {
+            let px = vld4q_u8(src.as_ptr().add(i));
+            let gray_lo = vshrn_n_u16::<8>(vmlal_u8(
+                vmlal_u8(vmull_u8(vget_low_u8(px.0), w_r), vget_low_u8(px.1), w_g),
+                vget_low_u8(px.2),
+                w_b,
+            ));
+            let gray_hi = vshrn_n_u16::<8>(vmlal_u8(
+                vmlal_u8(vmull_u8(vget_high_u8(px.0), w_r), vget_high_u8(px.1), w_g),
+                vget_high_u8(px.2),
+                w_b,
+            ));
+            let tint = |f: uint8x8_t| -> uint8x16_t {
+                vcombine_u8(
+                    vshrn_n_u16::<8>(vmull_u8(gray_lo, f)),
+                    vshrn_n_u16::<8>(vmull_u8(gray_hi, f)),
+                )
+            };
+            vst4q_u8(out.add(i), uint8x16x4_t(tint(vr), tint(vg), tint(vb), px.3));
+        }
+        i += 64;
+    }
+    i
 }
 
 // A 0x38c8-byte object freshly built by 0x14003a3c0, including 768 child pointers.
@@ -2019,5 +2321,41 @@ mod filter_tests {
         let mut plain = CachingSource::default();
         filtered(&mut plain, 200, [2, 0x40_4040, 0]);
         assert!(plain.0.is_empty());
+    }
+
+    #[test]
+    fn filter_color_simd_matches_scalar_across_modes_and_tails() {
+        let mut pixels = Vec::new();
+        // 37 pixels covers AVX2 (32B), SSE2 (16B), NEON (64B), and odd scalar tail.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        for i in 0..37usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let p = match i {
+                0 => [0, 0, 0, 0],
+                1 => [255, 255, 255, 255],
+                2 => [255, 128, 1, 77],
+                _ => [
+                    (seed >> 56) as u8,
+                    (seed >> 48) as u8,
+                    (seed >> 40) as u8,
+                    (seed >> 32) as u8,
+                ],
+            };
+            pixels.extend_from_slice(&p);
+        }
+        for mode in [1u32, 2, 17] {
+            for factors in [
+                [0, 0, 0],
+                [128, 128, 128],
+                [255, 255, 255],
+                [1, 127, 254],
+                [200, 95, 180],
+            ] {
+                let actual = filter_color_pixels(&pixels, mode, factors);
+                let mut expected = Vec::with_capacity(pixels.len());
+                filter_color_tail(&pixels, mode, factors, &mut expected);
+                assert_eq!(actual, expected, "mode={mode}, factors={factors:?}");
+            }
+        }
     }
 }

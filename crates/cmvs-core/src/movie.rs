@@ -349,6 +349,29 @@ fn open_scene_with_threads(
     }
 }
 
+fn open_scene_with_first_frame(
+    data: &[u8],
+    frame: u32,
+    threads: crate::image::DecodeThreads,
+) -> Result<
+    (
+        SceneMovieIndex,
+        Option<crate::raster::RgbaImage>,
+        crate::raster::RgbaImage,
+    ),
+    Box<dyn Error + Send + Sync>,
+> {
+    if matches!(data.get(..4), Some(b"CMV6" | b"CMV8")) {
+        let (index, base) = open_scene_with_threads(data, threads)?;
+        let pixels = index.decode_with_threads(data, frame, base.as_ref(), threads)?;
+        Ok((index, base, pixels))
+    } else {
+        let index = crate::cmv9::Cmv9Index::parse(data)?;
+        let (base, first) = index.decode_base_and_frame_threads(data, frame, threads)?;
+        Ok((SceneMovieIndex::Cmv9(index), Some(base), first.into_frame()))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CachedScene {
     data: Arc<Vec<u8>>,
@@ -615,9 +638,8 @@ impl MovieHost {
             if data.len() > crate::MAX_PAYLOAD {
                 return Err(fail("scene movie exceeds research limit").into());
             }
-            let (index, base) = open_scene_with_threads(&data, self.decode_threads)?;
-            let pixels =
-                index.decode_with_threads(&data, frame, base.as_ref(), self.decode_threads)?;
+            let (index, base, pixels) =
+                open_scene_with_first_frame(&data, frame, self.decode_threads)?;
             let data = Arc::new(data);
             let index = Arc::new(index);
             if let Some(key) = located {

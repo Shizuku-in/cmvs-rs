@@ -1,6 +1,7 @@
 //! Bounded texture pools. CPU leases protect snapshots and draw inputs; all GPU
 //! writes and reads use one queue, so reuse needs no per-frame device idle wait.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // Browser GPU handles are confined to their Worker; native frames can cross threads.
 #[cfg(target_arch = "wasm32")]
@@ -8,7 +9,10 @@ pub(super) use std::rc::{Rc as Shared, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use std::sync::{Arc as Shared, Weak};
 
+static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct Texture {
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -48,7 +52,8 @@ impl Texture {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        Shared::new(Self { texture, view })
+        let id = NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        Shared::new(Self { id, texture, view })
     }
     pub fn size(&self) -> [u32; 2] {
         [self.texture.width(), self.texture.height()]

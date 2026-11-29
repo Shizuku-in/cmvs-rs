@@ -2,13 +2,83 @@
 //! submission, so later frames can reuse the buffer without a CPU/GPU idle wait.
 use super::*;
 use cmvs_core::render::scene_render::shader::PARAM_FLOATS;
-use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
 const PARAM_BYTES: u64 = (PARAM_FLOATS * 4) as u64;
+const MAX_CACHED_GROUPS: usize = 256;
+
+/// Lightweight non-cryptographic hasher for internal integer/ID texture & bind-group keys.
+#[derive(Default)]
+pub(super) struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline(always)]
+    fn write_u128(&mut self, i: u128) {
+        self.mix(i as u64);
+        self.mix((i >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+pub(super) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type GroupKey = ([u64; 3], bool);
 
 struct Group {
+    key: GroupKey,
     binding: wgpu::BindGroup,
-    used: bool,
+    textures: [Weak<Texture>; 3],
+    last_used: u64,
+}
+
+impl Group {
+    #[inline(always)]
+    fn is_live(&self) -> bool {
+        self.textures.iter().all(|tex| Weak::strong_count(tex) > 0)
+    }
 }
 
 pub(super) struct DrawBindings {
@@ -16,7 +86,9 @@ pub(super) struct DrawBindings {
     stride: u64,
     data: Vec<u8>,
     samplers: [wgpu::Sampler; 2],
-    groups: HashMap<([wgpu::TextureView; 3], bool), Group>,
+    groups: Vec<Group>,
+    group_index: FastHashMap<GroupKey, usize>,
+    use_clock: u64,
 }
 
 impl DrawBindings {
@@ -37,7 +109,9 @@ impl DrawBindings {
                     ..Default::default()
                 })
             }),
-            groups: HashMap::new(),
+            groups: Vec::new(),
+            group_index: FastHashMap::default(),
+            use_clock: 0,
         }
     }
 
@@ -61,12 +135,10 @@ impl DrawBindings {
         }
         if size > self.buffer.size() {
             self.buffer = Self::buffer(device, size.next_power_of_two().min(limit));
-            self.groups.clear(); // Bindings refer to the previous buffer.
+            self.clear(); // Bindings refer to the previous buffer.
         }
         self.data.resize(size as usize, 0);
-        for group in self.groups.values_mut() {
-            group.used = false;
-        }
+        self.use_clock = self.use_clock.wrapping_add(1);
         Ok(())
     }
 
@@ -83,53 +155,66 @@ impl DrawBindings {
         offset as u32
     }
 
-    pub fn group(
+    pub fn ensure_group(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        views: [wgpu::TextureView; 3],
+        textures: [&Shared<Texture>; 3],
         wrap: bool,
-    ) -> wgpu::BindGroup {
-        let group = self
-            .groups
-            .entry((views, wrap))
-            .or_insert_with_key(|(views, _)| Group {
-                binding: device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("scene textures"),
-                    layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &self.buffer,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(PARAM_BYTES),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&views[0]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&views[1]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(&views[2]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.samplers[usize::from(wrap)],
-                            ),
-                        },
-                    ],
-                }),
-                used: true,
-            });
-        group.used = true;
-        group.binding.clone()
+    ) -> usize {
+        let key = ([textures[0].id, textures[1].id, textures[2].id], wrap);
+        if let Some(&slot) = self.group_index.get(&key) {
+            self.groups[slot].last_used = self.use_clock;
+            return slot;
+        }
+        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene textures"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(PARAM_BYTES),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&textures[0].view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&textures[1].view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&textures[2].view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.samplers[usize::from(wrap)]),
+                },
+            ],
+        });
+        let slot = self.groups.len();
+        self.groups.push(Group {
+            key,
+            binding,
+            textures: [
+                Shared::downgrade(textures[0]),
+                Shared::downgrade(textures[1]),
+                Shared::downgrade(textures[2]),
+            ],
+            last_used: self.use_clock,
+        });
+        self.group_index.insert(key, slot);
+        slot
+    }
+
+    #[inline(always)]
+    pub fn group_by_index(&self, slot: usize) -> &wgpu::BindGroup {
+        &self.groups[slot].binding
     }
 
     pub fn upload(&self, queue: &wgpu::Queue) {
@@ -138,24 +223,30 @@ impl DrawBindings {
         }
     }
 
-    pub fn retain<'a>(&mut self, views: impl Iterator<Item = &'a wgpu::TextureView>) {
-        // wgpu hashes immutable resource identity, not the handle's interior state.
-        #[allow(clippy::mutable_key_type)]
-        let live: HashSet<_> = views.collect();
-        // Keep only this scene's combinations of cached textures. Neither old
-        // combinations nor evicted/oversized textures may extend cache residency.
-        self.groups
-            .retain(|(views, _), group| group.used && views.iter().all(|view| live.contains(view)));
-    }
-
-    /// Fast path when every texture bound in this frame is guaranteed to remain in
-    /// the live cache, frame pool, or white dummy texture.
-    pub fn retain_used(&mut self) {
-        self.groups.retain(|_, group| group.used);
+    /// Drops any bind group referencing an evicted, cleared, or transient uncached texture
+    /// (detected via expired `Weak<Texture>` handles) and enforces a bounded LRU cap,
+    /// while preserving live cached-texture bind groups across frames to avoid recreation.
+    pub fn prune_expired(&mut self) {
+        let has_expired = self.groups.iter().any(|group| !group.is_live());
+        let over_cap = self.groups.len() > MAX_CACHED_GROUPS;
+        if !has_expired && !over_cap {
+            return;
+        }
+        self.groups.retain(Group::is_live);
+        if self.groups.len() > MAX_CACHED_GROUPS {
+            self.groups
+                .sort_unstable_by_key(|group| std::cmp::Reverse(group.last_used));
+            self.groups.truncate(MAX_CACHED_GROUPS);
+        }
+        self.group_index.clear();
+        for (slot, group) in self.groups.iter().enumerate() {
+            self.group_index.insert(group.key, slot);
+        }
     }
 
     pub fn clear(&mut self) {
         self.groups.clear();
+        self.group_index.clear();
     }
 }
 
@@ -188,13 +279,14 @@ mod tests {
         assert_ne!(gpu.bindings.buffer, first_buffer);
         assert_eq!(gpu.bindings.groups.len(), 1);
         let buffer = gpu.bindings.buffer.clone();
-        let group = gpu.bindings.groups.values().next().unwrap().binding.clone();
+        let solid_group = gpu.bindings.groups[0].binding.clone();
         let reused = render(&mut gpu, 5, 30);
         assert_eq!(gpu.bindings.buffer, buffer);
-        assert_eq!(gpu.bindings.groups.values().next().unwrap().binding, group);
+        assert_eq!(gpu.bindings.groups[0].binding, solid_group);
         let smaller = render(&mut gpu, 3, 50);
 
-        // Eviction must not leave bindings to the old texture resident in the cache.
+        // Eviction must not leave bindings to the old texture resident in the cache,
+        // while live cached textures retain their bind group across frames.
         let sprite = cmvs_core::render::scene::ObjectImage {
             name: Vec::new(),
             filter: None,
@@ -219,22 +311,43 @@ mod tests {
             .unwrap()
         };
         let cached_sprite = render_sprite(&mut gpu);
-        assert_eq!(gpu.bindings.groups.len(), 1);
-        let sprite_group = gpu.bindings.groups.values().next().unwrap().binding.clone();
+        assert_eq!(gpu.bindings.groups.len(), 2);
+        let sprite_group = gpu
+            .bindings
+            .groups
+            .iter()
+            .find(|g| g.binding != solid_group)
+            .unwrap()
+            .binding
+            .clone();
+        // Alternating back to solid layers keeps the cached sprite bind group alive.
+        let replaced = render(&mut gpu, 2, 60);
+        assert_eq!(gpu.bindings.groups.len(), 2);
+        let reused_sprite = render_sprite(&mut gpu);
+        assert!(
+            gpu.bindings
+                .groups
+                .iter()
+                .any(|g| g.binding == sprite_group)
+        );
+        // Clearing the texture cache immediately prunes the dead sprite's bind group.
         gpu.cache.clear();
         gpu.cache_bytes = 0;
         let evicted_sprite = render_sprite(&mut gpu);
-        assert_eq!(gpu.bindings.groups.len(), 1);
-        assert_ne!(
-            gpu.bindings.groups.values().next().unwrap().binding,
-            sprite_group
+        assert_eq!(gpu.bindings.groups.len(), 2);
+        assert!(
+            !gpu.bindings
+                .groups
+                .iter()
+                .any(|g| g.binding == sprite_group)
         );
-        let replaced = render(&mut gpu, 2, 60);
-        assert_eq!(gpu.bindings.groups.len(), 1);
+        gpu.cache.clear();
+        gpu.cache_bytes = 0;
         let empty = render(&mut gpu, 0, 0);
-        assert!(gpu.bindings.groups.is_empty());
+        assert_eq!(gpu.bindings.groups.len(), 1);
+        assert_eq!(gpu.bindings.groups[0].binding, solid_group);
 
-        for frame in [cached_sprite, evicted_sprite] {
+        for frame in [cached_sprite, reused_sprite, evicted_sprite] {
             assert_eq!(&frame.read().unwrap().pixels()[..4], &[90, 40, 80, 255]);
         }
 

@@ -1,18 +1,20 @@
 //! Persistent, zero-dependency worker pool for parallel image-plane and strip decoding.
 //!
-//! Avoids per-decode `pthread_create`/`join` overhead without using `unsafe` code.
-//! On `wasm32`, work executes synchronously on the calling thread.
+//! Avoids per-decode `pthread_create`/`join` overhead while exposing a closure-scoped
+//! API so workers can borrow `&'env` inputs and disjoint `&'env mut` output bands without
+//! copying whole files or frames. On `wasm32`, work executes synchronously on the calling thread.
 use super::DecodeThreads;
+use std::marker::PhantomData;
+
+type ScopeMarker<'scope, 'env> = PhantomData<(fn(&'scope ()) -> &'scope (), &'env ())>;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use super::DecodeThreads;
+    use super::{DecodeThreads, ScopeMarker};
     use std::{
         collections::VecDeque,
-        sync::{
-            Arc, Condvar, Mutex, OnceLock,
-            atomic::{AtomicUsize, Ordering},
-        },
+        marker::PhantomData,
+        sync::{Arc, Condvar, Mutex, OnceLock},
         thread,
     };
 
@@ -103,220 +105,89 @@ mod native {
         pool
     }
 
-    pub(super) fn map_owned<T, R, F>(threads: DecodeThreads, tasks: Vec<T>, run: F) -> Vec<R>
-    where
-        T: Send + 'static,
-        R: Send + 'static,
-        F: Fn(T) -> R + Send + Sync + 'static,
-    {
-        let count = tasks.len();
-        let extra = threads.extra.min(count.saturating_sub(1));
-        if extra == 0 {
-            return tasks.into_iter().map(run).collect();
-        }
-        let pool = get_pool(threads.extra, threads.on_start);
-        let workers = extra.min(pool.workers);
-        if workers == 0 {
-            return tasks.into_iter().map(run).collect();
-        }
-
-        let run = Arc::new(run);
-        let pending = Arc::new(Mutex::new(
-            tasks
-                .into_iter()
-                .enumerate()
-                .collect::<VecDeque<(usize, T)>>(),
-        ));
-        let results: Arc<Mutex<Vec<(usize, R)>>> = Arc::new(Mutex::new(Vec::with_capacity(count)));
-        let done_count = Arc::new(AtomicUsize::new(0));
-        let done_notify = Arc::new((Mutex::new(false), Condvar::new()));
-        let panic_slot: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
-            Arc::new(Mutex::new(None));
-
-        let finish_one =
-            |done_count: &AtomicUsize, done_notify: &(Mutex<bool>, Condvar), count: usize| {
-                if done_count.fetch_add(1, Ordering::AcqRel) + 1 == count {
-                    let mut done = done_notify.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *done = true;
-                    done_notify.1.notify_one();
-                }
-            };
-
-        // Enqueue `workers` helper turns into the persistent pool.
-        {
-            let mut state = pool.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-            for _ in 0..workers {
-                let run = Arc::clone(&run);
-                let pending = Arc::clone(&pending);
-                let results = Arc::clone(&results);
-                let done_count = Arc::clone(&done_count);
-                let done_notify = Arc::clone(&done_notify);
-                let panic_slot = Arc::clone(&panic_slot);
-                state.jobs.push_back(Box::new(move || {
-                    loop {
-                        let next = pending
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let Some((index, task)) = next else {
-                            return;
-                        };
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(task))) {
-                            Ok(value) => {
-                                results
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push((index, value));
-                            }
-                            Err(payload) => {
-                                let mut slot = panic_slot.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(payload);
-                                }
-                            }
-                        }
-                        finish_one(&done_count, &done_notify, count);
-                    }
-                }));
-            }
-            if workers == 1 {
-                pool.queue.ready.notify_one();
-            } else {
-                pool.queue.ready.notify_all();
-            }
-        }
-
-        // Calling thread drains remaining tasks concurrently with workers.
-        loop {
-            let next = pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pop_front();
-            let Some((index, task)) = next else {
-                break;
-            };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(task))) {
-                Ok(value) => {
-                    results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((index, value));
-                }
-                Err(payload) => {
-                    let mut slot = panic_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(payload);
-                    }
-                }
-            }
-            finish_one(&done_count, &done_notify, count);
-        }
-
-        // Wait for any in-flight worker tasks of this batch to complete.
-        if done_count.load(Ordering::Acquire) < count {
-            let mut done = done_notify.0.lock().unwrap_or_else(|e| e.into_inner());
-            while !*done {
-                done = done_notify.1.wait(done).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-
-        if let Some(payload) = panic_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            std::panic::resume_unwind(payload);
-        }
-
-        let mut collected = std::mem::take(&mut *results.lock().unwrap_or_else(|e| e.into_inner()));
-        collected.sort_by_key(|(index, _)| *index);
-        collected.into_iter().map(|(_, value)| value).collect()
-    }
-
-    type BatchQueue<R> = Mutex<VecDeque<(usize, Box<dyn FnOnce() -> R + Send>)>>;
-
-    struct BatchShared<R> {
-        pending: BatchQueue<R>,
-        results: Mutex<Vec<(usize, R)>>,
-        /// `(completed, final_total)`; `final_total` starts as `usize::MAX` until `finish()`.
-        done: Mutex<(usize, usize)>,
+    struct ScopeShared {
+        pending: Mutex<VecDeque<Job>>,
+        /// `(submitted, finished)`; incremented before push and in a drop guard after run.
+        state: Mutex<(usize, usize)>,
         done_cv: Condvar,
         panic_slot: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     }
 
-    impl<R> BatchShared<R> {
+    impl ScopeShared {
         fn run_one(&self) -> bool {
-            let next = self
+            let job = self
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some((index, job)) = next else {
+            let Some(job) = job else {
                 return false;
             };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-                Ok(value) => {
-                    self.results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((index, value));
-                }
-                Err(payload) => {
-                    let mut slot = self.panic_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.is_none() {
-                        *slot = Some(payload);
+            struct Finish<'a>(&'a ScopeShared);
+            impl Drop for Finish<'_> {
+                fn drop(&mut self) {
+                    let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.1 += 1;
+                    if st.1 == st.0 {
+                        self.0.done_cv.notify_one();
                     }
                 }
             }
-            let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-            done.0 += 1;
-            if done.0 == done.1 {
-                self.done_cv.notify_one();
+            let _finish = Finish(self);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                let mut slot = self.panic_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(payload);
+                }
             }
             true
         }
     }
 
-    pub(crate) struct StreamingBatch<R: Send + 'static> {
+    /// Scoped work submitter backed by the persistent worker pool.
+    ///
+    /// Every spawned job (including child jobs spawned via the worker's `&Scope`) is
+    /// guaranteed to finish before [`scope`] returns or unwinds.
+    pub(crate) struct Scope<'scope, 'env: 'scope> {
         pool: Option<Arc<Pool>>,
-        shared: Option<Arc<BatchShared<R>>>,
-        inline: Vec<R>,
-        submitted: usize,
+        shared: Option<Arc<ScopeShared>>,
+        _marker: ScopeMarker<'scope, 'env>,
     }
 
-    impl<R: Send + 'static> StreamingBatch<R> {
-        pub(super) fn new(threads: DecodeThreads) -> Self {
-            let pool = if threads.extra > 0 {
-                let p = get_pool(threads.extra, threads.on_start);
-                (p.workers > 0).then_some(p)
-            } else {
-                None
-            };
-            let shared = pool.as_ref().map(|_| {
-                Arc::new(BatchShared {
-                    pending: Mutex::new(VecDeque::new()),
-                    results: Mutex::new(Vec::new()),
-                    done: Mutex::new((0, usize::MAX)),
-                    done_cv: Condvar::new(),
-                    panic_slot: Mutex::new(None),
-                })
-            });
-            Self {
-                pool,
-                shared,
-                inline: Vec::new(),
-                submitted: 0,
-            }
-        }
-
-        pub(crate) fn submit(&mut self, job: impl FnOnce() -> R + Send + 'static) {
+    impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
+        pub(crate) fn spawn<F>(&self, job: F)
+        where
+            F: FnOnce(&Scope<'scope, 'env>) + Send + 'scope,
+        {
             let Some((pool, shared)) = self.pool.as_ref().zip(self.shared.as_ref()) else {
-                self.inline.push(job());
+                job(self);
                 return;
             };
-            let index = self.submitted;
-            self.submitted += 1;
+            let worker_scope = Scope {
+                pool: Some(Arc::clone(pool)),
+                shared: Some(Arc::clone(shared)),
+                _marker: PhantomData,
+            };
+            let boxed: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || job(&worker_scope));
+            // SAFETY: `scope()` blocks in `WaitGuard::drop` until every spawned job—and any
+            // child job it transitively spawns before returning—has finished, both on normal
+            // return and on unwind, so all `'scope` borrows remain valid for the job's lifetime.
+            #[allow(unsafe_code)]
+            let erased: Job = unsafe {
+                std::mem::transmute::<
+                    Box<dyn FnOnce() + Send + 'scope>,
+                    Box<dyn FnOnce() + Send + 'static>,
+                >(boxed)
+            };
+            {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.0 += 1;
+            }
             shared
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back((index, Box::new(job)));
+                .push_back(erased);
             let worker_shared = Arc::clone(shared);
             {
                 let mut state = pool.queue.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -326,102 +197,136 @@ mod native {
                 pool.queue.ready.notify_one();
             }
         }
+    }
 
-        pub(crate) fn finish(mut self) -> Vec<R> {
-            let Some(shared) = self.shared.take() else {
-                return std::mem::take(&mut self.inline);
+    struct WaitGuard {
+        shared: Arc<ScopeShared>,
+        active: bool,
+    }
+
+    impl Drop for WaitGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            // Unwinding path: cancel unstarted work, drop cancelled closures outside locks,
+            // then wait for any already-running workers to finish before returning/unwinding.
+            let cancelled_jobs: Vec<Job> = {
+                let mut pending = self
+                    .shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pending.drain(..).collect()
             };
-            let total = self.submitted;
-            // Calling thread helps drain any unstarted tasks so concurrent callers never deadlock.
-            while shared.run_one() {}
-            {
-                let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
-                done.1 = total;
-                while done.0 < total {
-                    done = shared.done_cv.wait(done).unwrap_or_else(|e| e.into_inner());
-                }
+            let cancelled = cancelled_jobs.len();
+            drop(cancelled_jobs);
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.1 += cancelled;
+            while st.1 < st.0 {
+                st = self
+                    .shared
+                    .done_cv
+                    .wait(st)
+                    .unwrap_or_else(|e| e.into_inner());
             }
-            if let Some(payload) = shared
-                .panic_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                std::panic::resume_unwind(payload);
-            }
-            let mut collected =
-                std::mem::take(&mut *shared.results.lock().unwrap_or_else(|e| e.into_inner()));
-            collected.sort_by_key(|(index, _)| *index);
-            collected.into_iter().map(|(_, value)| value).collect()
         }
     }
 
-    impl<R: Send + 'static> Drop for StreamingBatch<R> {
-        fn drop(&mut self) {
-            if let Some(shared) = self.shared.take() {
-                // Early exit (e.g. decode error): drop unstarted work immediately.
-                shared
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
+    pub(super) fn scope<'env, F, R>(threads: DecodeThreads, f: F) -> R
+    where
+        F: for<'scope> FnOnce(&Scope<'scope, 'env>) -> R,
+    {
+        let pool = if threads.extra > 0 {
+            let p = get_pool(threads.extra, threads.on_start);
+            (p.workers > 0).then_some(p)
+        } else {
+            None
+        };
+        let Some(pool) = pool else {
+            let inline = Scope {
+                pool: None,
+                shared: None,
+                _marker: PhantomData,
+            };
+            return f(&inline);
+        };
+        let shared = Arc::new(ScopeShared {
+            pending: Mutex::new(VecDeque::new()),
+            state: Mutex::new((0, 0)),
+            done_cv: Condvar::new(),
+            panic_slot: Mutex::new(None),
+        });
+        let mut guard = WaitGuard {
+            shared: Arc::clone(&shared),
+            active: true,
+        };
+        let scope = Scope {
+            pool: Some(pool),
+            shared: Some(Arc::clone(&shared)),
+            _marker: PhantomData,
+        };
+        let result = f(&scope);
+        // Calling thread drains remaining tasks concurrently with pool workers.
+        while shared.run_one() {}
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.1 < st.0 {
+                st = shared.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         }
+        guard.active = false;
+        if let Some(payload) = shared
+            .panic_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        result
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::StreamingBatch;
+pub(crate) use native::Scope;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) struct StreamingBatch<R> {
-    inline: Vec<R>,
+pub(crate) struct Scope<'scope, 'env: 'scope> {
+    _marker: ScopeMarker<'scope, 'env>,
 }
 
 #[cfg(target_arch = "wasm32")]
-impl<R: Send + 'static> StreamingBatch<R> {
-    fn new(_threads: DecodeThreads) -> Self {
-        Self { inline: Vec::new() }
-    }
-    pub(crate) fn submit(&mut self, job: impl FnOnce() -> R + Send + 'static) {
-        self.inline.push(job());
-    }
-    pub(crate) fn finish(self) -> Vec<R> {
-        self.inline
+impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
+    pub(crate) fn spawn<F>(&self, job: F)
+    where
+        F: FnOnce(&Scope<'scope, 'env>) + Send + 'scope,
+    {
+        job(self);
     }
 }
 
-pub(super) fn streaming_batch<R: Send + 'static>(threads: DecodeThreads) -> StreamingBatch<R> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        native::StreamingBatch::new(threads)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        StreamingBatch::new(threads)
-    }
-}
-
-pub(super) fn map_owned<T, R, F>(threads: DecodeThreads, tasks: Vec<T>, run: F) -> Vec<R>
+pub(super) fn scope<'env, F, R>(threads: DecodeThreads, f: F) -> R
 where
-    T: Send + 'static,
-    R: Send + 'static,
-    F: Fn(T) -> R + Send + Sync + 'static,
+    F: for<'scope> FnOnce(&Scope<'scope, 'env>) -> R,
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        native::map_owned(threads, tasks, run)
+        native::scope(threads, f)
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = threads;
-        tasks.into_iter().map(run).collect()
+        let inline = Scope {
+            _marker: PhantomData,
+        };
+        f(&inline)
     }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::native::Pool;
+    use super::{DecodeThreads, native::Pool, scope};
     use std::{sync::Arc, time::Duration};
 
     #[test]
@@ -442,5 +347,56 @@ mod tests {
             1,
             "worker threads failed to exit after Pool::drop"
         );
+    }
+
+    #[test]
+    fn scoped_pool_handles_nested_spawns_and_disjoint_borrows() {
+        let mut out = vec![0usize; 64];
+        let threads = DecodeThreads {
+            extra: 3,
+            on_start: None,
+        };
+        scope(threads, |s| {
+            let (left, right) = out.split_at_mut(32);
+            s.spawn(move |inner| {
+                for (i, chunk) in left.chunks_mut(8).enumerate() {
+                    inner.spawn(move |_| {
+                        for (j, slot) in chunk.iter_mut().enumerate() {
+                            *slot = i * 8 + j + 1;
+                        }
+                    });
+                }
+            });
+            for (i, chunk) in right.chunks_mut(8).enumerate() {
+                s.spawn(move |_| {
+                    for (j, slot) in chunk.iter_mut().enumerate() {
+                        *slot = 32 + i * 8 + j + 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(out, (1..=64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn scoped_pool_waits_for_in_flight_work_on_caller_panic() {
+        let threads = DecodeThreads {
+            extra: 2,
+            on_start: None,
+        };
+        let mut data = vec![0u8; 4096];
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scope(threads, |s| {
+                let slice = &mut data[..];
+                s.spawn(move |_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    slice.fill(0x5a);
+                });
+                panic!("caller failure");
+            });
+        }));
+        assert!(result.is_err());
+        // Either the job finished before drop or was cancelled before starting; never torn.
+        assert!(data.iter().all(|&b| b == 0x5a) || data.iter().all(|&b| b == 0));
     }
 }
