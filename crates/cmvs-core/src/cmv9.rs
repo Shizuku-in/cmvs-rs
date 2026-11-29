@@ -17,6 +17,103 @@ pub struct Cmv9Index {
     pub entries: Vec<CmvEntry>,
     base_offset: usize,
     base_size: usize,
+    /// Precomputed disjoint dirty bands `[x, y, w, h]` covering all dynamic MCUs
+    /// when their combined area is at most 75% of the full frame.
+    patch_bands: Option<Vec<[u32; 4]>>,
+}
+
+fn compute_patch_bands(
+    data: &[u8],
+    base_offset: usize,
+    base_size: usize,
+    width: u32,
+    height: u32,
+) -> Option<Vec<[u32; 4]>> {
+    let base = data.get(base_offset..base_offset + base_size)?;
+    let grid = jbpd::word(base, 4).ok()?;
+    let (w, h) = (width as usize, height as usize);
+    let (cols, rows) = ((grid & 65535) as usize, (grid >> 16) as usize);
+    if cols != w.div_ceil(16) || rows != h.div_ceil(16) {
+        return None;
+    }
+    let mask_end = 8 + (cols * rows).div_ceil(8);
+    let mask = base.get(8..mask_end)?;
+
+    let mut row_bounds = vec![(w, 0usize); rows];
+    let tile_rows = h.div_ceil(256);
+    let tile_cols = w.div_ceil(256);
+    let mut mcu_index = 0usize;
+    for tile_row in 0..tile_rows {
+        let ty = tile_row * 256;
+        let nr = (h - ty).min(256).div_ceil(16);
+        for tile_col in 0..tile_cols {
+            let tx = tile_col * 256;
+            let nc = (w - tx).min(256).div_ceil(16);
+            for by in 0..nr {
+                let my = tile_row * 16 + by;
+                let (lo, hi) = &mut row_bounds[my];
+                for bx in 0..nc {
+                    let is_static = (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) != 0;
+                    mcu_index += 1;
+                    if !is_static {
+                        let x0 = tx + bx * 16;
+                        let x1 = (x0 + 16).min(w);
+                        if x0 < *lo {
+                            *lo = x0;
+                        }
+                        if x1 > *hi {
+                            *hi = x1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Merge consecutive non-empty MCU rows into tight disjoint horizontal bands.
+    let mut bands: Vec<[u32; 4]> = Vec::new();
+    let mut cur: Option<(usize, usize, usize, usize)> = None; // (x0, x1, y0, y1)
+    for (my, &(lo, hi)) in row_bounds.iter().enumerate() {
+        if lo >= hi {
+            if let Some((x0, x1, y0, y1)) = cur.take() {
+                bands.push([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]);
+            }
+            continue;
+        }
+        let y0 = my * 16;
+        let y1 = (y0 + 16).min(h);
+        if let Some((cx0, cx1, cy0, _cy1)) = cur {
+            let mlo = cx0.min(lo);
+            let mhi = cx1.max(hi);
+            let mw = mhi - mlo;
+            if mw <= (cx1 - cx0) + 128 && mw <= (hi - lo) + 128 {
+                cur = Some((mlo, mhi, cy0, y1));
+            } else {
+                bands.push([
+                    cx0 as u32,
+                    cy0 as u32,
+                    (cx1 - cx0) as u32,
+                    (_cy1 - cy0) as u32,
+                ]);
+                cur = Some((lo, hi, y0, y1));
+            }
+        } else {
+            cur = Some((lo, hi, y0, y1));
+        }
+    }
+    if let Some((x0, x1, y0, y1)) = cur {
+        bands.push([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32]);
+    }
+    let dirty_pixels: u64 = bands
+        .iter()
+        .map(|&[_, _, bw, bh]| u64::from(bw) * u64::from(bh))
+        .sum();
+    let full_pixels = u64::from(width) * u64::from(height);
+    if dirty_pixels * 4 <= full_pixels * 3 {
+        Some(bands)
+    } else {
+        None
+    }
 }
 
 impl Cmv9Index {
@@ -70,6 +167,7 @@ impl Cmv9Index {
             }
             entries.push(entry);
         }
+        let patch_bands = compute_patch_bands(data, base_offset, base_size, width, height);
         Ok(Self {
             width,
             height,
@@ -80,6 +178,7 @@ impl Cmv9Index {
             entries,
             base_offset,
             base_size,
+            patch_bands,
         })
     }
 
@@ -159,6 +258,9 @@ impl Cmv9Index {
         let frame_data = data
             .get(start..start + entry.stored_size as usize)
             .ok_or(FormatError("CMV9 frame truncated"))?;
+        if let Some(bands) = &self.patch_bands {
+            return jbpd::decode_masked_patch(frame_data, mask, image, bands);
+        }
         jbpd::decode_masked_with(frame_data, mask, false, Some(image), threads)
     }
 

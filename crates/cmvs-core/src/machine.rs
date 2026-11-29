@@ -120,7 +120,9 @@ struct Image {
     instructions: Box<[Instruction]>,
     /// Dense instruction start PCs parallel to `instructions`, for L1/L2-friendly cache-miss search.
     pcs: Box<[u32]>,
-    /// Direct-mapped `(pc, instruction_index)` cache for jump/call/return targets.
+    /// Pre-resolved instruction index for static jump/branch/label instructions (`u32::MAX` if unmapped).
+    jump_targets: Box<[u32]>,
+    /// Direct-mapped `(pc, instruction_index)` cache for dynamic/return targets.
     pc_cache: Box<[(u32, u32); PC_CACHE_LEN]>,
     labels: Vec<u32>,
     name: Vec<u8>,
@@ -138,6 +140,23 @@ impl Image {
             .map(|i| u32::try_from(i.pc).expect("script PC fits in u32"))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let jump_targets = instructions
+            .iter()
+            .map(|i| {
+                let target_pc = match &i.kind {
+                    InstructionKind::Jump { target }
+                    | InstructionKind::LongJump { target, .. }
+                    | InstructionKind::ConditionalJump { target }
+                    | InstructionKind::CompareJump { target, .. } => Some(*target),
+                    InstructionKind::Label { index } => labels.get(*index as usize).copied(),
+                    _ => None,
+                };
+                target_pc
+                    .and_then(|pc| pcs.binary_search(&pc).ok())
+                    .map_or(u32::MAX, |idx| idx as u32)
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let pc_cache = vec![(PC_CACHE_EMPTY, 0u32); PC_CACHE_LEN]
             .into_boxed_slice()
             .try_into()
@@ -147,6 +166,7 @@ impl Image {
             script,
             instructions,
             pcs,
+            jump_targets,
             pc_cache,
             labels,
             name,
@@ -893,183 +913,303 @@ impl Machine {
     /// Register-returned internal step used by `Runtime::tick` to avoid `sret` copies.
     /// On [`StepCode::System`], the pending `(pc, command)` is stored in `self.pending`.
     pub(crate) fn step_code(&mut self) -> EvalResult<StepCode> {
-        if self.pending.is_some() {
-            return Ok(StepCode::System);
+        match self.step_continue_batch(1) {
+            Ok((_, code)) => Ok(code),
+            Err((_, err)) => Err(err),
         }
-        let image = self.images[usize::from(self.slot)]
-            .as_mut()
-            .expect("active image");
-        let index = image
-            .instructions
-            .get(self.pc_hint)
-            .filter(|i| i.pc == self.pc)
-            .map(|_| self.pc_hint)
-            .or_else(|| image.resolve_pc(self.pc))
-            .ok_or_else(|| boxed_error(self.pc, 0, "PC outside decoded instruction boundaries"))?;
-        let insn = &image.instructions[index];
-        let pc = insn.pc;
-        let op = insn.opcode;
-        let end = insn.end;
-        let mut next = end;
-        let mut next_hint = index + 1;
-        match &insn.kind {
-            InstructionKind::Expression(expr) => EvalContext {
-                script: &image.script,
-                labels: &image.labels,
-                data: &mut image.data,
-                state: &mut self.state,
-                stack: &mut self.stack,
-                frames: &self.frames,
-                journal: &mut self.journal,
-                eval_scratch: &mut self.eval_scratch,
-                string_entries: &mut self.string_entries,
-            }
-            .expression(expr)?,
-            InstructionKind::Jump { target } | InstructionKind::LongJump { target, .. } => {
-                next = *target as usize;
-                next_hint = 0;
-            }
-            InstructionKind::ConditionalJump { target } => {
-                let condition = self
-                    .state
-                    .condition
-                    .ok_or_else(|| boxed_error(pc, op, "condition flag is unknown"))?;
-                if (op == 0x401 && !condition) || (op == 0x402 && condition) {
-                    next = *target as usize;
-                    next_hint = 0;
+    }
+
+    /// Executes up to `max_steps` consecutive `Continue` instructions in a tight inner loop
+    /// without leaving `Machine`, stopping immediately on `Yield`, `System`, `Err`, or when
+    /// `max_steps` `Continue` steps have completed.
+    ///
+    /// Returns `Ok((committed_continues, code))` where `committed_continues` counts completed
+    /// `Continue` steps (excluding the terminal `Yield` or `System` instruction itself), or
+    /// `Err((committed_continues, err))` if an instruction failed mid-batch.
+    pub(crate) fn step_continue_batch(
+        &mut self,
+        max_steps: u64,
+    ) -> Result<(u64, StepCode), (u64, Box<DecodeError>)> {
+        if self.pending.is_some() {
+            return Ok((0, StepCode::System));
+        }
+        if max_steps == 0 {
+            return Ok((0, StepCode::Continue));
+        }
+        let mut executed = 0u64;
+        let mut pc = self.pc;
+        let mut hint = self.pc_hint;
+        while executed < max_steps {
+            let image = self.images[usize::from(self.slot)]
+                .as_mut()
+                .expect("active image");
+            let index = match image
+                .instructions
+                .get(hint)
+                .filter(|i| i.pc == pc)
+                .map(|_| hint)
+                .or_else(|| image.resolve_pc(pc))
+            {
+                Some(idx) => idx,
+                None => {
+                    self.pc = pc;
+                    self.pc_hint = hint;
+                    return Err((
+                        executed,
+                        boxed_error(pc, 0, "PC outside decoded instruction boundaries"),
+                    ));
                 }
-            }
-            InstructionKind::CompareJump { value, target } => {
-                if self
-                    .state
-                    .result
-                    .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?
-                    == *value
-                {
-                    next = *target as usize;
-                    next_hint = 0;
+            };
+            let insn = &image.instructions[index];
+            let insn_pc = insn.pc;
+            let op = insn.opcode;
+            let end = insn.end;
+            let mut next = end;
+            let mut next_hint = index + 1;
+            let step_err = |err: Box<DecodeError>, pc_out: &mut usize, hint_out: &mut usize| {
+                *pc_out = pc;
+                *hint_out = index;
+                (executed, err)
+            };
+            match &insn.kind {
+                InstructionKind::Expression(expr) => {
+                    if let Err(err) = (EvalContext {
+                        script: &image.script,
+                        labels: &image.labels,
+                        data: &mut image.data,
+                        state: &mut self.state,
+                        stack: &mut self.stack,
+                        frames: &self.frames,
+                        journal: &mut self.journal,
+                        eval_scratch: &mut self.eval_scratch,
+                        string_entries: &mut self.string_entries,
+                    })
+                    .expression(expr)
+                    {
+                        return Err(step_err(err, &mut self.pc, &mut self.pc_hint));
+                    }
                 }
-            }
-            InstructionKind::Label { index } => {
-                next = image.labels[*index as usize] as usize;
-                next_hint = 0;
-                if op == 0x410 {
-                    if self.frames.len() >= MAX_CALL_DEPTH {
-                        return Err(boxed_error(
-                            pc,
-                            op,
-                            "call frame table holds 63 nested calls",
+                InstructionKind::Jump { target } | InstructionKind::LongJump { target, .. } => {
+                    next = *target as usize;
+                    next_hint = image.jump_targets[index] as usize;
+                }
+                InstructionKind::ConditionalJump { target } => {
+                    let Some(condition) = self.state.condition else {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "condition flag is unknown"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    };
+                    if (op == 0x401 && !condition) || (op == 0x402 && condition) {
+                        next = *target as usize;
+                        next_hint = image.jump_targets[index] as usize;
+                    }
+                }
+                InstructionKind::CompareJump { value, target } => {
+                    let Some(result) = self.state.result else {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "result register is unknown"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    };
+                    if result == *value {
+                        next = *target as usize;
+                        next_hint = image.jump_targets[index] as usize;
+                    }
+                }
+                InstructionKind::Label { index: label_idx } => {
+                    next = image.labels[*label_idx as usize] as usize;
+                    next_hint = image.jump_targets[index] as usize;
+                    if op == 0x410 {
+                        if self.frames.len() >= MAX_CALL_DEPTH {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, "call frame table holds 63 nested calls"),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                        if let Err(e) = self.stack.push_u32(end as u32) {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, e.0),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                        self.frames.push(self.stack.len_bytes());
+                    }
+                }
+                InstructionKind::StackAdjust { bytes } if op == 0x412 => {
+                    if let Err(e) = self.stack.discard(*bytes as usize) {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, e.0),
+                            &mut self.pc,
+                            &mut self.pc_hint,
                         ));
                     }
-                    self.stack
-                        .push_u32(end as u32)
-                        .map_err(|e| boxed_error(pc, op, e.0))?;
-                    self.frames.push(self.stack.len_bytes());
+                }
+                InstructionKind::StackAdjust { bytes } if matches!(op, 0x411 | 0x413) => {
+                    if self.frames.is_empty() {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "return without a caller"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                    let discard_args = if op == 0x411 {
+                        usize::from(*bytes)
+                    } else {
+                        let Some(count) = self.state.result else {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, "result register is unknown"),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        };
+                        usize::from((count as u16).wrapping_mul(4))
+                    };
+                    next = match self.stack.peek_u32(4) {
+                        Ok(v) => v as usize,
+                        Err(e) => {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, e.0),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                    };
+                    let Some(ret_index) = image.resolve_pc(next) else {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "invalid return address"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    };
+                    next_hint = ret_index;
+                    if let Err(e) = self.stack.discard(4 + discard_args) {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, e.0),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                    self.frames.pop();
+                }
+                InstructionKind::Simple if op == 0x430 => {
+                    let Some(raw) = self.state.result else {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "result register is unknown"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    };
+                    if let Err(e) = self.stack.push_u32(raw) {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, e.0),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                }
+                InstructionKind::StackImmediate { bytes, raw } => {
+                    if let Err(e) = self.stack.reserve(*raw, usize::from(*bytes)) {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, e.0),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                }
+                InstructionKind::ScriptReturn { .. } => {
+                    let slot = match self.stack.peek_u32(4) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, e.0),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                    };
+                    next = match self.stack.peek_u32(8) {
+                        Ok(v) => v as usize,
+                        Err(e) => {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, e.0),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                    };
+                    let repeat = match self.stack.peek_u32(12) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(step_err(
+                                boxed_error(insn_pc, op, e.0),
+                                &mut self.pc,
+                                &mut self.pc_hint,
+                            ));
+                        }
+                    };
+                    // Frames pushed since the last restore are checked against their record;
+                    // a frame restored with a saved stack has none and is taken as stored.
+                    if slot > 3
+                        || !self.is_boundary(slot as u8, next)
+                        || self
+                            .cross_calls
+                            .last()
+                            .is_some_and(|&caller| caller != slot as u8)
+                    {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, "invalid cross-script return context"),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                    if let Err(e) = self.stack.discard(12) {
+                        return Err(step_err(
+                            boxed_error(insn_pc, op, e.0),
+                            &mut self.pc,
+                            &mut self.pc_hint,
+                        ));
+                    }
+                    self.slot = slot as u8;
+                    self.repeat_count = repeat;
+                    self.cross_calls.pop();
+                    next_hint = 0;
+                }
+                InstructionKind::System { command: 0 } => {
+                    self.pc = next;
+                    self.pc_hint = index + 1;
+                    self.repeat_count = 0;
+                    return Ok((executed, StepCode::Yield));
+                }
+                &InstructionKind::System { command } => {
+                    let command = self
+                        .command_map
+                        .as_ref()
+                        .map_or(command, |map| map.runtime(command));
+                    self.pc = pc;
+                    self.pc_hint = index;
+                    self.pending = Some((insn_pc, command));
+                    return Ok((executed, StepCode::System));
+                }
+                _ => {
+                    return Err(step_err(
+                        boxed_error(insn_pc, op, "instruction execution is not implemented"),
+                        &mut self.pc,
+                        &mut self.pc_hint,
+                    ));
                 }
             }
-            InstructionKind::StackAdjust { bytes } if op == 0x412 => {
-                self.stack
-                    .discard(*bytes as usize)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-            }
-            InstructionKind::StackAdjust { bytes } if matches!(op, 0x411 | 0x413) => {
-                if self.frames.is_empty() {
-                    return Err(boxed_error(pc, op, "return without a caller"));
-                }
-                let discard_args = if op == 0x411 {
-                    usize::from(*bytes)
-                } else {
-                    let count = self
-                        .state
-                        .result
-                        .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?;
-                    usize::from((count as u16).wrapping_mul(4))
-                };
-                next = self
-                    .stack
-                    .peek_u32(4)
-                    .map_err(|e| boxed_error(pc, op, e.0))? as usize;
-                let Some(ret_index) = image.resolve_pc(next) else {
-                    return Err(boxed_error(pc, op, "invalid return address"));
-                };
-                next_hint = ret_index;
-                self.stack
-                    .discard(4 + discard_args)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-                self.frames.pop();
-            }
-            InstructionKind::Simple if op == 0x430 => {
-                let raw = self
-                    .state
-                    .result
-                    .ok_or_else(|| boxed_error(pc, op, "result register is unknown"))?;
-                self.stack
-                    .push_u32(raw)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-            }
-            InstructionKind::StackImmediate { bytes, raw } => {
-                self.stack
-                    .reserve(*raw, usize::from(*bytes))
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-            }
-            InstructionKind::ScriptReturn { .. } => {
-                let slot = self
-                    .stack
-                    .peek_u32(4)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-                next = self
-                    .stack
-                    .peek_u32(8)
-                    .map_err(|e| boxed_error(pc, op, e.0))? as usize;
-                let repeat = self
-                    .stack
-                    .peek_u32(12)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-                // Frames pushed since the last restore are checked against their record;
-                // a frame restored with a saved stack has none and is taken as stored.
-                if slot > 3
-                    || !self.is_boundary(slot as u8, next)
-                    || self
-                        .cross_calls
-                        .last()
-                        .is_some_and(|&caller| caller != slot as u8)
-                {
-                    return Err(boxed_error(pc, op, "invalid cross-script return context"));
-                }
-                self.stack
-                    .discard(12)
-                    .map_err(|e| boxed_error(pc, op, e.0))?;
-                self.slot = slot as u8;
-                self.repeat_count = repeat;
-                self.cross_calls.pop();
-                next_hint = 0;
-            }
-            InstructionKind::System { command: 0 } => {
-                self.pc = next;
-                self.pc_hint = index + 1;
-                self.repeat_count = 0;
-                return Ok(StepCode::Yield);
-            }
-            &InstructionKind::System { command } => {
-                let command = self
-                    .command_map
-                    .as_ref()
-                    .map_or(command, |map| map.runtime(command));
-                self.pc_hint = index;
-                self.pending = Some((pc, command));
-                return Ok(StepCode::System);
-            }
-            _ => {
-                return Err(boxed_error(
-                    pc,
-                    op,
-                    "instruction execution is not implemented",
-                ));
-            }
+            pc = next;
+            hint = next_hint;
+            executed += 1;
         }
-        self.pc = next;
-        self.pc_hint = next_hint;
-        Ok(StepCode::Continue)
+        self.pc = pc;
+        self.pc_hint = hint;
+        Ok((executed, StepCode::Continue))
     }
 
     fn transfer_stack(

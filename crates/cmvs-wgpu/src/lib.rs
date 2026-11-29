@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub use wgpu;
+mod atlas;
 mod bindings;
 mod frame_cache;
 mod sampling;
@@ -485,6 +486,27 @@ struct Cached {
     bytes: usize,
     used: u64,
 }
+struct PatchCopy {
+    staging_offset: u64,
+    bytes_per_row: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+struct PendingFramePatch {
+    base: Shared<Texture>,
+    dst: Shared<Texture>,
+    copies: Vec<PatchCopy>,
+}
+struct DrawRun {
+    mode: usize,
+    group_slot: usize,
+    param_offset: u32,
+    mask_offset: u32,
+    start: u32,
+    end: u32,
+}
 pub(crate) struct PreparedDraw {
     pub params: [f32; COMPACT_FLOATS],
     pub blend: ShaderBlend,
@@ -523,10 +545,14 @@ pub struct Renderer {
     draw_bytes: Vec<u8>,
     upload_scratch: Vec<u8>,
     prepared_scratch: Vec<PreparedDraw>,
-    draws_scratch: Vec<(usize, usize, u32, u32)>,
+    draws_scratch: Vec<DrawRun>,
     inputs_scratch: FastHashMap<(CacheKey, Sampling), usize>,
     pinned_scratch: Vec<Shared<Texture>>,
     pending_uploads_scratch: Vec<(usize, usize, Sampling)>,
+    patch_staging_buffer: Option<wgpu::Buffer>,
+    patch_staging_bytes: Vec<u8>,
+    pending_patches: Vec<PendingFramePatch>,
+    atlas: atlas::SpriteAtlas,
     pub uploaded_bytes: u64,
 }
 impl Renderer {
@@ -643,7 +669,11 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
-                    buffers: &[],
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: bindings::INSTANCE_BYTES,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &bindings::INSTANCE_ATTRIBUTES,
+                    })],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -724,6 +754,10 @@ impl Renderer {
             inputs_scratch: FastHashMap::default(),
             pinned_scratch: Vec::new(),
             pending_uploads_scratch: Vec::new(),
+            patch_staging_buffer: None,
+            patch_staging_bytes: Vec::new(),
+            pending_patches: Vec::new(),
+            atlas: atlas::SpriteAtlas::default(),
             uploaded_bytes: 0,
         };
         renderer.check()?;
@@ -764,6 +798,14 @@ impl Renderer {
         Ok(())
     }
     fn texture(&mut self, image: &RgbaImage, sampling: Sampling) -> Result<Shared<Texture>> {
+        self.texture_inner(image, sampling, false)
+    }
+    fn texture_inner(
+        &mut self,
+        image: &RgbaImage,
+        sampling: Sampling,
+        defer_patch: bool,
+    ) -> Result<Shared<Texture>> {
         let [w, h] = [image.width(), image.height()];
         if w > self.device.limits().max_texture_dimension_2d
             || h > self.device.limits().max_texture_dimension_2d
@@ -772,7 +814,7 @@ impl Renderer {
         }
         let key = image.cache_key();
         if let CacheKey::Frame(id) = key {
-            return Ok(self.frame_texture((id, sampling.premultiplied), image));
+            return self.frame_texture((id, sampling.premultiplied), image, defer_patch);
         }
         let key = (key, sampling);
         self.clock += 1;
@@ -807,12 +849,25 @@ impl Renderer {
         }
         Ok(texture)
     }
-    fn frame_texture(&mut self, id: (u64, bool), image: &RgbaImage) -> Shared<Texture> {
+    fn frame_texture(
+        &mut self,
+        id: (u64, bool),
+        image: &RgbaImage,
+        defer_patch: bool,
+    ) -> Result<Shared<Texture>> {
         self.clock += 1;
         if let Some(cached) = self.frames.get_mut(&id) {
             cached.used = self.clock;
-            return Shared::clone(&cached.target);
+            return Ok(Shared::clone(&cached.target));
         }
+        let base_tex = if defer_patch
+            && !id.1
+            && let Some(patch) = image.frame_patch()
+        {
+            Some(self.texture_inner(&patch.base, Sampling::default(), false)?)
+        } else {
+            None
+        };
         while self.frames.len() >= FRAME_TEXTURES {
             let Some(oldest) = self
                 .frames
@@ -828,16 +883,62 @@ impl Renderer {
         let texture = self
             .movie_textures
             .acquire(&self.device, [image.width(), image.height()]);
-        self.write_image(&texture, image, id.1);
+        let frame_bytes = (image.width() as usize) * (image.height() as usize) * 4;
+        if let (Some(base_tex), Some(patch)) = (base_tex, image.frame_patch()) {
+            let mut copies = Vec::with_capacity(patch.bands.len());
+            let mut uploaded = 0u64;
+            for band in &patch.bands {
+                let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+                let rem = self.patch_staging_bytes.len() % align;
+                if rem != 0 {
+                    self.patch_staging_bytes
+                        .resize(self.patch_staging_bytes.len() + (align - rem), 0);
+                }
+                let staging_offset = self.patch_staging_bytes.len() as u64;
+                let row_bytes = band.width as usize * 4;
+                let padded_row = row_bytes.div_ceil(align) * align;
+                let start = self.patch_staging_bytes.len();
+                let band_staged = padded_row * band.height as usize;
+                self.patch_staging_bytes.resize(start + band_staged, 0);
+                if padded_row == row_bytes {
+                    self.patch_staging_bytes[start..start + band_staged]
+                        .copy_from_slice(&band.pixels);
+                } else {
+                    for y in 0..band.height as usize {
+                        let src = y * row_bytes;
+                        let dst = start + y * padded_row;
+                        self.patch_staging_bytes[dst..dst + row_bytes]
+                            .copy_from_slice(&band.pixels[src..src + row_bytes]);
+                    }
+                }
+                uploaded += band.pixels.len() as u64;
+                copies.push(PatchCopy {
+                    staging_offset,
+                    bytes_per_row: padded_row as u32,
+                    x: band.x,
+                    y: band.y,
+                    width: band.width,
+                    height: band.height,
+                });
+            }
+            self.uploaded_bytes += uploaded;
+            self.pending_patches.push(PendingFramePatch {
+                base: base_tex,
+                dst: Shared::clone(&texture),
+                copies,
+            });
+        } else {
+            self.write_image(&texture, image, id.1);
+        }
         self.frames.insert(
             id,
             Cached {
                 target: Shared::clone(&texture),
-                bytes: image.pixels().len(),
+                bytes: frame_bytes,
                 used: self.clock,
             },
         );
-        texture
+        Ok(texture)
     }
     fn upload(&mut self, image: &RgbaImage, sampling: Sampling) -> Shared<Texture> {
         let size = [image.width(), image.height()];
@@ -921,7 +1022,7 @@ impl Renderer {
                 clear,
                 frame.commands(),
                 &mut prepared,
-                summary.has_cvns,
+                summary.cvns_count,
                 summary.mask_count,
             )
         });
@@ -1015,12 +1116,12 @@ impl Renderer {
         let mut prepared = std::mem::take(&mut self.prepared_scratch);
         prepared.clear();
         prepared.reserve(commands.len());
-        let mut has_cvns = false;
+        let mut cvns_count = 0usize;
         let mut mask_count = 0usize;
         for command in commands {
             let draw = shader_draw_compact(command, size);
             if draw.flags() & shader_flags::CVNS != 0 {
-                has_cvns = true;
+                cvns_count += 1;
             }
             if draw.mask.is_some() {
                 mask_count += 1;
@@ -1033,7 +1134,7 @@ impl Renderer {
             });
         }
         let result =
-            self.compose_prepared(size, clear, commands, &mut prepared, has_cvns, mask_count);
+            self.compose_prepared(size, clear, commands, &mut prepared, cvns_count, mask_count);
         prepared.clear();
         self.prepared_scratch = prepared;
         result
@@ -1045,7 +1146,7 @@ impl Renderer {
         clear: [u8; 4],
         commands: &[Layer<'_>],
         prepared: &mut [PreparedDraw],
-        has_cvns: bool,
+        cvns_count: usize,
         mask_count: usize,
     ) -> Result<GpuFrame> {
         self.check()?;
@@ -1057,8 +1158,16 @@ impl Renderer {
             return Err("invalid GPU canvas size".into());
         }
         self.frame_start = self.clock;
+        self.clock += 1;
+        let atlas_frame = self.clock;
+        let has_cvns = cvns_count > 0;
+        let uniform_count = if commands.is_empty() {
+            0
+        } else {
+            1 + cvns_count
+        };
         self.bindings
-            .prepare(&self.device, commands.len(), mask_count)?;
+            .prepare(&self.device, commands.len(), uniform_count, mask_count)?;
         let render_size = if has_cvns {
             size
         } else {
@@ -1072,18 +1181,18 @@ impl Renderer {
         let mut pinned = std::mem::take(&mut self.pinned_scratch);
         let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
         draws.clear();
-        draws.reserve(commands.len());
         inputs.clear();
         pinned.clear();
         pinned.push(Shared::clone(&self.white));
         pending.clear();
 
-        // Pass 1: finalize per-draw shader flags, write mask LUTs (if any), and touch/pin
-        // already-cached textures in a single lookup per unique `(CacheKey, Sampling)`.
-        // Cache misses are deferred to Pass 2 so uploads cannot evict resident textures
-        // referenced by later draws in the same frame.
+        // Pass 1: finalize per-draw shader flags, write mask LUTs (if any), route eligible
+        // small static sprites/glyphs through the shared GPU atlas, and touch/pin already-cached
+        // textures in a single lookup per unique `(CacheKey, Sampling)`.
         let mut mask_index = 0usize;
         let mut last_tex: Option<((CacheKey, Sampling), usize)> = None;
+        let mut atlas_pins = [(0u64, 0usize); 16];
+        let mut atlas_pin_len = 0usize;
         for (draw_idx, (draw, command)) in prepared.iter_mut().zip(commands).enumerate() {
             let mut flags = draw.flags();
             if flags & shader_flags::CVNS == 0 {
@@ -1116,6 +1225,38 @@ impl Renderer {
                     draw.tex_slots[slot] = 0;
                     continue;
                 };
+                if slot == 0
+                    && atlas::SpriteAtlas::is_eligible(&draw.params, image, mode)
+                    && let Some((atlas_tex, ax, ay)) = self.atlas.get_or_insert(
+                        &self.device,
+                        &self.queue,
+                        image,
+                        mode,
+                        atlas_frame,
+                        &mut self.upload_scratch,
+                        &mut self.uploaded_bytes,
+                    )
+                {
+                    draw.params[4] += ax as f32;
+                    draw.params[5] += ay as f32;
+                    let tex_id = atlas_tex.id;
+                    let pin_idx = if let Some(&(_, idx)) = atlas_pins[..atlas_pin_len]
+                        .iter()
+                        .find(|&&(id, _)| id == tex_id)
+                    {
+                        idx
+                    } else {
+                        let idx = pinned.len();
+                        pinned.push(atlas_tex);
+                        if atlas_pin_len < atlas_pins.len() {
+                            atlas_pins[atlas_pin_len] = (tex_id, idx);
+                            atlas_pin_len += 1;
+                        }
+                        idx
+                    };
+                    draw.tex_slots[0] = pin_idx;
+                    continue;
+                }
                 let cache_key = image.cache_key();
                 let key = (cache_key, mode);
                 if let Some((prev_key, prev_idx)) = last_tex
@@ -1160,6 +1301,8 @@ impl Renderer {
         }
 
         // Pass 2: upload only cache-missed textures (empty on steady-state frames).
+        self.pending_patches.clear();
+        self.patch_staging_bytes.clear();
         let mut upload_err = None;
         for &(draw_idx, slot, mode) in &pending {
             let (textures, _) = layer_resources(&commands[draw_idx]);
@@ -1175,7 +1318,7 @@ impl Renderer {
                 prepared[draw_idx].tex_slots[slot] = idx;
                 continue;
             }
-            match self.texture(image, mode) {
+            match self.texture_inner(image, mode, true) {
                 Ok(tex) => {
                     let idx = pinned.len();
                     pinned.push(tex);
@@ -1189,6 +1332,8 @@ impl Renderer {
             }
         }
         if let Some(err) = upload_err {
+            self.pending_patches.clear();
+            self.patch_staging_bytes.clear();
             draws.clear();
             self.draws_scratch = draws;
             inputs.clear();
@@ -1200,14 +1345,32 @@ impl Renderer {
             return Err(err);
         }
 
-        // Pass 3: pack compact uniforms & resolve bind groups via O(1) pinned-slice indexing.
+        // Pass 3: pack per-instance vertex payloads, shared frame uniform slot 0 (plus per-draw
+        // uniforms only for CVNS), resolve bind groups, and merge consecutive compatible draws
+        // into instanced draw runs.
+        if !prepared.is_empty() {
+            let mut shared_params = [0f32; COMPACT_FLOATS];
+            shared_params[0] = size[0] as f32;
+            shared_params[1] = size[1] as f32;
+            shared_params[20] = render_size[0] as f32;
+            shared_params[21] = render_size[1] as f32;
+            self.bindings.write(0, &shared_params);
+        }
+        let mut next_cvns_slot = 1usize;
         for (index, draw) in prepared.iter().enumerate() {
             let mode = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
             };
-            let offset = self.bindings.write(index, &draw.params);
+            self.bindings.write_instance(index, &draw.params);
+            let param_offset = if draw.flags() & shader_flags::CVNS != 0 {
+                let off = self.bindings.write(next_cvns_slot, &draw.params);
+                next_cvns_slot += 1;
+                off
+            } else {
+                0
+            };
             let group_slot = self.bindings.ensure_group(
                 &self.device,
                 &self.layout,
@@ -1218,9 +1381,89 @@ impl Renderer {
                 ],
                 draw.flags() & shader_flags::WRAP != 0,
             );
-            draws.push((mode, group_slot, offset, draw.mask_offset));
+            let inst = index as u32;
+            if let Some(last) = draws.last_mut()
+                && last.mode == mode
+                && last.group_slot == group_slot
+                && last.param_offset == param_offset
+                && last.mask_offset == draw.mask_offset
+                && last.end == inst
+            {
+                last.end = inst + 1;
+            } else {
+                draws.push(DrawRun {
+                    mode,
+                    group_slot,
+                    param_offset,
+                    mask_offset: draw.mask_offset,
+                    start: inst,
+                    end: inst + 1,
+                });
+            }
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if !self.pending_patches.is_empty() {
+            let staging_len = self.patch_staging_bytes.len() as u64;
+            if staging_len > 0 {
+                let need_alloc = self
+                    .patch_staging_buffer
+                    .as_ref()
+                    .is_none_or(|b| b.size() < staging_len);
+                if need_alloc {
+                    let size = staging_len
+                        .next_power_of_two()
+                        .max(4096)
+                        .min(self.device.limits().max_buffer_size);
+                    self.patch_staging_buffer =
+                        Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("frame patch staging"),
+                            size,
+                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                }
+                if let Some(staging) = &self.patch_staging_buffer {
+                    self.queue
+                        .write_buffer(staging, 0, &self.patch_staging_bytes);
+                }
+            }
+            for patch in &self.pending_patches {
+                encoder.copy_texture_to_texture(
+                    patch.base.texture.as_image_copy(),
+                    patch.dst.texture.as_image_copy(),
+                    patch.dst.texture.size(),
+                );
+                if let Some(staging) = &self.patch_staging_buffer {
+                    for copy in &patch.copies {
+                        encoder.copy_buffer_to_texture(
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: staging,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: copy.staging_offset,
+                                    bytes_per_row: Some(copy.bytes_per_row),
+                                    rows_per_image: Some(copy.height),
+                                },
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &patch.dst.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: copy.x,
+                                    y: copy.y,
+                                    z: 0,
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: copy.width,
+                                height: copy.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("CMVS scene"),
@@ -1240,22 +1483,35 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            let mut bound_mode = None;
-            for &(mode, group_slot, offset, mask_offset) in &draws {
-                if bound_mode != Some(mode) {
-                    pass.set_pipeline(&self.pipelines[mode]);
-                    bound_mode = Some(mode);
+            if !draws.is_empty() {
+                pass.set_vertex_buffer(0, self.bindings.instance_buffer_slice());
+                let mut bound_mode = None;
+                let mut bound_group = None;
+                for run in &draws {
+                    if bound_mode != Some(run.mode) {
+                        pass.set_pipeline(&self.pipelines[run.mode]);
+                        bound_mode = Some(run.mode);
+                    }
+                    let group_key = (run.group_slot, run.param_offset, run.mask_offset);
+                    if bound_group != Some(group_key) {
+                        pass.set_bind_group(
+                            0,
+                            self.bindings.group_by_index(run.group_slot),
+                            &[run.param_offset, run.mask_offset],
+                        );
+                        bound_group = Some(group_key);
+                    }
+                    pass.draw(0..4, run.start..run.end);
                 }
-                pass.set_bind_group(
-                    0,
-                    self.bindings.group_by_index(group_slot),
-                    &[offset, mask_offset],
-                );
-                pass.draw(0..4, 0..1);
             }
         }
         self.bindings.upload(&self.queue);
         self.queue.submit([encoder.finish()]);
+        self.pending_patches.clear();
+        self.patch_staging_bytes.clear();
+        if self.patch_staging_bytes.capacity() > (16 << 20) {
+            self.patch_staging_bytes.shrink_to(4 << 20);
+        }
         draws.clear();
         self.draws_scratch = draws;
         inputs.clear();

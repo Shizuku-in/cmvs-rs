@@ -1271,6 +1271,84 @@ impl Runtime {
         }
     }
 
+    /// Executes up to `max_steps` consecutive VM steps in one call, keeping pure
+    /// `StepCode::Continue` instructions and fast `Progress` system commands inside a tight
+    /// loop and stopping at the first yield, slow/inactive/error event, or `max_steps` limit.
+    ///
+    /// Returns `(consumed_steps, event)` with identical step, watchdog, and state semantics
+    /// to calling [`Self::tick`] repeatedly.
+    pub fn tick_batch(
+        &mut self,
+        max_steps: usize,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<(usize, RuntimeEvent), RuntimeError> {
+        let mut total = 0usize;
+        while total < max_steps {
+            let active = self.focused || self.settings.active_draw();
+            if self.quit
+                || self.audio.needs_activity_sync(active)
+                || !self.frame_running()
+                || self.dialog.is_some()
+                || self.capture_due
+                || self.since_yield >= self.yield_watchdog
+                || self.main_barrier
+                || self.movies.has_cvns_modal_player()
+                || self.resume_run
+            {
+                return self.take_slow_outcome(backend).map(|ev| (total + 1, ev));
+            }
+            let watchdog_room = self.yield_watchdog.saturating_sub(self.since_yield);
+            let limit = ((max_steps - total) as u64).min(watchdog_room);
+            match self.machine.step_continue_batch(limit) {
+                Ok((done, StepCode::Continue)) => {
+                    self.steps += done;
+                    self.since_yield += done;
+                    total += done as usize;
+                }
+                Ok((done, StepCode::Yield)) => {
+                    let step = done + 1;
+                    self.steps += step;
+                    self.since_yield = 0;
+                    self.resume_run = true;
+                    return Ok((total + step as usize, RuntimeEvent::Yield));
+                }
+                Ok((done, StepCode::System)) => {
+                    let step = done + 1;
+                    self.steps += step;
+                    self.since_yield += done;
+                    total += step as usize;
+                    let (pc, command) = self
+                        .machine
+                        .pending_system()
+                        .expect("pending system command");
+                    match self.dispatch_system_fast(pc, command, backend) {
+                        FastTick::Progress => {
+                            self.since_yield += 1;
+                        }
+                        FastTick::Yield => {
+                            self.since_yield = 0;
+                            return Ok((total, RuntimeEvent::Yield));
+                        }
+                        FastTick::Slow => {
+                            if let Some(Ok(event)) = self.slow_outcome.as_deref()
+                                && *event != RuntimeEvent::DeviceFramePending
+                            {
+                                self.since_yield += 1;
+                            }
+                            return self.take_slow_outcome(backend).map(|ev| (total, ev));
+                        }
+                    }
+                }
+                Err((done, err)) => {
+                    self.steps += done;
+                    self.since_yield += done;
+                    return Err(RuntimeError::Decode(*err));
+                }
+            }
+        }
+        Ok((total, RuntimeEvent::Progress))
+    }
+
     #[inline(never)]
     fn tick_fast_code(&mut self, backend: &mut impl PlatformBackend) -> FastTick {
         let active = self.focused || self.settings.active_draw();

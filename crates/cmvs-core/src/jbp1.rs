@@ -973,68 +973,130 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
         });
     }
 
-    // Pipelined parallel path: stream each horizontal MCU-row band directly into its
-    // disjoint slice of the final RGBA buffer, avoiding per-band allocations and copies.
+    // Pipelined parallel path: borrow a reusable zero-initialized thread-local MCU buffer
+    // (avoiding ~6.3 MiB alloc + main-thread memset per 1080p image), stream each horizontal
+    // MCU-row band directly into its disjoint RGBA slice, and zero each MCU in parallel on
+    // workers right after rendering while it is still hot in L1 cache.
+    const MAX_CACHED_JBP1_MCUS: usize = 16_384;
+    std::thread_local! {
+        static JBP1_MCU_BUF: std::cell::RefCell<Vec<Jbp1Mcu>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let total_mcus = columns * rows;
     let rows_per_band = rows.div_ceil(num_bands);
     let mut rgba = vec![0u8; stored_width * stored_height * 4];
     let mut band_errors: Vec<Result<(), FormatError>> = vec![Ok(()); num_bands];
-    let phase1 = threads.scope(|scope| -> Result<(), FormatError> {
-        let mut remaining_rgba = rgba.as_mut_slice();
-        let mut dc_index = 0;
-        for (band, band_err) in band_errors.iter_mut().enumerate() {
-            let my_start = band * rows_per_band;
-            let my_end = ((band + 1) * rows_per_band).min(rows);
-            if my_start >= my_end {
-                break;
-            }
-            let y_start = (my_start * 16).min(stored_height);
-            let y_end = (my_end * 16).min(stored_height);
-            let band_bytes = (y_end - y_start) * stored_width * 4;
-            let (band_dst, rest) = remaining_rgba.split_at_mut(band_bytes);
-            remaining_rgba = rest;
-            let mut band_mcus = vec![Jbp1Mcu::default(); (my_end - my_start) * columns];
-            for mcu in &mut band_mcus {
-                let mut dc_only_bits = 0u8;
-                for (n, block) in mcu.samples.iter_mut().enumerate() {
-                    block[0] = values[dc_index];
-                    dc_index += 1;
-                    let (dc_only, ac_cols) = decode_ac_block(&mut ac, &ac_table, block)?;
-                    if dc_only {
-                        dc_only_bits |= 1 << n;
-                    }
-                    mcu.ac_cols[n] = ac_cols;
+
+    let mut decode_bands = |mcu_buf: &mut [Jbp1Mcu]| -> Result<(), FormatError> {
+        threads.scope(|scope| -> Result<(), FormatError> {
+            let mut remaining_rgba = rgba.as_mut_slice();
+            let mut remaining_mcus = mcu_buf;
+            let mut dc_index = 0;
+            for (band, band_err) in band_errors.iter_mut().enumerate() {
+                let my_start = band * rows_per_band;
+                let my_end = ((band + 1) * rows_per_band).min(rows);
+                if my_start >= my_end {
+                    break;
                 }
-                ac.check()?;
-                mcu.dc_only = dc_only_bits;
-            }
-            scope.spawn(move |_| {
-                let mut idx = 0;
-                for my in my_start..my_end {
-                    for mx in 0..columns {
-                        let mcu = &mut band_mcus[idx];
-                        idx += 1;
-                        for (n, block) in mcu.samples.iter_mut().enumerate() {
-                            let q = if n < 4 { &quant_luma } else { &quant_chroma };
-                            idct(block, q, mcu.dc_only & (1 << n) != 0, mcu.ac_cols[n]);
+                let y_start = (my_start * 16).min(stored_height);
+                let y_end = (my_end * 16).min(stored_height);
+                let band_bytes = (y_end - y_start) * stored_width * 4;
+                let (band_dst, rest) = remaining_rgba.split_at_mut(band_bytes);
+                remaining_rgba = rest;
+                let band_count = (my_end - my_start) * columns;
+                let (band_mcus, rest_mcus) = remaining_mcus.split_at_mut(band_count);
+                remaining_mcus = rest_mcus;
+                for (mcu_idx, mcu) in band_mcus.iter_mut().enumerate() {
+                    let mut dc_only_bits = 0u8;
+                    for (n, block) in mcu.samples.iter_mut().enumerate() {
+                        block[0] = values[dc_index];
+                        dc_index += 1;
+                        let decoded = decode_ac_block(&mut ac, &ac_table, block);
+                        let (dc_only, ac_cols) = match decoded {
+                            Ok(v) => v,
+                            Err(err) => {
+                                // Restore zero invariant for dirty MCUs in this unspawned band.
+                                for dirty in &mut band_mcus[..=mcu_idx] {
+                                    dirty.samples = [[0i16; 64]; 6];
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if dc_only {
+                            dc_only_bits |= 1 << n;
                         }
-                        if let Err(err) = render_jbp1_mcu(
-                            &mcu.samples,
-                            mx,
-                            my,
-                            y_start,
-                            stored_width,
-                            stored_height,
-                            band_dst,
-                        ) {
-                            *band_err = Err(err);
-                            return;
+                        mcu.ac_cols[n] = ac_cols;
+                    }
+                    if let Err(err) = ac.check() {
+                        for dirty in &mut band_mcus[..=mcu_idx] {
+                            dirty.samples = [[0i16; 64]; 6];
+                        }
+                        return Err(err);
+                    }
+                    mcu.dc_only = dc_only_bits;
+                }
+                scope.spawn(move |_| {
+                    let mut idx = 0;
+                    let mut failed = None;
+                    for my in my_start..my_end {
+                        for mx in 0..columns {
+                            let mcu = &mut band_mcus[idx];
+                            idx += 1;
+                            if failed.is_none() {
+                                for (n, block) in mcu.samples.iter_mut().enumerate() {
+                                    let q = if n < 4 { &quant_luma } else { &quant_chroma };
+                                    idct(block, q, mcu.dc_only & (1 << n) != 0, mcu.ac_cols[n]);
+                                }
+                                if let Err(err) = render_jbp1_mcu(
+                                    &mcu.samples,
+                                    mx,
+                                    my,
+                                    y_start,
+                                    stored_width,
+                                    stored_height,
+                                    band_dst,
+                                ) {
+                                    failed = Some(err);
+                                }
+                            }
+                            // Zero samples in parallel while hot in L1 so the next image skips memset.
+                            mcu.samples = [[0i16; 64]; 6];
+                        }
+                    }
+                    if let Some(err) = failed {
+                        *band_err = Err(err);
+                    }
+                });
+            }
+            Ok(())
+        })
+    };
+
+    let phase1 = if total_mcus <= MAX_CACHED_JBP1_MCUS {
+        JBP1_MCU_BUF.with(|cell| {
+            if let Ok(mut cached) = cell.try_borrow_mut() {
+                struct PanicClear<'a>(&'a mut Vec<Jbp1Mcu>);
+                impl Drop for PanicClear<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.clear();
                         }
                     }
                 }
-            });
-        }
-        Ok(())
-    });
+                let guard = PanicClear(&mut cached);
+                if guard.0.len() < total_mcus {
+                    guard.0.resize(total_mcus, Jbp1Mcu::default());
+                }
+                decode_bands(&mut guard.0[..total_mcus])
+            } else {
+                let mut local = vec![Jbp1Mcu::default(); total_mcus];
+                decode_bands(&mut local)
+            }
+        })
+    } else {
+        let mut local = vec![Jbp1Mcu::default(); total_mcus];
+        decode_bands(&mut local)
+    };
     phase1?;
     for err in band_errors {
         err?;

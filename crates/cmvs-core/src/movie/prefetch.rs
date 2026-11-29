@@ -115,6 +115,10 @@ impl ScenePrefetch {
         Self::with_decoder(on_thread_start, Arc::new(default_decode))
     }
 
+    pub(crate) fn on_thread_start(&self) -> fn() {
+        self.on_thread_start
+    }
+
     fn with_decoder(on_thread_start: fn(), decode: DecodeFn) -> Self {
         Self {
             on_thread_start,
@@ -327,6 +331,213 @@ impl ScenePrefetch {
             })
             .ok()?;
         Some((sync, handle))
+    }
+}
+
+const CMV_LOOKAHEAD: usize = 3;
+
+#[derive(Default)]
+struct CmvShared {
+    reader: Option<Box<dyn crate::mgv::ReadSeek>>,
+    next_wanted: u32,
+    ready: VecDeque<(u32, Result<RgbaImage, String>)>,
+    shutdown: bool,
+    worker_exited: bool,
+}
+
+#[derive(Default)]
+struct CmvSyncState {
+    shared: Mutex<CmvShared>,
+    work_cv: Condvar,
+    reply_cv: Condvar,
+}
+
+struct CmvExitGuard<'a>(&'a CmvSyncState);
+
+impl Drop for CmvExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.0.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.worker_exited = true;
+        self.0.reply_cv.notify_all();
+    }
+}
+
+/// Full-screen CMV6/CMV8 lookahead decoder thread that overlaps parallel tile-row
+/// JBPD/JBP1 decoding of upcoming frames with main-thread GPU upload and presentation.
+pub(crate) struct CmvPrefetch {
+    sync: Arc<CmvSyncState>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for CmvPrefetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CmvPrefetch").finish_non_exhaustive()
+    }
+}
+
+impl Drop for CmvPrefetch {
+    fn drop(&mut self) {
+        {
+            let mut shared = self.sync.shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.shutdown = true;
+            shared.ready.clear();
+            self.sync.work_cv.notify_all();
+            self.sync.reply_cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl CmvPrefetch {
+    pub(crate) fn spawn(
+        on_thread_start: fn(),
+        reader: Box<dyn crate::mgv::ReadSeek>,
+        index: crate::cmv::CmvIndex,
+        threads: crate::image::DecodeThreads,
+        start_frame: u32,
+    ) -> Result<Self, Box<dyn crate::mgv::ReadSeek>> {
+        let sync = Arc::new(CmvSyncState {
+            shared: Mutex::new(CmvShared {
+                reader: Some(reader),
+                next_wanted: start_frame,
+                ready: VecDeque::with_capacity(CMV_LOOKAHEAD),
+                shutdown: false,
+                worker_exited: false,
+            }),
+            work_cv: Condvar::new(),
+            reply_cv: Condvar::new(),
+        });
+        let worker_sync = Arc::clone(&sync);
+        let max_sequence = index.header.max_sequence;
+        let handle = match thread::Builder::new()
+            .name("cmv-movie-decode".into())
+            .spawn(move || {
+                let _guard = CmvExitGuard(&worker_sync);
+                on_thread_start();
+                let Some(mut reader) = worker_sync
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reader
+                    .take()
+                else {
+                    return;
+                };
+                let mut compressed = Vec::new();
+                loop {
+                    let frame = {
+                        let mut shared =
+                            worker_sync.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if shared.shutdown {
+                                return;
+                            }
+                            let window_end = shared
+                                .next_wanted
+                                .saturating_add(CMV_LOOKAHEAD as u32)
+                                .min(max_sequence);
+                            let mut next = None;
+                            if shared.ready.len() < CMV_LOOKAHEAD {
+                                for candidate in shared.next_wanted..window_end {
+                                    if !shared.ready.iter().any(|(f, _)| *f == candidate) {
+                                        next = Some(candidate);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(frame) = next {
+                                break frame;
+                            }
+                            shared = worker_sync
+                                .work_cv
+                                .wait(shared)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    let decoded = index
+                        .decode_frame_into_buf(&mut *reader, frame, threads, &mut compressed)
+                        .map(RgbaImage::into_frame)
+                        .map_err(|e| e.to_string());
+
+                    let mut shared = worker_sync.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if shared.shutdown {
+                        return;
+                    }
+                    let window_end = shared
+                        .next_wanted
+                        .saturating_add(CMV_LOOKAHEAD as u32)
+                        .min(max_sequence);
+                    if frame >= shared.next_wanted
+                        && frame < window_end
+                        && !shared.ready.iter().any(|(f, _)| *f == frame)
+                    {
+                        let pos = shared
+                            .ready
+                            .iter()
+                            .position(|(f, _)| *f > frame)
+                            .unwrap_or(shared.ready.len());
+                        shared.ready.insert(pos, (frame, decoded));
+                    }
+                    worker_sync.reply_cv.notify_all();
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let reader = sync
+                    .shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reader
+                    .take()
+                    .expect("reader present on spawn failure");
+                return Err(reader);
+            }
+        };
+        Ok(Self {
+            sync,
+            handle: Some(handle),
+        })
+    }
+
+    pub(crate) fn take(&mut self, target: u32) -> Result<RgbaImage, Box<dyn Error + Send + Sync>> {
+        let mut shared = self.sync.shared.lock().unwrap_or_else(|e| e.into_inner());
+        while shared.ready.front().is_some_and(|(f, _)| *f < target) {
+            shared.ready.pop_front();
+        }
+        if shared.ready.front().is_some_and(|(f, _)| *f == target) {
+            let (_, result) = shared.ready.pop_front().expect("checked front");
+            shared.next_wanted = target.saturating_add(1);
+            self.sync.work_cv.notify_one();
+            return result.map_err(Into::into);
+        }
+        shared.next_wanted = target;
+        let window_end = target.saturating_add(CMV_LOOKAHEAD as u32);
+        shared
+            .ready
+            .retain(|(f, _)| *f >= target && *f < window_end);
+        self.sync.work_cv.notify_one();
+        loop {
+            if let Some(pos) = shared.ready.iter().position(|(f, _)| *f == target) {
+                let (_, result) = shared.ready.remove(pos).expect("checked pos");
+                while shared.ready.front().is_some_and(|(f, _)| *f <= target) {
+                    shared.ready.pop_front();
+                }
+                shared.next_wanted = target.saturating_add(1);
+                self.sync.work_cv.notify_one();
+                return result.map_err(Into::into);
+            }
+            if shared.worker_exited {
+                return Err("CMV prefetch worker exited unexpectedly".into());
+            }
+            shared = self
+                .sync
+                .reply_cv
+                .wait(shared)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 

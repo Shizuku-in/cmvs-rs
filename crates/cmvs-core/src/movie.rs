@@ -202,7 +202,7 @@ impl SceneMovieIndex {
     ) -> Result<crate::raster::RgbaImage, Box<dyn Error + Send + Sync>> {
         match self {
             Self::Cmv6(index) | Self::Cmv8(index) => {
-                index.decode_frame(&mut io::Cursor::new(data), frame)
+                index.decode_frame_with_threads(&mut io::Cursor::new(data), frame, threads)
             }
             Self::Cmv9(index) => Ok(index.decode_with_base_threads(
                 data,
@@ -437,6 +437,7 @@ pub struct MovieHost {
     slots: [Option<SceneMovie>; MOVIE_SLOTS],
     player: Option<Movie>,
     cmv_reader: Option<CmvReader>,
+    cmv_prefetch: Option<prefetch::CmvPrefetch>,
     player_modal: bool,
     mgv_player: Option<MgvMovie>,
     mgv_factory: Option<Box<dyn crate::mgv::DecoderFactory>>,

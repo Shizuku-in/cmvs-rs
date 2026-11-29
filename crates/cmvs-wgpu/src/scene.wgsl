@@ -6,22 +6,41 @@ struct MaskLut { v: array<vec4<f32>, 64> }
 @group(0) @binding(3) var screen: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var<uniform> mask_lut: MaskLut;
-struct Vertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn vs(@builtin(vertex_index) index: u32) -> Vertex {
-    let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
-    var corners = array<vec2<f32>,4>(p.v[2].xy,p.v[2].zw,p.v[3].xy,p.v[3].zw);
-    let xy = corners[index];
-    return Vertex(vec4<f32>(xy.x / p.v[0].x * 2.0 - 1.0, 1.0 - xy.y / p.v[0].y * 2.0,0.0,1.0), p.v[1].xy + uv*p.v[1].zw);
+struct Instance {
+    @location(0) src_rect: vec4<f32>,
+    @location(1) corners0: vec4<f32>,
+    @location(2) corners1: vec4<f32>,
+    @location(3) color_flags: vec4<f32>,
+    @location(4) alpha_filter: vec2<f32>,
 }
-fn load(t: texture_2d<f32>, xy: vec2<i32>) -> vec4<f32> {
+struct Vertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) src_rect: vec4<f32>,
+    @location(2) @interpolate(flat) color_flags: vec4<f32>,
+    @location(3) @interpolate(flat) alpha_filter: vec2<f32>,
+}
+@vertex fn vs(@builtin(vertex_index) index: u32, inst: Instance) -> Vertex {
+    let uv = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+    var corners = array<vec2<f32>,4>(inst.corners0.xy,inst.corners0.zw,inst.corners1.xy,inst.corners1.zw);
+    let xy = corners[index];
+    return Vertex(
+        vec4<f32>(xy.x / p.v[0].x * 2.0 - 1.0, 1.0 - xy.y / p.v[0].y * 2.0, 0.0, 1.0),
+        inst.src_rect.xy + uv * inst.src_rect.zw,
+        inst.src_rect,
+        inst.color_flags,
+        inst.alpha_filter,
+    );
+}
+fn load(t: texture_2d<f32>, xy: vec2<i32>, wrap: bool) -> vec4<f32> {
     let size=vec2<i32>(textureDimensions(t));
     var at=clamp(xy,vec2<i32>(0),size-1);
-    if ((u32(p.v[4].w) & 16u)!=0u) { at=((xy % size)+size) % size; }
+    if (wrap) { at=((xy % size)+size) % size; }
     return round(textureLoad(t,at,0)*255.0);
 }
-fn sample_linear(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+fn sample_linear(t: texture_2d<f32>, uv: vec2<f32>, wrap: bool) -> vec4<f32> {
     let q=uv-0.5; let f=fract(q); let xy=vec2<i32>(floor(q));
-    return round(mix(mix(load(t,xy),load(t,xy+vec2<i32>(1,0)),f.x),mix(load(t,xy+vec2<i32>(0,1)),load(t,xy+vec2<i32>(1,1)),f.x),f.y));
+    return round(mix(mix(load(t,xy,wrap),load(t,xy+vec2<i32>(1,0),wrap),f.x),mix(load(t,xy+vec2<i32>(0,1),wrap),load(t,xy+vec2<i32>(1,1),wrap),f.x),f.y));
 }
 fn load_filtered(
     t: texture_2d<f32>,
@@ -31,6 +50,7 @@ fn load_filtered(
     hi: vec2<i32>,
     wrap: bool,
     opaque: bool,
+    filter_mode: f32,
 ) -> vec4<f32> {
     var at: vec2<i32>;
     if (wrap) {
@@ -43,7 +63,7 @@ fn load_filtered(
         return vec4<f32>(c.rgb, 255.0);
     }
     // AA source variants are uploaded premultiplied. High-res 1:1 bicubic uses the original.
-    if (p.v[0].w == 2.0) { return c; }
+    if (filter_mode == 2.0) { return c; }
     return vec4<f32>(c.rgb * (c.a / 255.0), c.a);
 }
 fn catmull_rom(d: f32) -> f32 {
@@ -65,6 +85,7 @@ fn sample_bicubic_ar(
     hi: vec2<i32>,
     wrap: bool,
     opaque: bool,
+    filter_mode: f32,
 ) -> vec4<f32> {
     let q = uv - 0.5;
     let f = fract(q);
@@ -88,7 +109,7 @@ fn sample_bicubic_ar(
         var row = vec4<f32>(0.0);
         let wj = wy[j + 1];
         for (var i = -1; i <= 2; i += 1) {
-            let s = load_filtered(t, base + vec2<i32>(i, j), size, lo, hi, wrap, opaque);
+            let s = load_filtered(t, base + vec2<i32>(i, j), size, lo, hi, wrap, opaque, filter_mode);
             if ((i == 0 || i == 1) && (j == 0 || j == 1)) {
                 nmin = min(nmin, s);
                 nmax = max(nmax, s);
@@ -122,10 +143,11 @@ fn sample_aa(
     hi: vec2<i32>,
     wrap: bool,
     opaque: bool,
+    filter_mode: f32,
 ) -> vec4<f32> {
     let step = max(length(du), length(dv));
     if (step < 0.95) {
-        return sample_bicubic_ar(t, uv, size, lo, hi, wrap, opaque);
+        return sample_bicubic_ar(t, uv, size, lo, hi, wrap, opaque, filter_mode);
     }
     if (step <= 1.05) {
         return sample_linear_filtered(t, uv, size, lo, hi, wrap, opaque);
@@ -162,8 +184,9 @@ fn div255(x: f32) -> f32 {
     // Compute derivatives in uniform control flow before any conditional discard.
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
-    let flags=u32(p.v[4].w);
-    var texel=vec4<f32>(p.v[4].xyz,255.0);
+    let flags=u32(in.color_flags.w);
+    let wrap = (flags & 16u) != 0u;
+    var texel=vec4<f32>(in.color_flags.xyz,255.0);
     if ((flags & 32u)!=0u) {
         if ((flags & 64u)!=0u) {
             let at=vec2<i32>(floor(in.position.xy)-p.v[2].xy);
@@ -173,9 +196,9 @@ fn div255(x: f32) -> f32 {
                 any(xy >= min(vec2<i32>(p.v[1].zw),vec2<i32>(textureDimensions(image))))) {
                 discard;
             }
-            texel=load(image,xy);
+            texel=load(image,xy,false);
         } else if ((flags & 1u)==0u) {
-            texel=load(image,vec2<i32>(floor(in.uv)));
+            texel=load(image,vec2<i32>(floor(in.uv)),false);
         }
         let weight=p.v[5].x;
         var rgb=floor((weight*texel.rgb+(256.0-weight)*p.v[4].xyz)/256.0);
@@ -189,21 +212,22 @@ fn div255(x: f32) -> f32 {
         }
         return vec4<f32>(rgb/255.0,alpha/256.0);
     }
-    let aa = (flags & 1u) == 0u && p.v[0].w > 1.5;
+    let filter_mode = in.alpha_filter.y;
+    let draw_alpha = in.alpha_filter.x;
+    let aa = (flags & 1u) == 0u && filter_mode > 1.5;
     if ((flags & 1u)==0u) {
         if (aa) {
             let size = vec2<i32>(textureDimensions(image));
-            let wrap = (flags & 16u) != 0u;
             let opaque = (flags & 128u) != 0u;
-            let r0 = p.v[1].xy;
-            let r1 = p.v[1].xy + p.v[1].zw;
+            let r0 = in.src_rect.xy;
+            let r1 = in.src_rect.xy + in.src_rect.zw;
             let lo = clamp(vec2<i32>(floor(min(r0, r1))), vec2<i32>(0), size - 1);
             let hi = clamp(vec2<i32>(ceil(max(r0, r1))) - 1, lo, size - 1);
             var pm: vec4<f32>;
-            if (p.v[0].w > 2.5) {
-                pm = sample_bicubic_ar(image, in.uv, size, lo, hi, wrap, opaque);
+            if (filter_mode > 2.5) {
+                pm = sample_bicubic_ar(image, in.uv, size, lo, hi, wrap, opaque, filter_mode);
             } else {
-                pm = sample_aa(image, in.uv, du, dv, size, lo, hi, wrap, opaque);
+                pm = sample_aa(image, in.uv, du, dv, size, lo, hi, wrap, opaque, filter_mode);
             }
             if (opaque) {
                 texel = vec4<f32>(clamp(pm.rgb, vec3<f32>(0.0), vec3<f32>(255.0)), 255.0);
@@ -212,15 +236,15 @@ fn div255(x: f32) -> f32 {
             } else {
                 texel = vec4<f32>(0.0);
             }
-        } else if (p.v[0].w > 0.0) {
-            texel = sample_linear(image, in.uv);
+        } else if (filter_mode > 0.0) {
+            texel = sample_linear(image, in.uv, wrap);
         } else {
-            texel = load(image, vec2<i32>(floor(in.uv)));
+            texel = load(image, vec2<i32>(floor(in.uv)), wrap);
         }
     }
-    var alpha = select(div255(texel.a * p.v[0].z + 127.0), texel.a * p.v[0].z / 255.0, aa);
+    var alpha = select(div255(texel.a * draw_alpha + 127.0), texel.a * draw_alpha / 255.0, aa);
     if ((flags & 4u)!=0u) {
-        let green=u32(load(mask,vec2<i32>(floor(in.uv))).g);
+        let green=u32(load(mask,vec2<i32>(floor(in.uv)),false).g);
         let cov = mask_lut.v[green/4u][green%4u];
         alpha = select(round(alpha * cov), alpha * cov, aa);
     }
@@ -228,7 +252,7 @@ fn div255(x: f32) -> f32 {
         let target_size = select(p.v[0].xy, p.v[5].xy, p.v[5].x > 0.0 && p.v[5].y > 0.0);
         let logical_pos = in.position.xy * (p.v[0].xy / target_size);
         let uv=(logical_pos-0.5)*vec2<f32>(textureDimensions(screen))/p.v[0].xy;
-        let sg = sample_linear(screen, uv).g;
+        let sg = sample_linear(screen, uv, false).g;
         alpha = select(div255(alpha * sg + 127.0), alpha * sg / 255.0, aa);
     }
     if ((flags & 2u)!=0u) { texel=vec4<f32>(0.0,0.0,0.0,texel.a); }

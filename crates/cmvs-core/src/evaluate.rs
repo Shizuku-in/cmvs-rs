@@ -900,12 +900,315 @@ impl State {
         if expr.kind != 0x200 {
             return Err(boxed_error(expr.pc, expr.kind, "not an integer expression"));
         }
-        if expr.terms.is_empty() {
-            // CVNS sub_425810 skips the term loop and computes default result 0 for empty 0x200 0x20f.
-            return self.finish_integer_eval(expr, 0, journal);
+        match expr.terms.as_slice() {
+            [] => {
+                // CVNS sub_425810 skips the term loop and computes default result 0 for empty 0x200 0x20f.
+                return self.finish_integer_eval(expr, 0, journal);
+            }
+            [
+                Term::Scalar {
+                    tag: 0x100, raw, ..
+                },
+            ] => {
+                return self.finish_integer_eval(expr, *raw as i32, journal);
+            }
+            [
+                Term::Scalar {
+                    pc,
+                    tag: tag @ (0x103 | 0x108 | 0x10a),
+                    raw,
+                },
+            ] => {
+                let offset = env.offset(*tag, *raw, *pc)?;
+                let value = self.read(Cell::Frame(offset), env, expr.pc, expr.kind)?;
+                return self.finish_integer_eval(expr, value, journal);
+            }
+            [
+                Term::Scalar {
+                    pc,
+                    tag: tag @ (0x104 | 0x106),
+                    raw,
+                },
+            ] => {
+                let offset = env.data_offset(*raw, *pc, *tag)?;
+                let value = self.read(Cell::Data(offset), env, expr.pc, expr.kind)?;
+                return self.finish_integer_eval(expr, value, journal);
+            }
+            [
+                Term::Nested {
+                    pc,
+                    tag: tag @ (0x101 | 0x102),
+                    expression,
+                },
+            ] if depth + 1 < 64 && expression.kind == 0x200 => {
+                if let [
+                    Term::Scalar {
+                        tag: 0x100, raw, ..
+                    },
+                ] = expression.terms.as_slice()
+                {
+                    let idx = *raw as i32;
+                    self.finish_integer_eval(expression, idx, journal)?;
+                    let cell = match tag {
+                        0x101 if idx >= 0 && (idx as u32) < self.integer_limit => {
+                            Cell::Integer(idx as u32)
+                        }
+                        0x102 if idx >= 0 && (idx as u32) < self.bit_limit => Cell::Bit(idx as u32),
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                "variable index outside research limit",
+                            ));
+                        }
+                    };
+                    let value = self.read(cell, env, expr.pc, expr.kind)?;
+                    return self.finish_integer_eval(expr, value, journal);
+                }
+            }
+            _ => {}
         }
+
+        // Stack-allocated operand stack avoids `Vec<Cell>` heap indirection and `Drop` guards
+        // for all ordinary expressions (depth <= 16); unusually deep expressions spill cleanly
+        // into `int_stack` from the current term without re-executing earlier terms.
+        let mut local = [Cell::Literal(0); 16];
+        let mut local_len = 0usize;
+        for (term_idx, term) in expr.terms.iter().enumerate() {
+            let cell = match term {
+                Term::Scalar {
+                    tag: 0x100, raw, ..
+                } => Cell::Literal(*raw as i32),
+                Term::Scalar {
+                    pc,
+                    tag: 0x10e,
+                    raw,
+                } => {
+                    let target = env.labels.get(*raw as usize).ok_or_else(|| {
+                        boxed_error(*pc, 0x10e, "label operand index out of bounds")
+                    })?;
+                    Cell::Value(*target as i32)
+                }
+                Term::Scalar {
+                    pc,
+                    tag: 0x10f,
+                    raw,
+                } => {
+                    let value = match *raw {
+                        0..=6 => self.system_integer(*raw).ok_or_else(|| {
+                            boxed_error(*pc, 0x10f, "unknown integer system result")
+                        })?,
+                        7..=10 => {
+                            return Err(boxed_error(
+                                *pc,
+                                0x10f,
+                                "floating system result conversion not implemented",
+                            ));
+                        }
+                        _ => 0, // Original operand reader returns zero outside slots 0..10.
+                    };
+                    Cell::Value(value as i32)
+                }
+                Term::Scalar {
+                    pc,
+                    tag: tag @ (0x103 | 0x108 | 0x10a),
+                    raw,
+                } => Cell::Frame(env.offset(*tag, *raw, *pc)?),
+                Term::Scalar {
+                    pc,
+                    tag: tag @ (0x104 | 0x106),
+                    raw,
+                } => Cell::Data(env.data_offset(*raw, *pc, *tag)?),
+                Term::Indexed {
+                    pc,
+                    tag: tag @ (0x105 | 0x107 | 0x109 | 0x10b | 0x110 | 0x111 | 0x112 | 0x113),
+                    base,
+                    stride,
+                    indices,
+                } => {
+                    let two_d = matches!(tag, 0x111 | 0x113);
+                    let raw = match indices.as_slice() {
+                        [first] if !two_d => {
+                            let idx = self.evaluate(first, depth + 1, env, int_stack, journal)?;
+                            base.wrapping_add((idx as u32).wrapping_mul(u32::from(*stride)))
+                        }
+                        [first, second] if two_d => {
+                            let idx0 = self.evaluate(first, depth + 1, env, int_stack, journal)?;
+                            let idx1 = self.evaluate(second, depth + 1, env, int_stack, journal)?;
+                            base.wrapping_add((idx0 as u32).wrapping_mul(u32::from(*stride)))
+                                .wrapping_add((idx1 as u32).wrapping_mul(4))
+                        }
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                if two_d {
+                                    "2D array operand needs two indices"
+                                } else {
+                                    "array operand needs one index"
+                                },
+                            ));
+                        }
+                    };
+                    let (is_frame, resolved_tag) = match tag {
+                        0x105 => (false, 0x104),
+                        0x110 => (false, 0x106),
+                        0x107 | 0x111 => (false, 0x107),
+                        0x109 => (true, 0x108),
+                        0x112 => (true, 0x10a),
+                        _ => (true, 0x10b),
+                    };
+                    if is_frame {
+                        Cell::Frame(env.offset(resolved_tag, raw, *pc)?)
+                    } else {
+                        Cell::Data(env.data_offset(raw, *pc, resolved_tag)?)
+                    }
+                }
+                Term::Nested {
+                    pc,
+                    tag,
+                    expression,
+                } if matches!(tag, 0x200 | 0x101 | 0x102) => {
+                    let value = if depth + 1 < 64
+                        && expression.kind == 0x200
+                        && let [
+                            Term::Scalar {
+                                tag: 0x100, raw, ..
+                            },
+                        ] = expression.terms.as_slice()
+                    {
+                        self.finish_integer_eval(expression, *raw as i32, journal)?
+                    } else {
+                        self.evaluate(expression, depth + 1, env, int_stack, journal)?
+                    };
+                    match tag {
+                        0x200 => Cell::Value(value),
+                        0x101 if value >= 0 && (value as u32) < self.integer_limit => {
+                            Cell::Integer(value as u32)
+                        }
+                        0x102 if value >= 0 && (value as u32) < self.bit_limit => {
+                            Cell::Bit(value as u32)
+                        }
+                        _ => {
+                            return Err(boxed_error(
+                                *pc,
+                                *tag,
+                                "variable index outside research limit",
+                            ));
+                        }
+                    }
+                }
+                Term::Operator {
+                    pc,
+                    opcode: op @ (0x173 | 0x174),
+                } => {
+                    if local_len == 0 {
+                        return Err(boxed_error(*pc, *op, "expression stack underflow"));
+                    }
+                    let cell = local[local_len - 1];
+                    let old = self.read(cell, env, *pc, *op)?;
+                    let value = if *op == 0x173 {
+                        old.wrapping_add(1)
+                    } else {
+                        old.wrapping_sub(1)
+                    };
+                    self.write(cell, value, env, *pc, *op, journal)?;
+                    local[local_len - 1] = Cell::Value(value);
+                    continue;
+                }
+                Term::Operator { pc, opcode } => {
+                    if local_len < 2 {
+                        return Err(boxed_error(*pc, *opcode, "expression stack underflow"));
+                    }
+                    let right_cell = local[local_len - 1];
+                    let left_cell = local[local_len - 2];
+                    let value = if *opcode == 0x170 {
+                        let right = self.read(right_cell, env, *pc, *opcode)?;
+                        self.write(left_cell, right, env, *pc, *opcode, journal)?;
+                        right
+                    } else {
+                        // Preserve descriptor laziness: nested writes may change either source.
+                        let left = self.read(left_cell, env, *pc, *opcode)?;
+                        let right = self.read(right_cell, env, *pc, *opcode)?;
+                        let binary = match opcode {
+                            0x175 => 0x163,
+                            0x176 => 0x164,
+                            0x177 => 0x160,
+                            0x178 => 0x161,
+                            0x179 => 0x165,
+                            0x17a => 0x166,
+                            0x17b => 0x162,
+                            0x17c => 0x167,
+                            0x17d => 0x168,
+                            0x17e => 0x169,
+                            other => *other,
+                        };
+                        let value = binary_value_boxed(*pc, binary, left, right)?;
+                        if (0x175..=0x17e).contains(opcode) {
+                            self.write(left_cell, value, env, *pc, *opcode, journal)?;
+                        }
+                        value
+                    };
+                    local_len -= 1;
+                    local[local_len - 1] = Cell::Value(value);
+                    continue;
+                }
+                Term::Scalar { pc, tag, .. }
+                | Term::Nested { pc, tag, .. }
+                | Term::Indexed { pc, tag, .. } => {
+                    return Err(boxed_error(
+                        *pc,
+                        *tag,
+                        "operand storage/type is not implemented",
+                    ));
+                }
+            };
+            if local_len == local.len() {
+                return self.evaluate_heap_tail(
+                    expr,
+                    &expr.terms[term_idx + 1..],
+                    &local,
+                    cell,
+                    depth,
+                    env,
+                    int_stack,
+                    journal,
+                );
+            }
+            local[local_len] = cell;
+            local_len += 1;
+        }
+        if local_len != 1 {
+            return Err(boxed_error(
+                expr.pc,
+                expr.kind,
+                "expression does not produce exactly one value",
+            ));
+        }
+        let value = self.read(local[0], env, expr.pc, expr.kind)?;
+        self.finish_integer_eval(expr, value, journal)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_heap_tail(
+        &mut self,
+        expr: &Expression,
+        rest: &[Term],
+        prefix: &[Cell],
+        extra: Cell,
+        depth: usize,
+        env: &mut Env,
+        int_stack: &mut Vec<Cell>,
+        journal: &mut Journal,
+    ) -> EvalResult<i32> {
         let mut stack = StackFrame::new(int_stack);
-        for term in &expr.terms {
+        for &c in prefix {
+            stack.push(c);
+        }
+        stack.push(extra);
+        for term in rest {
             match term {
                 Term::Scalar {
                     tag: 0x100, raw, ..
@@ -936,7 +1239,7 @@ impl State {
                                 "floating system result conversion not implemented",
                             ));
                         }
-                        _ => 0, // Original operand reader returns zero outside slots 0..10.
+                        _ => 0,
                     };
                     stack.push(Cell::Value(value as i32));
                 }
@@ -959,9 +1262,6 @@ impl State {
                     stride,
                     indices,
                 } => {
-                    // 0x140066200 / CVNS 0x447420 rewrite array operands with base + stride * idx0
-                    // (+ 4 * idx1 for 2D tags 0x111/0x113). Data tags yield 0x104/0x106/0x107; frame
-                    // tags yield 0x108/0x10a/0x10b.
                     let two_d = matches!(tag, 0x111 | 0x113);
                     let raw = match indices.as_slice() {
                         [first] if !two_d => {
@@ -1054,7 +1354,6 @@ impl State {
                         self.write(left_cell, right, env, *pc, *opcode, journal)?;
                         right
                     } else {
-                        // Preserve descriptor laziness: nested writes may change either source.
                         let left = self.read(left_cell, env, *pc, *opcode)?;
                         let right = self.read(right_cell, env, *pc, *opcode)?;
                         let binary = match opcode {
@@ -1897,5 +2196,65 @@ mod tests {
         assert_eq!(state.integer(4096), Some(111));
         assert_eq!(state.result, Some(111));
         assert_eq!(state.condition, Some(true));
+    }
+
+    #[test]
+    fn deep_expression_spills_to_heap_without_repeating_side_effects() {
+        let mut state = State::default();
+        state.set_integer(10, 5).unwrap();
+        let mut env = Env {
+            labels: &[],
+            frame: None,
+            data: None,
+        };
+        let mut scratch = EvalScratch::default();
+        let mut journal = Journal::default();
+        // First increment int[10] (side effect: 5 -> 6), then push 18 literals to exceed the
+        // 16-entry inline stack and spill into evaluate_heap_tail, summing all 19 values.
+        let mut terms = vec![
+            Term::Nested {
+                pc: 0,
+                tag: 0x101,
+                expression: Box::new(Expression {
+                    pc: 0,
+                    end: 2,
+                    kind: 0x200,
+                    terms: vec![Term::Scalar {
+                        pc: 0,
+                        tag: 0x100,
+                        raw: 10,
+                    }],
+                }),
+            },
+            Term::Operator {
+                pc: 2,
+                opcode: 0x173, // ++ -> 6
+            },
+        ];
+        for i in 1..=18u32 {
+            terms.push(Term::Scalar {
+                pc: (i as usize) * 4,
+                tag: 0x100,
+                raw: i,
+            });
+        }
+        for i in 0..18usize {
+            terms.push(Term::Operator {
+                pc: 100 + i * 2,
+                opcode: 0x163, // +
+            });
+        }
+        let expr = Expression {
+            pc: 0,
+            end: 200,
+            kind: 0x200,
+            terms,
+        };
+        let total = state
+            .evaluate_in(&expr, &mut env, &mut scratch, &mut journal)
+            .unwrap();
+        // 6 + (1 + 2 + ... + 18 = 171) = 177, and int[10] incremented exactly once (5 -> 6).
+        assert_eq!(total, 177);
+        assert_eq!(state.integer(10), Some(6));
     }
 }

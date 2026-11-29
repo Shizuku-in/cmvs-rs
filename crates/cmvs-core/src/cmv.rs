@@ -185,6 +185,29 @@ impl CmvIndex {
         reader: &mut (impl Read + Seek + ?Sized),
         frame: u32,
     ) -> Result<crate::raster::RgbaImage, Box<dyn std::error::Error + Send + Sync>> {
+        self.decode_frame_with_threads(reader, frame, crate::image::DecodeThreads::default())
+    }
+
+    /// [`Self::decode_frame`] using `threads` for parallel tile-row decoding.
+    pub(crate) fn decode_frame_with_threads(
+        &self,
+        reader: &mut (impl Read + Seek + ?Sized),
+        frame: u32,
+        threads: crate::image::DecodeThreads,
+    ) -> Result<crate::raster::RgbaImage, Box<dyn std::error::Error + Send + Sync>> {
+        let mut buf = Vec::new();
+        self.decode_frame_into_buf(reader, frame, threads, &mut buf)
+    }
+
+    /// [`Self::decode_frame_with_threads`] reusing `buf` across sequential frames to avoid
+    /// repeated compressed-frame allocations.
+    pub(crate) fn decode_frame_into_buf(
+        &self,
+        reader: &mut (impl Read + Seek + ?Sized),
+        frame: u32,
+        threads: crate::image::DecodeThreads,
+        buf: &mut Vec<u8>,
+    ) -> Result<crate::raster::RgbaImage, Box<dyn std::error::Error + Send + Sync>> {
         let entry = self
             .entries
             .get(frame as usize)
@@ -209,17 +232,16 @@ impl CmvIndex {
             return Err("CMV encoded frame exceeds research limit".into());
         }
         reader.seek(SeekFrom::Start(entry.file_offset(&self.header)))?;
-        let mut data = vec![0; entry.stored_size as usize];
-        reader.read_exact(&mut data)?;
+        buf.resize(entry.stored_size as usize, 0);
+        reader.read_exact(buf)?;
         let image = if self.jbp1 {
-            let frame = crate::jbp1::decode(&data)?;
+            let frame = crate::jbp1::decode_with(buf, threads)?;
             let (width, height) = (u32::from(frame.width), u32::from(frame.height));
-            let pixels = frame.rgba;
-            crate::raster::RgbaImage::new(width, height, pixels)?
+            crate::raster::RgbaImage::new_opaque(width, height, frame.rgba)?
         } else if self.alpha {
-            crate::jbpd::decode_alpha(&data)?
+            crate::jbpd::decode_alpha_with(buf, threads)?
         } else {
-            crate::jbpd::decode(&data)?
+            crate::jbpd::decode_with(buf, threads)?
         };
         if image.width() != self.header.width || image.height() != self.header.height {
             return Err("JBPD dimensions differ from CMV header".into());

@@ -61,6 +61,7 @@ impl MovieHost {
         if clock == Some(MovieAudioClock::Ended) {
             self.player = None;
             self.cmv_reader = None;
+            self.cmv_prefetch = None;
             self.player_modal = false;
             return Ok(());
         }
@@ -73,17 +74,26 @@ impl MovieHost {
             && target < movie.index.header.max_sequence
             && self.decode_frames
         {
-            let decoded = match &mut self.cmv_reader {
-                Some(reader) => movie.index.decode_frame(&mut *reader.0, target)?,
-                None => source.frame(&movie.path, &movie.index, target)?,
-            };
-            Some(decoded.into_frame())
+            if let Some(prefetch) = &mut self.cmv_prefetch {
+                Some(prefetch.take(target)?)
+            } else {
+                let decoded = match &mut self.cmv_reader {
+                    Some(reader) => movie.index.decode_frame_with_threads(
+                        &mut *reader.0,
+                        target,
+                        self.decode_threads,
+                    )?,
+                    None => source.frame(&movie.path, &movie.index, target)?,
+                };
+                Some(decoded.into_frame())
+            }
         } else {
             None
         };
         if target >= movie.index.header.max_sequence {
             self.player = None;
             self.cmv_reader = None;
+            self.cmv_prefetch = None;
             self.player_modal = false;
             return Ok(());
         }
@@ -108,6 +118,7 @@ impl MovieHost {
         }
         self.player = None;
         self.cmv_reader = None;
+        self.cmv_prefetch = None;
         self.player_modal = false;
         Ok(())
     }
@@ -132,9 +143,11 @@ impl MovieHost {
                 };
                 let image = if self.decode_frames {
                     match (&opened, &mut reader) {
-                        (Some((_, index)), Some(r)) => {
-                            Some(index.decode_frame(&mut **r, 0)?.into_frame())
-                        }
+                        (Some((_, index)), Some(r)) => Some(
+                            index
+                                .decode_frame_with_threads(&mut **r, 0, self.decode_threads)?
+                                .into_frame(),
+                        ),
                         (Some((path, index)), None) => {
                             Some(source.frame(path, index, 0)?.into_frame())
                         }
@@ -176,11 +189,27 @@ impl MovieHost {
                     elapsed: 0,
                     image,
                 });
-                self.cmv_reader = if self.player.is_some() {
-                    reader.map(super::CmvReader)
-                } else {
-                    None
-                };
+                self.cmv_prefetch = None;
+                self.cmv_reader = None;
+                if let (Some(movie), Some(r)) = (&self.player, reader) {
+                    if self.decode_frames
+                        && movie.index.header.max_sequence > 1
+                        && let Some(scene_prefetch) = &self.prefetch
+                    {
+                        match super::prefetch::CmvPrefetch::spawn(
+                            scene_prefetch.on_thread_start(),
+                            r,
+                            movie.index.clone(),
+                            self.decode_threads,
+                            1,
+                        ) {
+                            Ok(prefetch) => self.cmv_prefetch = Some(prefetch),
+                            Err(r) => self.cmv_reader = Some(super::CmvReader(r)),
+                        }
+                    } else {
+                        self.cmv_reader = Some(super::CmvReader(r));
+                    }
+                }
                 self.player_modal = modal && self.player.is_some();
                 Ok(flow)
             }
@@ -217,6 +246,7 @@ impl MovieHost {
         if target >= movie.index.header.max_sequence {
             self.player = None;
             self.cmv_reader = None;
+            self.cmv_prefetch = None;
             self.player_modal = false;
         } else {
             movie.frame = target;

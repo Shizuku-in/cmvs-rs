@@ -779,6 +779,11 @@ pub fn decode(data: &[u8]) -> Result<RgbaImage, FormatError> {
     decode_inner(data, None, false, DecodeThreads::default())
 }
 
+/// [`decode`] using `threads` for parallel tile-row IDCT and colour conversion.
+pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<RgbaImage, FormatError> {
+    decode_inner(data, None, false, threads)
+}
+
 /// Decode a self-contained CMV8 `JBPE` frame (0x1400af100) to top-down RGBA with alpha.
 /// After the six colour blocks each MCU carries four alpha blocks laid out like luma and
 /// dequantized with a third table. The DC count is stored after the three tables; the
@@ -786,6 +791,14 @@ pub fn decode(data: &[u8]) -> Result<RgbaImage, FormatError> {
 /// check the signature; only the observed `JBPE` is accepted here.
 pub fn decode_alpha(data: &[u8]) -> Result<RgbaImage, FormatError> {
     decode_inner(data, None, true, DecodeThreads::default())
+}
+
+/// [`decode_alpha`] using `threads` for parallel tile-row IDCT and colour conversion.
+pub(crate) fn decode_alpha_with(
+    data: &[u8],
+    threads: DecodeThreads,
+) -> Result<RgbaImage, FormatError> {
+    decode_inner(data, None, true, threads)
 }
 
 /// 0x1400a3850 writes byte 0 of `0x1400e3b30[4 * v + 512]` for each alpha IDCT sample:
@@ -811,6 +824,97 @@ pub(crate) fn decode_masked_with(
     threads: DecodeThreads,
 ) -> Result<RgbaImage, FormatError> {
     decode_inner(data, Some((mask, static_blocks, base)), false, threads)
+}
+
+/// Decodes CMV9 dynamic MCUs directly into compact dirty rectangular bands over `base`,
+/// avoiding a full-frame `base.pixels().to_vec()` copy on CPU and full-frame GPU upload.
+pub(crate) fn decode_masked_patch(
+    data: &[u8],
+    mask: &[u8],
+    base: &RgbaImage,
+    band_rects: &[[u32; 4]],
+) -> Result<RgbaImage, FormatError> {
+    let mut parsed = parse_jbpd(
+        data,
+        Some(MaskedDecode {
+            mask,
+            static_blocks: false,
+            base_dims: Some((base.width(), base.height())),
+        }),
+        false,
+    )?;
+    let (w, h) = (parsed.w, parsed.h);
+    let mcu_rows = h.div_ceil(16);
+    let mut row_to_band = vec![u16::MAX; mcu_rows];
+    let base_pixels = base.pixels();
+    let mut bands = Vec::with_capacity(band_rects.len());
+    for (idx, &[bx, by, bw, bh]) in band_rects.iter().enumerate() {
+        let (bx_u, by_u, bw_u, bh_u) = (bx as usize, by as usize, bw as usize, bh as usize);
+        let row_bytes = bw_u * 4;
+        let mut pixels = vec![0u8; row_bytes * bh_u];
+        for y in 0..bh_u {
+            let src_off = ((by_u + y) * w + bx_u) * 4;
+            let dst_off = y * row_bytes;
+            pixels[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&base_pixels[src_off..src_off + row_bytes]);
+        }
+        let first_row = by_u / 16;
+        let end_row = (by_u + bh_u).div_ceil(16).min(mcu_rows);
+        for slot in &mut row_to_band[first_row..end_row] {
+            *slot = idx as u16;
+        }
+        bands.push(crate::raster::FramePatchBand {
+            x: bx,
+            y: by,
+            width: bw,
+            height: bh,
+            pixels,
+        });
+    }
+    let mut dc_index = 0;
+    let mut mcu_index = 0;
+    for tile in 0..parsed.count {
+        let ty = tile / parsed.cols * 256;
+        let tx = tile % parsed.cols * 256;
+        let nr = usize::from(parsed.tiles[tile * 2]);
+        let nc = usize::from(parsed.tiles[tile * 2 + 1]);
+        if nr != (h - ty).min(256).div_ceil(16) || nc != (w - tx).min(256).div_ceil(16) {
+            return Err(FormatError("JBPD tile extent differs from grid"));
+        }
+        for by in 0..nr {
+            let y0 = ty + by * 16;
+            let my = y0 / 16;
+            for bx in 0..nc {
+                let is_static = (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) != 0;
+                mcu_index += 1;
+                if is_static {
+                    continue;
+                }
+                let mut samples = [[0i16; 64]; 10];
+                for (n, block) in samples[..parsed.per_mcu].iter_mut().enumerate() {
+                    let q = &parsed.quant[if n < 4 { 0..64 } else { 64..128 }];
+                    block[0] = parsed.values[dc_index].wrapping_mul(i16::from(q[0]));
+                    dc_index += 1;
+                    let (row_mask, dc_only) =
+                        decode_ac_block(&mut parsed.ac, &parsed.ac_table, q, block)?;
+                    idct(block, row_mask, dc_only);
+                }
+                parsed.ac.check()?;
+                let band_idx = usize::from(row_to_band[my]);
+                let band = &mut bands[band_idx];
+                let x0 = tx + bx * 16;
+                render_mcu_into(
+                    &samples,
+                    [x0 - band.x as usize, y0 - band.y as usize],
+                    0,
+                    [band.width as usize, band.height as usize],
+                    false,
+                    &mut band.pixels,
+                )?;
+            }
+        }
+    }
+    RgbaImage::new_patched_opaque(base.clone(), bands)
 }
 
 #[inline(always)]
@@ -1183,25 +1287,198 @@ fn decode_inner(
         return build_image(pixels);
     }
 
-    // Pipelined parallel path: stream each 256px tile row directly into its disjoint slice
-    // of the final pixel buffer, overlapping Phase 1 and Phase 2 with zero band copies.
+    // Pipelined parallel path: borrow a reusable zero-initialized thread-local MCU buffer
+    // (avoiding per-frame 2.5–10 MiB alloc + memset across CMV6 video frames), stream each
+    // 256px tile row directly into its disjoint RGBA slice, and zero each MCU in parallel on
+    // workers right after rendering while it is still hot in L1 cache.
+    const MAX_CACHED_JBPD_MCUS: usize = 8_192;
+    std::thread_local! {
+        static JBPD_MCU_BUF: std::cell::RefCell<Vec<JbpdMcu>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let mut pixels = base_img.map_or_else(|| vec![0u8; w * h * 4], |base| base.pixels().to_vec());
     let mut band_errors: Vec<Result<(), FormatError>> = vec![Ok(()); parsed.rows];
-    let phase1 = threads.scope(|scope| {
-        stream_tile_rows_in_scope(
-            scope,
-            &mut parsed,
-            masked.map(|(mask, set, _)| (mask, set)),
-            alpha,
-            &mut pixels,
-            &mut band_errors,
-        )
-    });
+    let present_mcus = parsed.present_mcus;
+    let mut run_parallel = |mcu_buf: &mut [JbpdMcu]| -> Result<(), FormatError> {
+        threads.scope(|scope| {
+            stream_tile_rows_in_scope_buffered(
+                scope,
+                &mut parsed,
+                masked.map(|(mask, set, _)| (mask, set)),
+                alpha,
+                &mut pixels,
+                &mut band_errors,
+                mcu_buf,
+            )
+        })
+    };
+    let phase1 = if present_mcus <= MAX_CACHED_JBPD_MCUS {
+        JBPD_MCU_BUF.with(|cell| {
+            if let Ok(mut cached) = cell.try_borrow_mut() {
+                struct PanicClear<'a>(&'a mut Vec<JbpdMcu>);
+                impl Drop for PanicClear<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.clear();
+                        }
+                    }
+                }
+                let guard = PanicClear(&mut cached);
+                if guard.0.len() < present_mcus {
+                    guard.0.resize(present_mcus, JbpdMcu::default());
+                }
+                run_parallel(&mut guard.0[..present_mcus])
+            } else {
+                let mut local = vec![JbpdMcu::default(); present_mcus];
+                run_parallel(&mut local)
+            }
+        })
+    } else {
+        let mut local = vec![JbpdMcu::default(); present_mcus];
+        run_parallel(&mut local)
+    };
     phase1?;
     for err in band_errors {
         err?;
     }
     build_image(pixels)
+}
+
+fn stream_tile_rows_in_scope_buffered<'scope, 'env: 'scope>(
+    scope: &crate::image::DecodeScope<'scope, 'env>,
+    parsed: &mut ParsedJbpd<'_>,
+    masked: Option<(&[u8], bool)>,
+    alpha: bool,
+    pixels: &'env mut [u8],
+    band_errors: &'env mut [Result<(), FormatError>],
+    mcu_buf: &'env mut [JbpdMcu],
+) -> Result<(), FormatError> {
+    let ParsedJbpd {
+        w,
+        h,
+        rows,
+        cols,
+        per_mcu,
+        tiles,
+        quant,
+        ref ac_table,
+        ref values,
+        ref mut ac,
+        ..
+    } = *parsed;
+    let present = |index: usize| {
+        masked.is_none_or(|(mask, set)| ((mask[index / 8] & (128 >> (index % 8))) != 0) == set)
+    };
+    let mut remaining_pixels = pixels;
+    let mut remaining_mcus = mcu_buf;
+    let mut dc_index = 0;
+    let mut mcu_index = 0;
+    for (tile_row, band_err) in band_errors.iter_mut().take(rows).enumerate() {
+        let y_start = tile_row * 256;
+        let y_end = (y_start + 256).min(h);
+        let band_bytes = (y_end - y_start) * w * 4;
+        let (band_dst, rest) = remaining_pixels.split_at_mut(band_bytes);
+        remaining_pixels = rest;
+        let mut scan_mcu = mcu_index;
+        let mut row_present = 0usize;
+        for tile_col in 0..cols {
+            let tile = tile_row * cols + tile_col;
+            let tx = tile_col * 256;
+            let nr = usize::from(tiles[tile * 2]);
+            let nc = usize::from(tiles[tile * 2 + 1]);
+            if nr != (h - y_start).min(256).div_ceil(16) || nc != (w - tx).min(256).div_ceil(16) {
+                return Err(FormatError("JBPD tile extent differs from grid"));
+            }
+            for _ in 0..nr * nc {
+                if present(scan_mcu) {
+                    row_present += 1;
+                }
+                scan_mcu += 1;
+            }
+        }
+        if row_present == 0 {
+            mcu_index = scan_mcu;
+            continue;
+        }
+        let (mcu_list, rest_mcus) = remaining_mcus.split_at_mut(row_present);
+        remaining_mcus = rest_mcus;
+        let mut slot = 0usize;
+        for tile_col in 0..cols {
+            let tile = tile_row * cols + tile_col;
+            let tx = tile_col * 256;
+            let nr = usize::from(tiles[tile * 2]);
+            let nc = usize::from(tiles[tile * 2 + 1]);
+            for by in 0..nr {
+                let y0 = y_start + by * 16;
+                for bx in 0..nc {
+                    let draw = present(mcu_index);
+                    mcu_index += 1;
+                    if !draw {
+                        continue;
+                    }
+                    let mcu = &mut mcu_list[slot];
+                    slot += 1;
+                    mcu.x0 = (tx + bx * 16) as u16;
+                    mcu.y0 = y0 as u16;
+                    let mut dc_only_bits = 0u16;
+                    for (n, block) in mcu.samples[..per_mcu].iter_mut().enumerate() {
+                        let q = &quant[match n {
+                            0..4 => 0..64,
+                            4 | 5 => 64..128,
+                            _ => 128..192,
+                        }];
+                        block[0] = values[dc_index].wrapping_mul(i16::from(q[0]));
+                        dc_index += 1;
+                        let (row_mask, dc_only) = match decode_ac_block(ac, ac_table, q, block) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                for dirty in &mut mcu_list[..slot] {
+                                    dirty.samples[..per_mcu].fill([0i16; 64]);
+                                }
+                                return Err(err);
+                            }
+                        };
+                        mcu.row_masks[n] = row_mask;
+                        if dc_only {
+                            dc_only_bits |= 1 << n;
+                        }
+                    }
+                    if let Err(err) = ac.check() {
+                        for dirty in &mut mcu_list[..slot] {
+                            dirty.samples[..per_mcu].fill([0i16; 64]);
+                        }
+                        return Err(err);
+                    }
+                    mcu.dc_only = dc_only_bits;
+                }
+            }
+        }
+        scope.spawn(move |_| {
+            let mut failed = None;
+            for mcu in mcu_list.iter_mut() {
+                if failed.is_none() {
+                    for (n, block) in mcu.samples[..per_mcu].iter_mut().enumerate() {
+                        idct(block, mcu.row_masks[n], mcu.dc_only & (1 << n) != 0);
+                    }
+                    if let Err(err) = render_mcu_into(
+                        &mcu.samples,
+                        [usize::from(mcu.x0), usize::from(mcu.y0)],
+                        y_start,
+                        [w, h],
+                        alpha,
+                        band_dst,
+                    ) {
+                        failed = Some(err);
+                    }
+                }
+                mcu.samples[..per_mcu].fill([0i16; 64]);
+            }
+            if let Some(err) = failed {
+                *band_err = Err(err);
+            }
+        });
+    }
+    Ok(())
 }
 
 fn stream_tile_rows_in_scope<'scope, 'env: 'scope>(

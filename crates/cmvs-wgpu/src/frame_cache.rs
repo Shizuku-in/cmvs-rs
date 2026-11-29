@@ -21,7 +21,7 @@ pub(super) enum FrameKey {
 
 pub(super) struct PreparedScene {
     pub draws: u128,
-    pub has_cvns: bool,
+    pub cvns_count: usize,
     pub mask_count: usize,
 }
 
@@ -37,13 +37,13 @@ pub(super) fn prepare_and_fingerprint(
     prepared.reserve(commands.len());
     bytes.clear();
     bytes.reserve(commands.len().saturating_mul(144));
-    let mut has_cvns = false;
+    let mut cvns_count = 0usize;
     let mut mask_count = 0usize;
     let mut param_buf = [0u8; COMPACT_FLOATS * 4];
     for command in commands {
         let draw = shader_draw_compact(command, size);
         if draw.flags() & shader_flags::CVNS != 0 {
-            has_cvns = true;
+            cvns_count += 1;
         }
         bytes.push(draw.blend as u8);
         let used = draw.used_params();
@@ -80,7 +80,7 @@ pub(super) fn prepare_and_fingerprint(
     }
     PreparedScene {
         draws: content_hash(bytes),
-        has_cvns,
+        cvns_count,
         mask_count,
     }
 }

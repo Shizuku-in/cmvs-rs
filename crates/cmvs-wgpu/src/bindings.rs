@@ -9,7 +9,38 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub(super) const COMPACT_PARAM_BYTES: u64 = (COMPACT_FLOATS * 4) as u64;
 pub(super) const MASK_LUT_BYTES: u64 = (MASK_FLOATS * 4) as u64;
+/// Per-instance vertex payload: `src_rect(4) + corners0(4) + corners1(4) + color_flags(4) + alpha_filter(2)` = 18 floats = 72 bytes.
+pub(super) const INSTANCE_FLOATS: usize = 18;
+pub(super) const INSTANCE_BYTES: u64 = (INSTANCE_FLOATS * 4) as u64;
 const MAX_CACHED_GROUPS: usize = 1024;
+
+pub(super) const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 16,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 32,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 48,
+        shader_location: 3,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x2,
+        offset: 64,
+        shader_location: 4,
+    },
+];
 
 /// Lightweight non-cryptographic hasher for internal integer/ID texture & bind-group keys.
 #[derive(Default)]
@@ -94,6 +125,8 @@ pub(super) struct DrawBindings {
     mask_buffer: wgpu::Buffer,
     mask_stride: u64,
     mask_data: Vec<u8>,
+    instance_buffer: wgpu::Buffer,
+    instance_data: Vec<u8>,
     white_id: u64,
     samplers: [wgpu::Sampler; 2],
     groups: Vec<Group>,
@@ -113,6 +146,8 @@ impl DrawBindings {
             mask_buffer: Self::buffer(device, "scene mask coverage", mask_stride),
             mask_stride,
             mask_data: Vec::new(),
+            instance_buffer: Self::vertex_buffer(device, INSTANCE_BYTES),
+            instance_data: Vec::new(),
             white_id,
             samplers: [wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat].map(|address| {
                 device.create_sampler(&wgpu::SamplerDescriptor {
@@ -139,25 +174,41 @@ impl DrawBindings {
         })
     }
 
+    fn vertex_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scene instances"),
+            size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
-        count: usize,
+        instance_count: usize,
+        uniform_count: usize,
         mask_count: usize,
     ) -> Result<()> {
-        let size = (count as u64)
+        let size = (uniform_count as u64)
             .checked_mul(self.stride)
             .ok_or("scene parameters exceed buffer limits")?;
         let mask_size = (mask_count as u64)
             .checked_mul(self.mask_stride)
             .ok_or("scene mask parameters exceed buffer limits")?;
+        let inst_size = (instance_count as u64)
+            .checked_mul(INSTANCE_BYTES)
+            .ok_or("scene instances exceed buffer limits")?;
         // Dynamic offsets are u32 even on devices with larger buffer limits.
         let limit = device.limits().max_buffer_size.min(u64::from(u32::MAX)) & !3;
         if size > limit {
-            return Err(format!("scene parameters exceed buffer limits: {count} draws, stride {}, requested {size} bytes, limit {limit}", self.stride).into());
+            return Err(format!("scene parameters exceed buffer limits: {uniform_count} slots, stride {}, requested {size} bytes, limit {limit}", self.stride).into());
         }
         if mask_size > limit {
             return Err(format!("scene mask parameters exceed buffer limits: {mask_count} masks, stride {}, requested {mask_size} bytes, limit {limit}", self.mask_stride).into());
+        }
+        if inst_size > limit {
+            return Err(format!("scene instances exceed buffer limits: {instance_count} draws, stride {INSTANCE_BYTES}, requested {inst_size} bytes, limit {limit}").into());
         }
         let mut reallocated = false;
         if size > self.buffer.size() {
@@ -179,8 +230,13 @@ impl DrawBindings {
         if reallocated {
             self.clear(); // Bindings refer to the previous uniform buffers.
         }
+        if inst_size > self.instance_buffer.size() {
+            self.instance_buffer =
+                Self::vertex_buffer(device, inst_size.next_power_of_two().min(limit));
+        }
         self.data.resize(size as usize, 0);
         self.mask_data.resize(mask_size as usize, 0);
+        self.instance_data.resize(inst_size as usize, 0);
         self.use_clock = self.use_clock.wrapping_add(1);
         Ok(())
     }
@@ -193,6 +249,28 @@ impl DrawBindings {
             *bytes = value.to_le_bytes();
         }
         offset as u32
+    }
+
+    #[inline]
+    pub fn write_instance(&mut self, index: usize, params: &[f32; COMPACT_FLOATS]) {
+        let offset = index * INSTANCE_BYTES as usize;
+        let dst = &mut self.instance_data[offset..offset + INSTANCE_BYTES as usize];
+        let packed: [f32; INSTANCE_FLOATS] = [
+            params[4], params[5], params[6], params[7], // src_rect
+            params[8], params[9], params[10], params[11], // corners0
+            params[12], params[13], params[14], params[15], // corners1
+            params[16], params[17], params[18], params[19], // color_flags
+            params[2], params[3], // alpha_filter
+        ];
+        for (bytes, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&packed) {
+            *bytes = value.to_le_bytes();
+        }
+    }
+
+    #[inline(always)]
+    pub fn instance_buffer_slice(&self) -> wgpu::BufferSlice<'_> {
+        self.instance_buffer
+            .slice(0..self.instance_data.len() as u64)
     }
 
     pub fn write_mask(&mut self, mask_index: usize, mask: &MaskTransition) -> u32 {
@@ -280,6 +358,9 @@ impl DrawBindings {
         if !self.mask_data.is_empty() {
             queue.write_buffer(&self.mask_buffer, 0, &self.mask_data);
         }
+        if !self.instance_data.is_empty() {
+            queue.write_buffer(&self.instance_buffer, 0, &self.instance_data);
+        }
     }
 
     /// Drops any bind group referencing an evicted, cleared, or transient uncached texture
@@ -342,14 +423,14 @@ mod tests {
             gpu.compose([8, 1], [0, 0, 0, 255], &layers).unwrap()
         };
         let first = render(&mut gpu, 1, 10);
-        let first_buffer = gpu.bindings.buffer.clone();
+        let first_instance_buffer = gpu.bindings.instance_buffer.clone();
         let grown = render(&mut gpu, 5, 20);
-        assert_ne!(gpu.bindings.buffer, first_buffer);
+        assert_ne!(gpu.bindings.instance_buffer, first_instance_buffer);
         assert_eq!(gpu.bindings.groups.len(), 1);
-        let buffer = gpu.bindings.buffer.clone();
+        let instance_buffer = gpu.bindings.instance_buffer.clone();
         let solid_group = gpu.bindings.groups[0].binding.clone();
         let reused = render(&mut gpu, 5, 30);
-        assert_eq!(gpu.bindings.buffer, buffer);
+        assert_eq!(gpu.bindings.instance_buffer, instance_buffer);
         assert_eq!(gpu.bindings.groups[0].binding, solid_group);
         let smaller = render(&mut gpu, 3, 50);
 
