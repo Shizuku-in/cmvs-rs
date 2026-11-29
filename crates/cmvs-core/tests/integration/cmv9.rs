@@ -49,6 +49,10 @@ fn malformed_container_and_mask_fields_are_rejected() {
             .decode_frame(&bad, 0)
             .is_err()
     );
+    let index = Cmv9Index::parse(&good).unwrap();
+    let mut swapped = good.clone();
+    swapped[92] = 0x40; // Same number of dynamic blocks, different positions.
+    assert!(index.decode_frame(&swapped, 0).is_err());
     for n in 0..good.len() {
         assert!(Cmv9Index::parse(&good[..n]).is_err(), "prefix {n}");
     }

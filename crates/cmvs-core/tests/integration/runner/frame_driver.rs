@@ -321,10 +321,28 @@ fn runtime_error_exposes_structured_variants_and_sources() {
         }
     }
     let mut backend = FailingDevice;
-    for _ in 0..4 {
-        assert_eq!(run.tick(&mut backend).unwrap(), RuntimeEvent::Progress);
-    }
-    let err = run.tick(&mut backend).unwrap_err();
+    assert_eq!(run.tick(&mut backend).unwrap(), RuntimeEvent::Progress);
+    // A batch stops after allocating the object, before the next host command.
+    let (used, event) = run.tick_batch(64, &mut backend);
+    assert_eq!(event.unwrap(), RuntimeEvent::Progress);
+    assert_eq!(used, 1);
+    let mut driver = FrameDriver::default();
+    let mut budget = FrameBudget::steps(4);
+    // Two pushes and a failing capture leave exactly one attempt for the retry.
+    let err = driver
+        .run_slice_backend(&mut run, &mut budget, &mut backend)
+        .unwrap_err();
+    assert!(
+        driver
+            .run_slice_backend(&mut run, &mut budget, &mut backend)
+            .is_err()
+    );
+    assert_eq!(
+        driver
+            .run_slice_backend(&mut run, &mut budget, &mut backend)
+            .unwrap(),
+        FrameOutcome::BudgetExhausted
+    );
     assert!(err.as_dispatch().is_some());
     assert_eq!(err.as_io().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
 }

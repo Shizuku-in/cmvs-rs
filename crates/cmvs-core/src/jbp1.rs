@@ -943,6 +943,7 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
     dc.check()?;
 
     let (stored_width, stored_height) = (usize::from(width), usize::from(height));
+    let threads = threads.bounded(rows);
     let num_bands = if threads.extra > 0 && columns * rows >= 256 && rows >= 4 {
         ((threads.extra + 1) * 2).min(rows)
     } else {
@@ -979,6 +980,8 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
     // workers right after rendering while it is still hot in L1 cache.
     const MAX_CACHED_JBP1_MCUS: usize = 16_384;
     std::thread_local! {
+        // Android expands thread_local! via the fallback TLS initializer.
+        #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
         static JBP1_MCU_BUF: std::cell::RefCell<Vec<Jbp1Mcu>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }

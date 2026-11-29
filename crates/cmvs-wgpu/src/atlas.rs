@@ -214,7 +214,7 @@ impl SpriteAtlas {
         sampling: Sampling,
     ) -> bool {
         let flags = params[19] as u32;
-        if flags & (shader_flags::CVNS | shader_flags::WRAP) != 0 {
+        if flags & (shader_flags::CVNS | shader_flags::WRAP | shader_flags::MASK) != 0 {
             return false;
         }
         if image.frame_id().is_some() {
@@ -286,7 +286,7 @@ mod tests {
                 for x in 0..24u8 {
                     let edge = x == 0 || y == 0 || x == 23 || y == 23;
                     let a = if edge {
-                        0
+                        255
                     } else {
                         (x.wrapping_mul(11) ^ y.wrapping_mul(17) ^ idx.wrapping_mul(31)) | 64
                     };
@@ -352,30 +352,53 @@ mod tests {
         assert_eq!(gpu.uploaded_bytes, uploaded_before);
 
         // Scaled projected draws (linear sampling) exercise the 1-pixel clamp-to-edge border.
-        let scaled: Vec<Layer<'_>> = objects
-            .iter()
-            .take(4)
-            .enumerate()
-            .map(|(i, obj)| Layer::Projected {
-                image: obj.image.as_ref().unwrap(),
-                rect: [0, 0, 24, 24],
-                quad: [(i * 40) as f32, 0.0, (i * 40 + 36) as f32, 36.0],
-                alpha: 255,
-                blend: Blend::Alpha,
-            })
-            .collect();
+        fn scaled(objects: &[SceneObject]) -> Vec<Layer<'_>> {
+            objects
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, obj)| Layer::Projected {
+                    image: obj.image.as_ref().unwrap(),
+                    rect: [0, 0, 24, 24],
+                    quad: [(i * 40) as f32, 0.0, (i * 40 + 36) as f32, 36.0],
+                    alpha: 255,
+                    blend: Blend::Alpha,
+                })
+                .collect()
+        }
         let scaled_gpu = gpu
-            .compose([160, 40], [0, 0, 0, 255], &scaled)
+            .compose([160, 40], [0, 0, 0, 255], &scaled(&objects))
             .unwrap()
             .read()
             .unwrap();
-        assert!(scaled_gpu.pixels().iter().any(|&b| b != 0));
+        let mut standalone = objects[..4].to_vec();
+        for obj in &mut standalone {
+            let image = obj.image.as_mut().unwrap();
+            image.pixels = image.pixels.clone().into_frame(); // Frame textures bypass the atlas.
+        }
+        let expected = gpu
+            .compose([160, 40], [0, 0, 0, 255], &scaled(&standalone))
+            .unwrap()
+            .read()
+            .unwrap();
+        assert_eq!(&expected.pixels()[..4], &[0, 20, 255, 255]);
+        for (i, (&actual, &reference)) in scaled_gpu
+            .pixels()
+            .iter()
+            .zip(expected.pixels())
+            .enumerate()
+        {
+            assert!(
+                actual.abs_diff(reference) <= 2,
+                "scaled atlas byte {i}: {actual} vs {reference}"
+            );
+        }
 
         // 2x + AA routes translucent small sprites into the premultiplied atlas pool cleanly.
         gpu.set_render_scale(RenderScale::X2);
         gpu.set_anti_aliasing(true);
         let aa_gpu = gpu
-            .compose([160, 40], [0, 0, 0, 255], &scaled)
+            .compose([160, 40], [0, 0, 0, 255], &scaled(&objects))
             .unwrap()
             .read()
             .unwrap();

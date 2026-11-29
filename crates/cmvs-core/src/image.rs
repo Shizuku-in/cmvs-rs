@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     error::Error,
     fmt,
     path::Path,
@@ -26,7 +26,7 @@ pub const MAX_REFERENCE_DEPTH: usize = 16;
 /// Total encoded and decoded bytes allowed in one reference chain.
 pub const MAX_REFERENCE_BYTES: usize = crate::MAX_PAYLOAD * 2;
 /// Threads an image decode may use besides the calling one, for formats with
-/// independently coded parts. They live only for the decode. The default uses none.
+/// independently coded parts. Native workers are reused across decodes. The default uses none.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecodeThreads {
     pub extra: usize,
@@ -49,6 +49,13 @@ impl DecodeThreads {
         }
     }
 
+    pub(crate) fn bounded(self, useful_workers: usize) -> Self {
+        Self {
+            extra: self.extra.min(useful_workers).min(3),
+            ..self
+        }
+    }
+
     /// `run` over `tasks`, results in task order, using the persistent decode worker pool
     /// without cloning borrowed inputs or spawning per-decode OS threads.
     pub(crate) fn map<T: Sync, R: Send>(self, tasks: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -57,7 +64,7 @@ impl DecodeThreads {
         }
         let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(tasks.len()).collect();
         let run = &run;
-        self.scope(|s| {
+        self.bounded(tasks.len() - 1).scope(|s| {
             let (first_task, rest_tasks) = tasks.split_first().expect("non-empty");
             let (first_slot, rest_slots) = slots.split_first_mut().expect("non-empty");
             for (task, slot) in rest_tasks.iter().zip(rest_slots.iter_mut()) {
@@ -172,11 +179,13 @@ struct EntryAlias {
 #[derive(Default)]
 struct DecodedCache {
     entries: VecDeque<(u128, DecodedImage)>,
-    aliases: HashMap<ArchiveEntryKey, EntryAlias>,
+    aliases: BTreeMap<ArchiveEntryKey, EntryAlias>,
     bytes: usize,
     limit: usize,
 }
 impl DecodedCache {
+    const MAX_ALIASES: usize = 1024;
+
     fn get(&mut self, identity: u128) -> Option<DecodedImage> {
         let at = self.entries.iter().position(|(id, _)| *id == identity)?;
         let entry = self.entries.remove(at).expect("found above");
@@ -211,10 +220,9 @@ impl DecodedCache {
         if self.limit == 0 || !self.entries.iter().any(|(id, _)| *id == identity) {
             return;
         }
-        // Periodically prune stale aliases so metadata stays bounded.
-        if self.aliases.len() > self.entries.len().saturating_mul(4).max(256) {
-            self.aliases
-                .retain(|_, alias| self.entries.iter().any(|(id, _)| *id == alias.identity));
+        // Discard keys from older archive registrations first.
+        if self.aliases.len() == Self::MAX_ALIASES && !self.aliases.contains_key(&entry) {
+            self.aliases.pop_first();
         }
         self.aliases.insert(entry, EntryAlias { identity, refs });
     }
@@ -331,20 +339,18 @@ impl ImageSource for Registered<'_> {
         else {
             return Ok(EntryLookup::Miss(entry_key));
         };
-        for (ref_name, expected_key) in &refs {
-            let matches = match self.cache.entry_origin(ref_name)? {
-                // Reference would be served from the 0x203f raw cache; hit only when the
-                // cached bytes came from the exact same immutable archive entry.
-                Some(cached_origin) => cached_origin == Some(*expected_key),
-                // Reference is absent from the raw cache; verify current archive resolution.
-                None => self.inner.locate(ref_name)? == Some(*expected_key),
-            };
-            if !matches {
-                self.decoded.aliases.remove(&entry_key);
+        // A missing reference must take the ordinary recursive path to refill the raw cache.
+        for (name, key) in &refs {
+            if self.cache.entry_origin(name)? != Some(Some(*key)) {
                 return Ok(EntryLookup::Miss(entry_key));
             }
         }
         if let Some(image) = self.decoded.get(identity) {
+            // References are recorded on decode completion, deepest first. Raw-cache hits
+            // move to the front when each read begins, in the opposite order.
+            for (name, _) in refs.iter().rev() {
+                self.cache.touch(&crate::cpz::lookup_key(name)?);
+            }
             Ok(EntryLookup::Hit {
                 image,
                 identity,
@@ -1086,7 +1092,18 @@ mod decoded_cache_tests {
         };
         decoded.insert(0x2222, &small);
         decoded.insert_alias(key_a, 0x2222, Vec::new());
-        assert_eq!(decoded.aliases.len(), 1);
+        for archive_id in 2..=DecodedCache::MAX_ALIASES as u64 + 1 {
+            decoded.insert_alias(
+                ArchiveEntryKey {
+                    archive_id,
+                    ..key_a
+                },
+                0x2222,
+                Vec::new(),
+            );
+        }
+        assert_eq!(decoded.aliases.len(), DecodedCache::MAX_ALIASES);
+        assert!(!decoded.aliases.contains_key(&key_a));
 
         // Verify Cache provenance distinguishes archive-backed vs loose-file raw cache entries.
         struct LocatedSource {

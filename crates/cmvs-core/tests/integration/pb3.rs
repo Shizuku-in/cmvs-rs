@@ -344,9 +344,8 @@ fn planes_decoded_on_extra_threads_give_the_same_image_and_the_same_error() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static STARTED: AtomicUsize = AtomicUsize::new(0);
     let threads = DecodeThreads {
-        extra: 3,
-        on_start: Some(|index| {
-            assert!(index < 3);
+        extra: 12,
+        on_start: Some(|_| {
             STARTED.fetch_add(1, Ordering::Relaxed);
         }),
     };
@@ -371,7 +370,7 @@ fn planes_decoded_on_extra_threads_give_the_same_image_and_the_same_error() {
         assert_eq!([single.width(), single.height()], [300, 250]);
         assert_eq!(pb3::decode_with(file, threads).unwrap(), single);
     }
-    assert!(STARTED.load(Ordering::Relaxed) > 0);
+    assert!((1..=3).contains(&STARTED.load(Ordering::Relaxed)));
     // The delta planes accumulate, blue first in the file and third in RGBA.
     let (image, blue) = (pb3::decode(&deltas).unwrap(), literal(5));
     assert_eq!(image.pixels()[2], blue[0]);

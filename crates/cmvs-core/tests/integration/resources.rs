@@ -101,6 +101,19 @@ fn keyed_archives_reopen_when_only_the_parameters_change() {
     let paths = BTreeMap::from([((0x2011, 0), b"a\\same.bin".to_vec())]);
     let mut archives = ResourceArchives::new(&root.0).unwrap();
     archives.configure_parameters(&BTreeMap::from([((0x2011, 0), keys)]));
+    let key = archives
+        .with_paths(&paths, ResourceKind::Image)
+        .locate(name)
+        .unwrap()
+        .unwrap();
+    let mut other = ResourceArchives::new(&root.0).unwrap();
+    other.configure_parameters(&BTreeMap::from([((0x2011, 0), keys)]));
+    let other_key = other
+        .with_paths(&paths, ResourceKind::Image)
+        .locate(name)
+        .unwrap()
+        .unwrap();
+    assert_ne!(key, other_key);
     assert_eq!(
         archives
             .with_paths(&paths, ResourceKind::Image)

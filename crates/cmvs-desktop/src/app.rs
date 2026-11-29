@@ -778,7 +778,7 @@ impl ApplicationHandler for App {
                         masked_cursor: &self.masked_cursor,
                     };
                     let had_fade = startup.scene().fade().current().is_some();
-                    let outcome = startup.tick_batch(max_steps, &mut backend);
+                    let (used, outcome) = startup.tick_batch(max_steps, &mut backend);
                     for command in startup.take_unreviewed_notices() {
                         println!(
                             "# UNREVIEWED system command 0x{:04x} allowed with {} (default policy, first use)",
@@ -792,14 +792,14 @@ impl ApplicationHandler for App {
                     if !had_fade && let Some(fade) = startup.scene().fade().current() {
                         println!("# fade started {fade:?}");
                     }
-                    if let Ok((used, RuntimeEvent::MainEnteredWithoutSnapshot)) = outcome {
+                    if let Ok(RuntimeEvent::MainEnteredWithoutSnapshot) = outcome {
                         println!(
                             "# main entered at step {}; snapshot NOT built, saving unavailable",
                             startup.steps()
                         );
-                        return Ok((used, RuntimeEvent::Progress));
+                        return (used, Ok(RuntimeEvent::Progress));
                     }
-                    outcome
+                    (used, outcome)
                 },
             );
             match outcome {

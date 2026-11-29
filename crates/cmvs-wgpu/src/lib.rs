@@ -486,6 +486,23 @@ struct Cached {
     bytes: usize,
     used: u64,
 }
+fn patch_row_pitch(width: u32) -> u32 {
+    (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn patch_fits_staging(
+    patch: &cmvs_core::render::raster::FramePatch,
+    staged: usize,
+    limit: u64,
+) -> bool {
+    let padded_bytes: u64 = patch
+        .bands
+        .iter()
+        .map(|b| u64::from(patch_row_pitch(b.width)) * u64::from(b.height))
+        .sum();
+    staged as u64 + padded_bytes <= limit.min(usize::MAX as u64)
+}
+
 struct PatchCopy {
     staging_offset: u64,
     bytes_per_row: u32,
@@ -495,8 +512,9 @@ struct PatchCopy {
     height: u32,
 }
 struct PendingFramePatch {
+    id: (u64, bool),
     base: Shared<Texture>,
-    dst: Shared<Texture>,
+    frame: Cached,
     copies: Vec<PatchCopy>,
 }
 struct DrawRun {
@@ -798,13 +816,13 @@ impl Renderer {
         Ok(())
     }
     fn texture(&mut self, image: &RgbaImage, sampling: Sampling) -> Result<Shared<Texture>> {
-        self.texture_inner(image, sampling, false)
+        self.texture_inner(image, sampling, None)
     }
     fn texture_inner(
         &mut self,
         image: &RgbaImage,
         sampling: Sampling,
-        defer_patch: bool,
+        staging_limit: Option<u64>,
     ) -> Result<Shared<Texture>> {
         let [w, h] = [image.width(), image.height()];
         if w > self.device.limits().max_texture_dimension_2d
@@ -814,7 +832,7 @@ impl Renderer {
         }
         let key = image.cache_key();
         if let CacheKey::Frame(id) = key {
-            return self.frame_texture((id, sampling.premultiplied), image, defer_patch);
+            return self.frame_texture((id, sampling.premultiplied), image, staging_limit);
         }
         let key = (key, sampling);
         self.clock += 1;
@@ -853,22 +871,23 @@ impl Renderer {
         &mut self,
         id: (u64, bool),
         image: &RgbaImage,
-        defer_patch: bool,
+        staging_limit: Option<u64>,
     ) -> Result<Shared<Texture>> {
         self.clock += 1;
         if let Some(cached) = self.frames.get_mut(&id) {
             cached.used = self.clock;
             return Ok(Shared::clone(&cached.target));
         }
-        let base_tex = if defer_patch
+        let base_tex = if let Some(limit) = staging_limit
             && !id.1
             && let Some(patch) = image.frame_patch()
+            && patch_fits_staging(patch, self.patch_staging_bytes.len(), limit)
         {
-            Some(self.texture_inner(&patch.base, Sampling::default(), false)?)
+            Some(self.texture(&patch.base, Sampling::default())?)
         } else {
             None
         };
-        while self.frames.len() >= FRAME_TEXTURES {
+        while self.frames.len() + self.pending_patches.len() >= FRAME_TEXTURES {
             let Some(oldest) = self
                 .frames
                 .iter()
@@ -884,19 +903,17 @@ impl Renderer {
             .movie_textures
             .acquire(&self.device, [image.width(), image.height()]);
         let frame_bytes = (image.width() as usize) * (image.height() as usize) * 4;
+        let frame = Cached {
+            target: Shared::clone(&texture),
+            bytes: frame_bytes,
+            used: self.clock,
+        };
         if let (Some(base_tex), Some(patch)) = (base_tex, image.frame_patch()) {
             let mut copies = Vec::with_capacity(patch.bands.len());
-            let mut uploaded = 0u64;
             for band in &patch.bands {
-                let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-                let rem = self.patch_staging_bytes.len() % align;
-                if rem != 0 {
-                    self.patch_staging_bytes
-                        .resize(self.patch_staging_bytes.len() + (align - rem), 0);
-                }
                 let staging_offset = self.patch_staging_bytes.len() as u64;
                 let row_bytes = band.width as usize * 4;
-                let padded_row = row_bytes.div_ceil(align) * align;
+                let padded_row = patch_row_pitch(band.width) as usize;
                 let start = self.patch_staging_bytes.len();
                 let band_staged = padded_row * band.height as usize;
                 self.patch_staging_bytes.resize(start + band_staged, 0);
@@ -911,7 +928,6 @@ impl Renderer {
                             .copy_from_slice(&band.pixels[src..src + row_bytes]);
                     }
                 }
-                uploaded += band.pixels.len() as u64;
                 copies.push(PatchCopy {
                     staging_offset,
                     bytes_per_row: padded_row as u32,
@@ -921,23 +937,16 @@ impl Renderer {
                     height: band.height,
                 });
             }
-            self.uploaded_bytes += uploaded;
             self.pending_patches.push(PendingFramePatch {
+                id,
                 base: base_tex,
-                dst: Shared::clone(&texture),
+                frame,
                 copies,
             });
         } else {
             self.write_image(&texture, image, id.1);
+            self.frames.insert(id, frame);
         }
-        self.frames.insert(
-            id,
-            Cached {
-                target: Shared::clone(&texture),
-                bytes: frame_bytes,
-                used: self.clock,
-            },
-        );
         Ok(texture)
     }
     fn upload(&mut self, image: &RgbaImage, sampling: Sampling) -> Shared<Texture> {
@@ -1304,6 +1313,7 @@ impl Renderer {
         self.pending_patches.clear();
         self.patch_staging_bytes.clear();
         let mut upload_err = None;
+        let staging_limit = self.device.limits().max_buffer_size;
         for &(draw_idx, slot, mode) in &pending {
             let (textures, _) = layer_resources(&commands[draw_idx]);
             let image = textures[slot].expect("pending upload texture");
@@ -1318,7 +1328,7 @@ impl Renderer {
                 prepared[draw_idx].tex_slots[slot] = idx;
                 continue;
             }
-            match self.texture_inner(image, mode, true) {
+            match self.texture_inner(image, mode, Some(staging_limit)) {
                 Ok(tex) => {
                     let idx = pinned.len();
                     pinned.push(tex);
@@ -1430,11 +1440,12 @@ impl Renderer {
             for patch in &self.pending_patches {
                 encoder.copy_texture_to_texture(
                     patch.base.texture.as_image_copy(),
-                    patch.dst.texture.as_image_copy(),
-                    patch.dst.texture.size(),
+                    patch.frame.target.texture.as_image_copy(),
+                    patch.frame.target.texture.size(),
                 );
                 if let Some(staging) = &self.patch_staging_buffer {
                     for copy in &patch.copies {
+                        self.uploaded_bytes += u64::from(copy.width) * u64::from(copy.height) * 4;
                         encoder.copy_buffer_to_texture(
                             wgpu::TexelCopyBufferInfo {
                                 buffer: staging,
@@ -1445,7 +1456,7 @@ impl Renderer {
                                 },
                             },
                             wgpu::TexelCopyTextureInfo {
-                                texture: &patch.dst.texture,
+                                texture: &patch.frame.target.texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d {
                                     x: copy.x,
@@ -1507,7 +1518,9 @@ impl Renderer {
         }
         self.bindings.upload(&self.queue);
         self.queue.submit([encoder.finish()]);
-        self.pending_patches.clear();
+        for patch in self.pending_patches.drain(..) {
+            self.frames.insert(patch.id, patch.frame);
+        }
         self.patch_staging_bytes.clear();
         if self.patch_staging_bytes.capacity() > (16 << 20) {
             self.patch_staging_bytes.shrink_to(4 << 20);
@@ -1671,6 +1684,11 @@ mod tests {
             )
             .unwrap(),
         };
+        // A cropped atlas-eligible source must use the standalone mask's coordinates.
+        let masked_source = ObjectImage {
+            pixels: RgbaImage::new(9, 9, image.pixels.pixels().repeat(27)).unwrap(),
+            ..image.clone()
+        };
         let mask_image = ObjectImage {
             pixels: RgbaImage::new(3, 1, vec![0, 0, 0, 255, 0, 128, 0, 255, 0, 255, 0, 255])
                 .unwrap(),
@@ -1698,7 +1716,7 @@ mod tests {
                     },
                     // The full coverage table must work at a nonzero dynamic offset.
                     Layer::Image {
-                        image: &image,
+                        image: &masked_source,
                         rect: [0, 0, 3, 1],
                         corner: [0, 0],
                         alpha: 180,

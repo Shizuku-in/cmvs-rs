@@ -248,6 +248,61 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn abandoned_patch_upload_retries_and_full_staging_falls_back() {
+        #[allow(dead_code)]
+        mod fixture {
+            include!("../../cmvs-core/tests/integration/support/cmv9.rs");
+        }
+        use cmvs_core::{
+            format::cmv9::Cmv9Index,
+            render::{scene::ObjectImage, scene_render::Blend},
+        };
+        let mut gpu = renderer();
+        let data = fixture::movie(false);
+        let frame = Cmv9Index::parse(&data)
+            .unwrap()
+            .decode_frame(&data, 0)
+            .unwrap()
+            .into_frame();
+        let width = gpu.device.limits().max_texture_dimension_2d + 1;
+        let images = [
+            frame.clone(),
+            RgbaImage::new(width, 1, vec![0; 4 * width as usize]).unwrap(),
+        ]
+        .map(|pixels| ObjectImage {
+            name: vec![],
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels,
+        });
+        let layers = images.each_ref().map(|image| Layer::Image {
+            image,
+            rect: [0, 0, 17, 16],
+            corner: [0, 0],
+            alpha: 255,
+            mask: None,
+            screen_mask: None,
+            blend: Blend::Replace,
+        });
+        assert!(gpu.compose([17, 16], [0, 0, 0, 255], &layers).is_err());
+        let retry = gpu.compose([17, 16], [0, 0, 0, 255], &layers[..1]).unwrap();
+        assert_eq!(retry.read().unwrap(), frame);
+
+        // The fixture has one 1x16 band padded to 256 bytes per row. Only the first
+        // patch fits this staging budget; the second must be uploaded directly.
+        let second = frame.clone().into_frame();
+        for image in [&frame.clone().into_frame(), &second] {
+            gpu.texture_inner(image, Sampling::default(), Some(4096))
+                .unwrap();
+        }
+        assert_eq!(gpu.pending_patches.len(), 1);
+        assert_eq!(gpu.patch_staging_bytes.len(), 4096);
+        assert_eq!(gpu.preview_image(&second).unwrap().read().unwrap(), frame);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
     fn cvns_layers_match_software_and_reuse_textures() {
         use cmvs_core::render::{
             scene::{

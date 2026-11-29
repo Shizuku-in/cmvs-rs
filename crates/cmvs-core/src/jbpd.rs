@@ -1233,6 +1233,7 @@ fn decode_inner(
             RgbaImage::new(w as u32, h as u32, pixels)
         }
     };
+    let threads = threads.bounded(parsed.rows);
     let use_parallel = threads.extra > 0 && parsed.present_mcus >= 256 && parsed.rows >= 2;
 
     if !use_parallel {
@@ -1293,6 +1294,8 @@ fn decode_inner(
     // workers right after rendering while it is still hot in L1 cache.
     const MAX_CACHED_JBPD_MCUS: usize = 8_192;
     std::thread_local! {
+        // Android expands thread_local! via the fallback TLS initializer.
+        #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
         static JBPD_MCU_BUF: std::cell::RefCell<Vec<JbpdMcu>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }

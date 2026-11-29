@@ -76,9 +76,10 @@ mod native {
                             job();
                         }
                     });
-                if result.is_ok() {
-                    spawned += 1;
+                if result.is_err() {
+                    break;
                 }
+                spawned += 1;
             }
             Self {
                 queue,

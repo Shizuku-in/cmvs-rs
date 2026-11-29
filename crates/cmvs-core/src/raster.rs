@@ -262,6 +262,23 @@ impl RgbaImage {
     pub fn height(&self) -> u32 {
         self.height
     }
+    /// Heap storage to budget for this image, excluding its separately shared patch base.
+    /// Reserve space for a possible future materialization without triggering it.
+    pub(crate) fn storage_budget(&self) -> usize {
+        match &self.data.storage {
+            PixelStorage::Full(pixels) => pixels.capacity(),
+            PixelStorage::Patched { patch, .. } => {
+                self.width as usize * self.height as usize * 4
+                    + patch.bands.capacity() * size_of::<FramePatchBand>()
+                    + patch
+                        .bands
+                        .iter()
+                        .map(|b| b.pixels.capacity())
+                        .sum::<usize>()
+            }
+        }
+    }
+
     pub fn pixels(&self) -> &[u8] {
         match &self.data.storage {
             PixelStorage::Full(pixels) => pixels,
@@ -841,6 +858,13 @@ mod movie_canvas_tests {
             }],
         )
         .unwrap();
+        assert_eq!(
+            patch.storage_budget(),
+            64 + 16 + size_of::<FramePatchBand>()
+        );
+        assert!(
+            matches!(&patch.data.storage, PixelStorage::Patched {materialized, ..} if materialized.get().is_none())
+        );
         assert!(patch.is_opaque());
         assert_eq!(patch.frame_patch().unwrap().bands.len(), 1);
         let mut expected = base.pixels().to_vec();

@@ -15,7 +15,10 @@ use std::{
     error::Error,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Resource families with independent registration slots and archive caches.
@@ -63,8 +66,8 @@ impl ResourceKind {
         }
     }
 }
-/// Stable identity of an immutable archive entry within a [`ResourceArchives`] instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Stable identity of an immutable archive entry across resource sources in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArchiveEntryKey {
     pub archive_id: u64,
     pub entry_index: usize,
@@ -103,7 +106,6 @@ pub struct ResourceArchives {
     root: PathBuf,
     open: BTreeMap<(u16, u32), OpenArchive>,
     parameters: BTreeMap<(u16, u32), Cpz7Parameters>,
-    next_archive_id: u64,
 }
 
 impl ResourceArchives {
@@ -123,7 +125,6 @@ impl ResourceArchives {
             root,
             open: BTreeMap::new(),
             parameters: BTreeMap::new(),
-            next_archive_id: 1,
         })
     }
 
@@ -199,8 +200,8 @@ impl ResourceArchives {
                 .copied()
                 .unwrap_or_default();
             let index = ArchiveIndex::read_with_cpz7_parameters(&mut file, parameters)?;
-            let id = self.next_archive_id;
-            self.next_archive_id += 1;
+            static NEXT_ARCHIVE_ID: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
             self.open.insert(
                 (command, slot),
                 OpenArchive {

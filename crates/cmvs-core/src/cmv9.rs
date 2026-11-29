@@ -19,16 +19,23 @@ pub struct Cmv9Index {
     base_size: usize,
     /// Precomputed disjoint dirty bands `[x, y, w, h]` covering all dynamic MCUs
     /// when their combined area is at most 75% of the full frame.
-    patch_bands: Option<Vec<[u32; 4]>>,
+    patch_layout: Option<PatchLayout>,
 }
 
-fn compute_patch_bands(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatchLayout {
+    dimensions: [u32; 2],
+    mask: Box<[u8]>,
+    bands: Vec<[u32; 4]>,
+}
+
+fn compute_patch_layout(
     data: &[u8],
     base_offset: usize,
     base_size: usize,
     width: u32,
     height: u32,
-) -> Option<Vec<[u32; 4]>> {
+) -> Option<PatchLayout> {
     let base = data.get(base_offset..base_offset + base_size)?;
     let grid = jbpd::word(base, 4).ok()?;
     let (w, h) = (width as usize, height as usize);
@@ -110,7 +117,11 @@ fn compute_patch_bands(
         .sum();
     let full_pixels = u64::from(width) * u64::from(height);
     if dirty_pixels * 4 <= full_pixels * 3 {
-        Some(bands)
+        Some(PatchLayout {
+            dimensions: [width, height],
+            mask: mask.into(),
+            bands,
+        })
     } else {
         None
     }
@@ -167,7 +178,7 @@ impl Cmv9Index {
             }
             entries.push(entry);
         }
-        let patch_bands = compute_patch_bands(data, base_offset, base_size, width, height);
+        let patch_layout = compute_patch_layout(data, base_offset, base_size, width, height);
         Ok(Self {
             width,
             height,
@@ -178,8 +189,15 @@ impl Cmv9Index {
             entries,
             base_offset,
             base_size,
-            patch_bands,
+            patch_layout,
         })
+    }
+
+    pub(crate) fn index_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<CmvEntry>()
+            + self.patch_layout.as_ref().map_or(0, |p| {
+                p.mask.len() + p.bands.capacity() * size_of::<[u32; 4]>()
+            })
     }
 
     /// Non-consecutive-frame path: rebuild the static base and decode all dynamic MCUs.
@@ -258,8 +276,12 @@ impl Cmv9Index {
         let frame_data = data
             .get(start..start + entry.stored_size as usize)
             .ok_or(FormatError("CMV9 frame truncated"))?;
-        if let Some(bands) = &self.patch_bands {
-            return jbpd::decode_masked_patch(frame_data, mask, image, bands);
+        if let Some(layout) = &self.patch_layout {
+            if layout.mask.as_ref() != mask || layout.dimensions != [image.width(), image.height()]
+            {
+                return Err(FormatError("CMV9 static layout differs from index"));
+            }
+            return jbpd::decode_masked_patch(frame_data, mask, image, &layout.bands);
         }
         jbpd::decode_masked_with(frame_data, mask, false, Some(image), threads)
     }
@@ -321,7 +343,7 @@ impl Cmv9Index {
         let mut base_phase1: Result<(), FormatError> = Ok(());
         let expected_dims = (self.width, self.height);
 
-        let frame_phase1 = threads.scope(|scope| {
+        let frame_phase1 = threads.bounded(1 + 2 * tile_rows).scope(|scope| {
             let base_pixels_ref = base_pixels.as_mut_slice();
             let base_band_errors_ref = base_band_errors.as_mut_slice();
             let base_phase1_ref = &mut base_phase1;

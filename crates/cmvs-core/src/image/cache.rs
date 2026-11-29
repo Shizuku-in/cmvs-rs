@@ -61,6 +61,14 @@ impl Cache {
             .find(|entry| entry.key == key)
             .map(|entry| entry.origin))
     }
+    pub(super) fn touch(&mut self, key: &[u8]) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| entry.key == key) else {
+            return false;
+        };
+        let entry = self.entries.remove(index).expect("found above");
+        self.entries.push_front(entry);
+        true
+    }
     pub(super) fn read(
         &mut self,
         name: &[u8],
@@ -90,15 +98,12 @@ impl Cache {
             }));
         }
         let key = lookup_key(name)?;
-        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
-            let entry = self.entries.remove(index).expect("found above");
-            let result = entry.bytes.clone();
-            let origin = entry.origin;
-            self.entries.push_front(entry);
+        if self.touch(&key) {
+            let entry = self.entries.front().expect("touched above");
             return Ok(Some(ImageRead {
-                bytes: result,
+                bytes: entry.bytes.clone(),
                 cache_key: None,
-                origin,
+                origin: entry.origin,
             }));
         }
         let origin = source.locate(name)?;

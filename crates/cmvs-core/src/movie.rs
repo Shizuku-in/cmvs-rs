@@ -644,9 +644,18 @@ impl MovieHost {
             let data = Arc::new(data);
             let index = Arc::new(index);
             if let Some(key) = located {
-                let bytes = data.len()
-                    + base.as_ref().map_or(0, |b| b.pixels().len())
-                    + pixels.pixels().len();
+                let index_bytes = match &*index {
+                    SceneMovieIndex::Cmv6(i) | SceneMovieIndex::Cmv8(i) => {
+                        i.entries.capacity() * size_of::<crate::cmv::CmvEntry>()
+                    }
+                    SceneMovieIndex::Cmv9(i) => i.index_bytes(),
+                };
+                let bytes = data.capacity()
+                    + index_bytes
+                    + pixels.storage_budget()
+                    + base
+                        .as_ref()
+                        .map_or(0, crate::raster::RgbaImage::storage_budget);
                 self.scene_cache.insert(
                     key,
                     CachedScene {
@@ -921,6 +930,7 @@ impl MovieHost {
     pub(crate) fn restore(&mut self, players: [Option<SceneMovie>; MOVIE_SLOTS]) {
         self.player = None;
         self.cmv_reader = None;
+        self.cmv_prefetch = None;
         self.player_modal = false;
         self.mgv_player = None;
         self.slots = players;
