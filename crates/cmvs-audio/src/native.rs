@@ -7,8 +7,8 @@ use cmvs_core::{
     host::audio::SE_CHANNELS, host::audio::SePlayback, host::audio::VOICE_CHANNELS,
     host::audio::VoiceActivity, host::audio::VoiceCompressor, host::audio::VoiceDucking,
     host::audio::VoiceDuckingSettings, host::filesystem::resolve_under,
-    host::resources::ResourceArchives, host::resources::ResourceKind,
-    host::resources::ResourceSource,
+    host::resources::ArchiveEntryKey, host::resources::ResourceArchives,
+    host::resources::ResourceKind, host::resources::ResourceSource,
 };
 #[cfg(feature = "native")]
 use rodio::{DeviceSinkBuilder, MixerDeviceSink};
@@ -18,7 +18,7 @@ use rodio::{
     source::UniformSourceIterator,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     error::Error,
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -206,6 +206,139 @@ struct Channel {
     script_gain: f32,
     pan: Arc<AtomicI32>,
 }
+
+const AUDIO_CACHE_BYTES: usize = 8 << 20;
+const AUDIO_CACHE_ENTRIES: usize = 64;
+const AUDIO_HASH_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ValidatedMeta {
+    channels: u16,
+    rate: u32,
+    pcm_bytes: Option<u32>,
+}
+
+#[derive(Clone)]
+struct CachedAudio {
+    bytes: Arc<[u8]>,
+    meta: ValidatedMeta,
+}
+
+enum LoadedAudio {
+    Cached {
+        key: Option<ArchiveEntryKey>,
+        hash: Option<u128>,
+        entry: CachedAudio,
+    },
+    Fresh {
+        key: Option<ArchiveEntryKey>,
+        hash: u128,
+        bytes: Arc<[u8]>,
+    },
+}
+
+impl LoadedAudio {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Cached { entry, .. } => entry.bytes.len(),
+            Self::Fresh { bytes, .. } => bytes.len(),
+        }
+    }
+}
+
+/// Bounded LRU of validated audio payloads and format metadata.
+///
+/// Immutable archive entries (`ArchiveEntryKey`) cache their compressed bytes up to
+/// [`AUDIO_CACHE_BYTES`] to skip repeated CPZ decryption; all validated streams (including
+/// loose BGM files such as `data/music/*.ogg` and evicted large tracks) also cache their
+/// verified `(channels, rate, pcm_bytes)` by 128-bit content hash so repeated 2-part BGMs
+/// skip redundant secondary stream validation and voice length queries stay O(1), while
+/// primary decoders are always initialized before entering the audio mixer callback.
+#[derive(Default)]
+struct AudioCache {
+    entries: VecDeque<(ArchiveEntryKey, CachedAudio)>,
+    bytes: usize,
+    validated_hashes: VecDeque<(u128, ValidatedMeta)>,
+}
+
+impl AudioCache {
+    fn get_entry(&mut self, key: ArchiveEntryKey) -> Option<CachedAudio> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos).expect("found above");
+        let cached = entry.1.clone();
+        self.entries.push_front(entry);
+        Some(cached)
+    }
+
+    fn get_hash(&mut self, hash: u128) -> Option<ValidatedMeta> {
+        let pos = self.validated_hashes.iter().position(|(h, _)| *h == hash)?;
+        let entry = self.validated_hashes.remove(pos).expect("found above");
+        let meta = entry.1;
+        self.validated_hashes.push_front(entry);
+        Some(meta)
+    }
+
+    fn record_validated(
+        &mut self,
+        key: Option<ArchiveEntryKey>,
+        hash: u128,
+        bytes: Arc<[u8]>,
+        meta: ValidatedMeta,
+    ) {
+        if let Some(pos) = self.validated_hashes.iter().position(|(h, _)| *h == hash) {
+            self.validated_hashes.remove(pos);
+        } else if self.validated_hashes.len() >= AUDIO_HASH_ENTRIES {
+            self.validated_hashes.pop_back();
+        }
+        self.validated_hashes.push_front((hash, meta));
+
+        let Some(key) = key else {
+            return;
+        };
+        let size = bytes.len();
+        if size > AUDIO_CACHE_BYTES {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old) = self.entries.remove(pos).expect("found above");
+            self.bytes -= old.bytes.len();
+        }
+        while self.bytes + size > AUDIO_CACHE_BYTES || self.entries.len() >= AUDIO_CACHE_ENTRIES {
+            let Some((_, old)) = self.entries.pop_back() else {
+                break;
+            };
+            self.bytes -= old.bytes.len();
+        }
+        self.bytes += size;
+        self.entries.push_front((key, CachedAudio { bytes, meta }));
+    }
+
+    fn set_pcm_bytes(&mut self, key: Option<ArchiveEntryKey>, hash: Option<u128>, pcm_bytes: u32) {
+        if let Some(key) = key
+            && let Some((_, entry)) = self.entries.iter_mut().find(|(k, _)| *k == key)
+        {
+            entry.meta.pcm_bytes = Some(pcm_bytes);
+        }
+        if let Some(hash) = hash
+            && let Some((_, meta)) = self.validated_hashes.iter_mut().find(|(h, _)| *h == hash)
+        {
+            meta.pcm_bytes = Some(pcm_bytes);
+        }
+    }
+}
+
+fn has_supported_audio_extension(name: &[u8]) -> bool {
+    let Some(suffix) = name
+        .len()
+        .checked_sub(4)
+        .and_then(|start| name.get(start..))
+    else {
+        return false;
+    };
+    suffix.eq_ignore_ascii_case(b".ogg")
+        || suffix.eq_ignore_ascii_case(b".wav")
+        || suffix.eq_ignore_ascii_case(b".mv2")
+}
 impl Channel {
     fn check(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(error) = self.fault.lock().unwrap().as_ref() {
@@ -251,6 +384,7 @@ pub struct NativeAudio {
     root: PathBuf,
     paths: BTreeMap<(u16, u32), Vec<u8>>,
     archives: ResourceArchives,
+    audio_cache: AudioCache,
     se: Vec<Option<Channel>>,
     aux_se: [Option<Channel>; AUX_SE_CHANNELS],
     voice: [Option<Channel>; VOICE_CHANNELS],
@@ -260,7 +394,6 @@ pub struct NativeAudio {
     // Its playback command is not implemented yet, so it starts and remains empty.
     channel15: Option<Channel>,
     device_fault: Fault,
-    last_movie_report_ms: u32,
     voice_ducking: VoiceDucking,
     ducking_clock: Instant,
     mixer: Mixer,
@@ -331,6 +464,7 @@ impl NativeAudio {
             root: root.canonicalize()?,
             paths: BTreeMap::new(),
             archives: ResourceArchives::new(root)?,
+            audio_cache: AudioCache::default(),
             se: (0..CVNS_SE_CHANNELS).map(|_| None).collect(),
             aux_se: std::array::from_fn(|_| None),
             voice: std::array::from_fn(|_| None),
@@ -338,7 +472,6 @@ impl NativeAudio {
             movie: None,
             channel15: None,
             device_fault: fault,
-            last_movie_report_ms: 0,
             voice_ducking: VoiceDucking::default(),
             ducking_clock: Instant::now(),
             mixer,
@@ -370,24 +503,100 @@ impl NativeAudio {
             .as_ref()
             .map(|c| c.sink.volume()))
     }
-    fn load(
+    fn load_audio(
         &mut self,
         kind: ResourceKind,
         name: &[u8],
-    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<LoadedAudio>, Box<dyn Error + Send + Sync>> {
         if name.is_empty() {
             return Ok(None);
         }
-        let lower = name.to_ascii_lowercase();
-        if !lower.ends_with(b".ogg") && !lower.ends_with(b".wav") && !lower.ends_with(b".mv2") {
+        if !has_supported_audio_extension(name) {
             return Err(format!(
                 "unsupported audio resource: {} (expected Ogg Vorbis, PCM WAVE, or MV2)",
                 String::from_utf8_lossy(name)
             )
             .into());
         }
-        self.archives.with_paths(&self.paths, kind).read(name)
+        let mut source = self.archives.with_paths(&self.paths, kind);
+        if let Some(key) = source.locate(name)?
+            && let Some(entry) = self.audio_cache.get_entry(key)
+        {
+            return Ok(Some(LoadedAudio::Cached {
+                key: Some(key),
+                hash: None,
+                entry,
+            }));
+        }
+        let Some(read) = source.read_with_key(name)? else {
+            return Ok(None);
+        };
+        let (data, key) = (read.bytes, read.key);
+        let hash = cmvs_core::render::raster::content_hash(&data);
+        let bytes: Arc<[u8]> = Arc::from(data);
+        if let Some(meta) = self.audio_cache.get_hash(hash) {
+            if let Some(key) = key {
+                self.audio_cache
+                    .record_validated(Some(key), hash, Arc::clone(&bytes), meta);
+            }
+            return Ok(Some(LoadedAudio::Cached {
+                key,
+                hash: Some(hash),
+                entry: CachedAudio { bytes, meta },
+            }));
+        }
+        Ok(Some(LoadedAudio::Fresh { key, hash, bytes }))
     }
+
+    fn program_from_loaded(
+        &mut self,
+        loaded: LoadedAudio,
+        looped: bool,
+        pcm_bytes: Option<&mut u32>,
+    ) -> Result<AudioProgram, Box<dyn Error + Send + Sync>> {
+        match loaded {
+            LoadedAudio::Cached { key, hash, entry } => {
+                // Initialize the primary decoder and prime its first PCM block eagerly before
+                // handing the stream to the mixer, avoiding Vorbis setup inside audio callbacks.
+                let program = AudioProgram::from_shared_single(entry.bytes, looped, 0)?;
+                if let Some(length) = pcm_bytes {
+                    *length = match entry.meta.pcm_bytes {
+                        Some(cached) => cached,
+                        None => {
+                            let len = program.primary_pcm_bytes()?;
+                            self.audio_cache.set_pcm_bytes(key, hash, len);
+                            len
+                        }
+                    };
+                }
+                Ok(program)
+            }
+            LoadedAudio::Fresh { key, hash, bytes } => {
+                if bytes.len() > MAX_PAYLOAD {
+                    return Err("combined audio resources exceed research limit".into());
+                }
+                let program = AudioProgram::from_shared_single(Arc::clone(&bytes), looped, 0)?;
+                let mut cached_pcm = None;
+                if let Some(length) = pcm_bytes {
+                    let len = program.primary_pcm_bytes()?;
+                    *length = len;
+                    cached_pcm = Some(len);
+                }
+                self.audio_cache.record_validated(
+                    key,
+                    hash,
+                    bytes,
+                    ValidatedMeta {
+                        channels: program.channels(),
+                        rate: program.sample_rate(),
+                        pcm_bytes: cached_pcm,
+                    },
+                );
+                Ok(program)
+            }
+        }
+    }
+
     fn prepare(&self, program: AudioProgram, volume: u32, fade_ms: u32) -> Channel {
         self.prepare_with(program, None, volume, fade_ms)
     }
@@ -518,10 +727,10 @@ impl AudioBackend for NativeAudio {
         if index >= self.preloaded.len() {
             return Err("preloaded sound slot out of range".into());
         }
-        let sound = self
-            .load(ResourceKind::SoundEffect, name)?
-            .map(|data| AudioProgram::new(data, None, false))
-            .transpose()?;
+        let sound = match self.load_audio(ResourceKind::SoundEffect, name)? {
+            Some(loaded) => Some(self.program_from_loaded(loaded, false, None)?),
+            None => None,
+        };
         let loaded = sound.is_some();
         self.preloaded[index] = sound.map(|program| self.prepare(program, 256, 0));
         Ok(loaded)
@@ -615,9 +824,9 @@ impl AudioBackend for NativeAudio {
         // remain paused, so a later decode error leaves the audible state unchanged.
         for (index, request) in channels.iter().enumerate() {
             if let Some(request) = request
-                && let Some(data) = self.load(ResourceKind::SoundEffect, &request.name)?
+                && let Some(loaded) = self.load_audio(ResourceKind::SoundEffect, &request.name)?
             {
-                let program = AudioProgram::new(data, None, request.looped)?;
+                let program = self.program_from_loaded(loaded, request.looped, None)?;
                 prepared[index] = Some(self.prepare(program, request.volume, 0));
             }
         }
@@ -694,19 +903,12 @@ impl AudioBackend for NativeAudio {
         if usize::from(*channel) >= self.se.len() {
             return Err("SE channel out of range".into());
         }
-        let data = self.load(ResourceKind::SoundEffect, name)?;
-        let Some(data) = data else {
+        let loaded = self.load_audio(ResourceKind::SoundEffect, name)?;
+        let Some(loaded) = loaded else {
             self.se[*channel as usize] = None;
             return Ok(false);
         };
-        let program = AudioProgram::new(data, None, *looped)?;
-        println!(
-            "# native SE[{channel}] {}: {} Hz, {} channels, prepared={}, loop={looped}",
-            name.escape_ascii(),
-            program.sample_rate(),
-            program.channels(),
-            !flag
-        );
+        let program = self.program_from_loaded(loaded, *looped, None)?;
         // The original only sets the fade-in (0x140088240) when starting immediately.
         let candidate = self.prepare(program, *volume, if *flag { *fade_in_ms } else { 0 });
         self.se[*channel as usize] = Some(candidate);
@@ -878,12 +1080,12 @@ impl AudioBackend for NativeAudio {
         if slot >= self.aux_se.len() {
             return Err("auxiliary SE channel out of range".into());
         }
-        let data = self.load(ResourceKind::SoundEffect, name)?;
-        let Some(data) = data else {
+        let loaded = self.load_audio(ResourceKind::SoundEffect, name)?;
+        let Some(loaded) = loaded else {
             self.aux_se[slot] = None;
             return Ok(false);
         };
-        let program = AudioProgram::new(data, None, *looped)?;
+        let program = self.program_from_loaded(loaded, *looped, None)?;
         let candidate = self.prepare(program, *volume, if *start { *fade_in_ms } else { 0 });
         self.aux_se[slot] = Some(candidate);
         if *start {
@@ -983,11 +1185,6 @@ impl AudioBackend for NativeAudio {
         file.read_exact(&mut bytes)?;
         let candidate = self.prepare(AudioProgram::new(bytes, None, false)?, *volume, 0);
         self.movie = Some(candidate);
-        self.last_movie_report_ms = 0;
-        println!(
-            "# native movie audio: {} offset={offset} size={size}",
-            path.escape_ascii()
-        );
         self.movie.as_ref().unwrap().sink.play();
         Ok(())
     }
@@ -1011,8 +1208,10 @@ impl AudioBackend for NativeAudio {
             as f32
             / 256.0;
         for channel in self.bgm.iter_mut().flatten() {
-            channel.duck_gain = duck;
-            Self::set_gain(channel, channel.gain);
+            if channel.duck_gain != duck {
+                channel.duck_gain = duck;
+                Self::set_gain(channel, channel.gain);
+            }
         }
         let mut first_error = None;
         for channel in self
@@ -1020,35 +1219,23 @@ impl AudioBackend for NativeAudio {
             .iter_mut()
             .chain(&mut self.voice)
             .chain(&mut self.aux_se)
-            .chain(&mut self.preloaded)
+        {
+            if let Err(error) = Self::tick_channel(channel) {
+                *channel = None;
+                first_error.get_or_insert(error);
+            } else if channel.as_ref().is_some_and(|c| c.sink.empty()) {
+                *channel = None;
+            }
+        }
+        for channel in self
+            .preloaded
+            .iter_mut()
             .chain(&mut self.bgm)
             .chain([&mut self.movie])
         {
             if let Err(error) = Self::tick_channel(channel) {
                 *channel = None;
                 first_error.get_or_insert(error);
-            }
-        }
-        for slot in self
-            .se
-            .iter_mut()
-            .chain(&mut self.voice)
-            .chain(&mut self.aux_se)
-        {
-            if slot.as_ref().is_some_and(|channel| channel.sink.empty()) {
-                *slot = None;
-            }
-        }
-        if let Some(movie) = &self.movie {
-            let position = movie.sink.get_pos().as_millis().min(u128::from(u32::MAX)) as u32;
-            if self.last_movie_report_ms != u32::MAX && movie.sink.empty() {
-                println!("# native movie audio ended");
-                self.last_movie_report_ms = u32::MAX;
-            } else if self.last_movie_report_ms != u32::MAX
-                && position.saturating_sub(self.last_movie_report_ms) >= 10000
-            {
-                println!("# native movie audio source position_ms={position}");
-                self.last_movie_report_ms = position;
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -1112,16 +1299,13 @@ impl NativeAudio {
         if slot >= VOICE_CHANNELS {
             return Err("voice channel out of range".into());
         }
-        let data = self.load(ResourceKind::Voice, name)?;
+        let loaded = self.load_audio(ResourceKind::Voice, name)?;
         // The device releases the channel before loading, also when loading fails.
         self.voice[slot] = None;
-        let Some(data) = data else {
+        let Some(loaded) = loaded else {
             return Ok(false);
         };
-        let program = AudioProgram::new(data, None, false)?;
-        if let Some(length) = pcm_bytes {
-            *length = program.primary_pcm_bytes()?;
-        }
+        let program = self.program_from_loaded(loaded, false, pcm_bytes)?;
         let rate = f32::from_bits(*rate_bits);
         let compression =
             match VoiceCompressor::new(rate, program.sample_rate(), program.channels())? {
@@ -1136,13 +1320,6 @@ impl NativeAudio {
                 }),
                 None => None,
             };
-        println!(
-            "# native voice[{channel}] {}: {} Hz, {} channels, rate={rate}, compressed={}, started={start}",
-            name.escape_ascii(),
-            program.sample_rate(),
-            program.channels(),
-            compression.is_some()
-        );
         let candidate = self.prepare_with(program, compression, *volume, 0);
         if *start {
             candidate.sink.play();
@@ -1173,24 +1350,80 @@ impl NativeAudio {
             return Err("BGM channel out of range".into());
         }
         let first = self
-            .load(ResourceKind::Music, primary)?
+            .load_audio(ResourceKind::Music, primary)?
             .ok_or("BGM primary resource missing")?;
         let second = if secondary.is_empty() {
             None
         } else {
             Some(
-                self.load(ResourceKind::Music, secondary)?
+                self.load_audio(ResourceKind::Music, secondary)?
                     .ok_or("BGM loop resource missing")?,
             )
         };
-        let program = AudioProgram::with_loop_frames(first, second, *looped, loop_sample)?;
-        println!(
-            "# native BGM[{channel}] {} + {}: {} Hz, {} channels, loop={looped}, fade_ms={fade_ms}",
-            primary.escape_ascii(),
-            secondary.escape_ascii(),
-            program.sample_rate(),
-            program.channels()
-        );
+        if first
+            .byte_len()
+            .checked_add(second.as_ref().map_or(0, LoadedAudio::byte_len))
+            .is_none_or(|n| n > MAX_PAYLOAD)
+        {
+            return Err("combined audio resources exceed research limit".into());
+        }
+        let mut program = match first {
+            LoadedAudio::Cached { entry, .. } => {
+                AudioProgram::from_shared_single(entry.bytes, *looped, loop_sample)?
+            }
+            LoadedAudio::Fresh { key, hash, bytes } => {
+                let prog =
+                    AudioProgram::from_shared_single(Arc::clone(&bytes), *looped, loop_sample)?;
+                self.audio_cache.record_validated(
+                    key,
+                    hash,
+                    bytes,
+                    ValidatedMeta {
+                        channels: prog.channels(),
+                        rate: prog.sample_rate(),
+                        pcm_bytes: None,
+                    },
+                );
+                prog
+            }
+        };
+        if let Some(second) = second {
+            let (sec_bytes, sec_channels, sec_rate) = match second {
+                LoadedAudio::Cached { entry, .. } => {
+                    (entry.bytes, entry.meta.channels, entry.meta.rate)
+                }
+                LoadedAudio::Fresh { key, hash, bytes } => {
+                    if let Some(meta) = self.audio_cache.get_hash(hash) {
+                        if let Some(key) = key {
+                            self.audio_cache.record_validated(
+                                Some(key),
+                                hash,
+                                Arc::clone(&bytes),
+                                meta,
+                            );
+                        }
+                        (bytes, meta.channels, meta.rate)
+                    } else {
+                        let (ch, sr) = AudioProgram::validate_stream(Arc::clone(&bytes))?;
+                        self.audio_cache.record_validated(
+                            key,
+                            hash,
+                            Arc::clone(&bytes),
+                            ValidatedMeta {
+                                channels: ch,
+                                rate: sr,
+                                pcm_bytes: None,
+                            },
+                        );
+                        (bytes, ch, sr)
+                    }
+                }
+            };
+            if sec_channels != program.channels() || sec_rate != program.sample_rate() {
+                return Err("BGM intro and loop formats differ".into());
+            }
+            program.push_validated_secondary(sec_bytes);
+        }
         let mut candidate = self.prepare(program, *volume, *fade_ms);
         candidate.duck_gain = self.voice_ducking.gain() as f32 / 256.0;
         Self::set_gain(&mut candidate, (*volume).min(256) as f32 / 256.0);
@@ -1401,5 +1634,300 @@ mod output_gate_tests {
             };
             assert_eq!(source.next().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn cached_program_initializes_decoder_before_mixer_pull_and_audio_cache_evicts_lru() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio");
+        let raw = include_bytes!("../tests/fixtures/audio/mono440.ogg");
+        let shared: Arc<[u8]> = Arc::from(raw.as_slice());
+        let (channels, rate) = AudioProgram::validate_stream(Arc::clone(&shared)).unwrap();
+        let (mut audio, _output) = NativeAudio::pull(&root, 48_000, 2).unwrap();
+        let mut cached_program = audio
+            .program_from_loaded(
+                LoadedAudio::Cached {
+                    key: None,
+                    hash: None,
+                    entry: CachedAudio {
+                        bytes: Arc::clone(&shared),
+                        meta: ValidatedMeta {
+                            channels,
+                            rate,
+                            pcm_bytes: None,
+                        },
+                    },
+                },
+                false,
+                None,
+            )
+            .unwrap();
+        // Decoder setup and initial PCM block must already be ready before entering the mixer.
+        assert!(cached_program.has_primed_pcm());
+        assert_eq!(
+            (cached_program.channels(), cached_program.sample_rate()),
+            (channels, rate)
+        );
+        let mut eager = AudioProgram::new(raw.to_vec(), None, false).unwrap();
+        loop {
+            let a = eager.next_sample().unwrap();
+            let b = cached_program.next_sample().unwrap();
+            assert_eq!(a, b);
+            if a.is_none() {
+                break;
+            }
+        }
+
+        let mut cache = AudioCache::default();
+        let payload: Arc<[u8]> = Arc::from(vec![0u8; 4 << 20]);
+        for idx in 0..3usize {
+            cache.record_validated(
+                Some(ArchiveEntryKey {
+                    archive_id: 1,
+                    entry_index: idx,
+                }),
+                idx as u128 + 1,
+                Arc::clone(&payload),
+                ValidatedMeta {
+                    channels: 2,
+                    rate: 44_100,
+                    pcm_bytes: None,
+                },
+            );
+        }
+        assert!(cache.bytes <= AUDIO_CACHE_BYTES);
+        assert!(
+            cache
+                .get_entry(ArchiveEntryKey {
+                    archive_id: 1,
+                    entry_index: 0,
+                })
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_entry(ArchiveEntryKey {
+                    archive_id: 1,
+                    entry_index: 2,
+                })
+                .is_some()
+        );
+        // Evicted byte entries still retain their lightweight validated format metadata by hash.
+        assert_eq!(
+            cache.get_hash(1).map(|m| (m.channels, m.rate)),
+            Some((2, 44_100))
+        );
+    }
+
+    #[test]
+    fn loose_override_between_locate_and_read_does_not_poison_archive_cache() {
+        use cmvs_core::host::filesystem::{
+            File as HostFileHandle, HostFs, Metadata, OpenOptions, default_fs,
+        };
+        use std::{
+            ffi::OsString,
+            io,
+            sync::atomic::AtomicU8,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        fn build_cpz1(name: &[u8], payload: &[u8]) -> Vec<u8> {
+            let mut key = *b"\x88\xc3\x8d\x86\x82\xcd\x82\xcb\x81\x41\x89\xf0\x90\xcd\x82\xb5\x82\xbf\x82\xe1\x83\x5f\x83\x81\x82\xc8\x82\xcc\x81\x63\x82\xd9\x82\xf1\x82\xc6\x82\xbe\x82\xe6\x81\xf4\x82\xa0\x82\xea\x81\x41\x92\x4e\x82\xc9\x8c\xbe\x82\xc1\x82\xc4\x82\xe9\x82\xcc\x81\x48";
+            for b in &mut key {
+                *b = b.wrapping_add(10);
+            }
+            let encrypt = |buf: &mut [u8]| {
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = b.wrapping_add(108) ^ key[i & 63];
+                }
+            };
+            let rec_len = (24 + name.len() + 1) as u32;
+            let mut index = Vec::with_capacity(rec_len as usize);
+            index.extend_from_slice(&rec_len.to_le_bytes());
+            index.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(name);
+            index.push(0);
+            encrypt(&mut index);
+
+            let mut data = payload.to_vec();
+            encrypt(&mut data);
+
+            let mut out = Vec::with_capacity(16 + index.len() + data.len());
+            out.extend_from_slice(b"CPZ1");
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(index.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&index);
+            out.extend_from_slice(&data);
+            out
+        }
+
+        /// Exposes `override_path` only after `archive_path` has been opened by `locate`,
+        /// reproducing a higher-priority loose file appearing between `source.locate` and
+        /// `source.read_with_key` on an archive cache miss.
+        struct RacingOverrideFs {
+            inner: Arc<dyn HostFs>,
+            override_path: PathBuf,
+            archive_path: PathBuf,
+            // 0 = loose override hidden until archive is opened; 1 = visible; 2 = removed.
+            phase: Arc<AtomicU8>,
+        }
+        impl RacingOverrideFs {
+            fn hide_override(&self, path: &Path) -> bool {
+                path == self.override_path && self.phase.load(Ordering::SeqCst) != 1
+            }
+        }
+        impl HostFs for RacingOverrideFs {
+            fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<HostFileHandle> {
+                if self.hide_override(path) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                if path == self.archive_path {
+                    let _ = self
+                        .phase
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+                }
+                self.inner.open(path, options)
+            }
+            fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+                if self.hide_override(path) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                self.inner.metadata(path)
+            }
+            fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+                if self.hide_override(path) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                self.inner.symlink_metadata(path)
+            }
+            fn try_exists(&self, path: &Path) -> io::Result<bool> {
+                if self.hide_override(path) {
+                    return Ok(false);
+                }
+                self.inner.try_exists(path)
+            }
+            fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+                if self.hide_override(path) {
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                self.inner.canonicalize(path)
+            }
+            fn absolute(&self, path: &Path) -> io::Result<PathBuf> {
+                self.inner.absolute(path)
+            }
+            fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+                self.inner.create_dir_all(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn read_dir_names(&self, dir: &Path) -> io::Result<Option<Vec<OsString>>> {
+                let Some(mut names) = self.inner.read_dir_names(dir)? else {
+                    return Ok(None);
+                };
+                if self.phase.load(Ordering::SeqCst) != 1
+                    && self.override_path.parent() == Some(dir)
+                    && let Some(hidden) = self.override_path.file_name()
+                {
+                    names.retain(|name| name.as_os_str() != hidden);
+                }
+                Ok(Some(names))
+            }
+        }
+
+        let archive_ogg = include_bytes!("../tests/fixtures/audio/mono440.ogg");
+        let override_ogg = include_bytes!("../tests/fixtures/audio/mono880.ogg");
+        assert_ne!(archive_ogg.as_slice(), override_ogg.as_slice());
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("cmvs-audio-toctou-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(root.join("se")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let override_path = root.join("se").join("hit.ogg");
+        let archive_path = root.join("se.cpz");
+        std::fs::write(&override_path, override_ogg).unwrap();
+        std::fs::write(&archive_path, build_cpz1(b"hit.ogg", archive_ogg)).unwrap();
+
+        let phase = Arc::new(AtomicU8::new(0));
+        let fs = Arc::new(RacingOverrideFs {
+            inner: default_fs(),
+            override_path: override_path.clone(),
+            archive_path: archive_path.clone(),
+            phase: Arc::clone(&phase),
+        });
+        let (mut audio, _output) = NativeAudio::pull(&root, 48_000, 2).unwrap();
+        audio.archives = ResourceArchives::with_fs(&root, fs).unwrap();
+        audio
+            .configure_paths(&BTreeMap::from([
+                ((ResourceKind::SoundEffect.command(), 0), b"se\\".to_vec()),
+                ((ResourceKind::SoundEffect.command(), 1), b"se.cpz".to_vec()),
+            ]))
+            .unwrap();
+
+        // First load: locate misses the loose override (phase 0), opens se.cpz (phase -> 1) and
+        // returns Some(archive_key) on a cache miss; read_with_key then sees the loose override
+        // and returns (override_ogg, None).
+        let loaded = audio
+            .load_audio(ResourceKind::SoundEffect, b"hit.ogg")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            phase.load(Ordering::SeqCst),
+            1,
+            "locate must have reached the archive before read_with_key ran"
+        );
+        match &loaded {
+            LoadedAudio::Fresh { key, bytes, .. } => {
+                assert!(key.is_none(), "loose override must not receive archive key");
+                assert_eq!(bytes.as_ref(), override_ogg.as_slice());
+            }
+            LoadedAudio::Cached { .. } => panic!("expected fresh loose read"),
+        }
+        let _ = audio.program_from_loaded(loaded, false, None).unwrap();
+        assert!(
+            audio.audio_cache.entries.is_empty(),
+            "loose override must not populate the archive entry cache"
+        );
+
+        // Remove the loose override (phase 2): next load must read the archive audio, not the stale override.
+        phase.store(2, Ordering::SeqCst);
+        let loaded = audio
+            .load_audio(ResourceKind::SoundEffect, b"hit.ogg")
+            .unwrap()
+            .unwrap();
+        match &loaded {
+            LoadedAudio::Fresh { key, bytes, .. } => {
+                assert!(key.is_some(), "archive read must return its entry key");
+                assert_eq!(bytes.as_ref(), archive_ogg.as_slice());
+            }
+            LoadedAudio::Cached { .. } => panic!("archive entry was not yet cached"),
+        }
+        let _ = audio.program_from_loaded(loaded, false, None).unwrap();
+
+        // Subsequent load hits the archive entry cache with the archive's own bytes.
+        let cached = audio
+            .load_audio(ResourceKind::SoundEffect, b"hit.ogg")
+            .unwrap()
+            .unwrap();
+        match cached {
+            LoadedAudio::Cached { key, entry, .. } => {
+                assert!(key.is_some());
+                assert_eq!(entry.bytes.as_ref(), archive_ogg.as_slice());
+            }
+            LoadedAudio::Fresh { .. } => panic!("expected archive cache hit"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -73,10 +73,28 @@ pub struct ArchiveEntryKey {
     pub entry_index: usize,
 }
 
+/// Raw resource bytes together with the immutable archive identity that supplied them
+/// (`None` for loose directory files or non-archive sources).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceRead {
+    pub bytes: Vec<u8>,
+    pub key: Option<ArchiveEntryKey>,
+}
+
 /// Read raw resource bytes by their encoded resource name.
 pub trait ResourceSource {
     /// Return the first hit, None for missing resources, or an explicit format/I/O error.
     fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>>;
+    /// Read raw resource bytes together with the immutable archive identity of the source
+    /// that actually supplied them (`None` for loose directory files or non-archive sources).
+    fn read_with_key(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<ResourceRead>, Box<dyn Error + Send + Sync>> {
+        Ok(self
+            .read(name)?
+            .map(|bytes| ResourceRead { bytes, key: None }))
+    }
     /// Locate an immutable archive entry without reading or decrypting its payload.
     ///
     /// Returns `Ok(None)` when `name` resolves to a loose directory file, is missing, or
@@ -217,20 +235,29 @@ impl ResourceArchives {
 
     /// Archive entry: an archive that cannot be opened is a miss, a malformed one an error
     /// (the original exits). Resources are checksum-verified as with PACK_DATA_CHECK=1.
-    fn read_archive(
+    fn read_archive_with_key(
         &mut self,
         command: u16,
         slot: u32,
         path: &[u8],
         name: &[u8],
-    ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    ) -> Result<Option<ResourceRead>, Box<dyn Error + Send + Sync>> {
         let Some(open) = self.ensure_archive(command, slot, path)? else {
             return Ok(None);
         };
-        let Some(entry) = open.index.lookup(name)? else {
+        let Some(entry_index) = open.index.lookup(name)? else {
             return Ok(None);
         };
-        Ok(Some(open.index.read_entry_verified(&mut open.file, entry)?))
+        let key = ArchiveEntryKey {
+            archive_id: open.id,
+            entry_index,
+        };
+        Ok(Some(ResourceRead {
+            bytes: open
+                .index
+                .read_entry_verified(&mut open.file, entry_index)?,
+            key: Some(key),
+        }))
     }
 
     fn locate_archive(
@@ -276,6 +303,13 @@ pub struct RegisteredResources<'a> {
 
 impl ResourceSource for RegisteredResources<'_> {
     fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+        Ok(self.read_with_key(name)?.map(|read| read.bytes))
+    }
+
+    fn read_with_key(
+        &mut self,
+        name: &[u8],
+    ) -> Result<Option<ResourceRead>, Box<dyn Error + Send + Sync>> {
         let tables =
             std::iter::once((self.command, self.entries)).chain(self.extra.iter().copied());
         for (command, entries) in tables {
@@ -284,13 +318,17 @@ impl ResourceSource for RegisteredResources<'_> {
                     continue;
                 };
                 // A trailing backslash marks a directory; anything else is an archive.
-                let hit = if path.ends_with(b"\\") {
-                    self.archives.read_file(&[path.as_slice(), name].concat())?
-                } else {
-                    self.archives.read_archive(command, slot, path, name)?
-                };
-                if hit.is_some() {
-                    return Ok(hit);
+                if path.ends_with(b"\\") {
+                    if let Some(bytes) =
+                        self.archives.read_file(&[path.as_slice(), name].concat())?
+                    {
+                        return Ok(Some(ResourceRead { bytes, key: None }));
+                    }
+                } else if let Some(read) = self
+                    .archives
+                    .read_archive_with_key(command, slot, path, name)?
+                {
+                    return Ok(Some(read));
                 }
             }
         }

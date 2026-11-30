@@ -633,9 +633,10 @@ impl MovieHost {
             };
             (cached.data, cached.index, cached.base, pixels)
         } else {
-            let data = source
-                .read(&name)?
+            let read = source
+                .read_with_key(&name)?
                 .ok_or_else(|| fail("missing scene movie leaves an unmodeled failed player"))?;
+            let data = read.bytes;
             if data.len() > crate::MAX_PAYLOAD {
                 return Err(fail("scene movie exceeds research limit").into());
             }
@@ -643,7 +644,9 @@ impl MovieHost {
                 open_scene_with_first_frame(&data, frame, self.decode_threads)?;
             let data = Arc::new(data);
             let index = Arc::new(index);
-            if let Some(key) = located {
+            if self.scene_cache.limit > 0
+                && let Some(key) = read.key
+            {
                 let index_bytes = match &*index {
                     SceneMovieIndex::Cmv6(i) | SceneMovieIndex::Cmv8(i) => {
                         i.entries.capacity() * size_of::<crate::cmv::CmvEntry>()

@@ -537,6 +537,39 @@ impl PreparedDraw {
         self.params[19] as u32
     }
 }
+const SCRATCH_RETAIN_THRESHOLD: usize = 4 << 20;
+const SCRATCH_SHRINK_TARGET: usize = 2 << 20;
+const SCRATCH_IDLE_FRAMES: u16 = 64;
+
+/// Tracks per-frame peak demand for a reusable byte scratch buffer so consecutive (or
+/// periodic) large frames keep their allocation warm while sustained smaller/idle frames
+/// reclaim excess memory.
+#[derive(Default)]
+struct ScratchRetention {
+    frame_peak: usize,
+    idle_frames: u16,
+}
+
+impl ScratchRetention {
+    fn record(&mut self, bytes: usize) {
+        self.frame_peak = self.frame_peak.max(bytes);
+    }
+
+    fn finish_frame(&mut self, buf: &mut Vec<u8>) {
+        let peak = std::mem::take(&mut self.frame_peak);
+        if buf.capacity() <= SCRATCH_RETAIN_THRESHOLD || peak > SCRATCH_RETAIN_THRESHOLD {
+            self.idle_frames = 0;
+            return;
+        }
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        if self.idle_frames >= SCRATCH_IDLE_FRAMES {
+            buf.clear();
+            buf.shrink_to(SCRATCH_SHRINK_TARGET);
+            self.idle_frames = 0;
+        }
+    }
+}
+
 /// Device resources are confined to this backend; the core remains dependency-free.
 pub struct Renderer {
     pub device: wgpu::Device,
@@ -562,6 +595,7 @@ pub struct Renderer {
     last_composition: Option<(FrameKey, GpuFrame)>,
     draw_bytes: Vec<u8>,
     upload_scratch: Vec<u8>,
+    upload_scratch_retention: ScratchRetention,
     prepared_scratch: Vec<PreparedDraw>,
     draws_scratch: Vec<DrawRun>,
     inputs_scratch: FastHashMap<(CacheKey, Sampling), usize>,
@@ -569,7 +603,9 @@ pub struct Renderer {
     pending_uploads_scratch: Vec<(usize, usize, Sampling)>,
     patch_staging_buffer: Option<wgpu::Buffer>,
     patch_staging_bytes: Vec<u8>,
+    patch_staging_retention: ScratchRetention,
     pending_patches: Vec<PendingFramePatch>,
+    pending_mipmaps: Vec<Shared<Texture>>,
     atlas: atlas::SpriteAtlas,
     pub uploaded_bytes: u64,
 }
@@ -767,6 +803,7 @@ impl Renderer {
             last_composition: None,
             draw_bytes: Vec::new(),
             upload_scratch: Vec::new(),
+            upload_scratch_retention: ScratchRetention::default(),
             prepared_scratch: Vec::new(),
             draws_scratch: Vec::new(),
             inputs_scratch: FastHashMap::default(),
@@ -774,7 +811,9 @@ impl Renderer {
             pending_uploads_scratch: Vec::new(),
             patch_staging_buffer: None,
             patch_staging_bytes: Vec::new(),
+            patch_staging_retention: ScratchRetention::default(),
             pending_patches: Vec::new(),
+            pending_mipmaps: Vec::new(),
             atlas: atlas::SpriteAtlas::default(),
             uploaded_bytes: 0,
         };
@@ -853,7 +892,7 @@ impl Renderer {
             };
             self.cache_bytes -= self.cache.remove(&oldest).expect("cache entry").bytes;
         }
-        let texture = self.upload(image, sampling);
+        let texture = self.upload(image, sampling, staging_limit.is_some());
         if bytes <= CACHE_LIMIT && self.cache_bytes + bytes <= CACHE_LIMIT {
             self.cache.insert(
                 key,
@@ -916,11 +955,11 @@ impl Renderer {
                 let padded_row = patch_row_pitch(band.width) as usize;
                 let start = self.patch_staging_bytes.len();
                 let band_staged = padded_row * band.height as usize;
-                self.patch_staging_bytes.resize(start + band_staged, 0);
                 if padded_row == row_bytes {
-                    self.patch_staging_bytes[start..start + band_staged]
-                        .copy_from_slice(&band.pixels);
+                    debug_assert_eq!(band.pixels.len(), band_staged);
+                    self.patch_staging_bytes.extend_from_slice(&band.pixels);
                 } else {
+                    self.patch_staging_bytes.resize(start + band_staged, 0);
                     for y in 0..band.height as usize {
                         let src = y * row_bytes;
                         let dst = start + y * padded_row;
@@ -949,7 +988,12 @@ impl Renderer {
         }
         Ok(texture)
     }
-    fn upload(&mut self, image: &RgbaImage, sampling: Sampling) -> Shared<Texture> {
+    fn upload(
+        &mut self,
+        image: &RgbaImage,
+        sampling: Sampling,
+        defer_mipmaps: bool,
+    ) -> Shared<Texture> {
         let size = [image.width(), image.height()];
         let levels = sampling.levels(size);
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
@@ -967,17 +1011,48 @@ impl Renderer {
         );
         self.write_image(&texture, image, sampling.premultiplied);
         if levels > 1 {
-            self.mipmaps
-                .get_or_insert_with(|| Mipmaps::new(&self.device))
-                .generate(&self.device, &self.queue, &texture.texture);
+            if defer_mipmaps {
+                self.pending_mipmaps.push(Shared::clone(&texture));
+            } else {
+                self.mipmaps
+                    .get_or_insert_with(|| Mipmaps::new(&self.device))
+                    .generate(&self.device, &self.queue, &texture.texture);
+            }
         }
         texture
+    }
+    fn encode_pending_mipmaps(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_mipmaps.is_empty() {
+            return;
+        }
+        let mipmaps = self
+            .mipmaps
+            .get_or_insert_with(|| Mipmaps::new(&self.device));
+        for texture in self.pending_mipmaps.drain(..) {
+            mipmaps.encode(&self.device, encoder, &texture.texture);
+        }
+    }
+    fn flush_pending_mipmaps(&mut self) {
+        if self.pending_mipmaps.is_empty() {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_pending_mipmaps(&mut encoder);
+        self.queue.submit([encoder.finish()]);
+    }
+    fn finish_scratch_frame(&mut self) {
+        self.upload_scratch_retention
+            .finish_frame(&mut self.upload_scratch);
+        self.patch_staging_retention
+            .finish_frame(&mut self.patch_staging_bytes);
     }
     fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
         let premultiply = premultiplied && !image.is_opaque();
         let pixels = if premultiply {
-            premultiply_rgba(image.pixels(), &mut self.upload_scratch)
+            let bytes = premultiply_rgba(image.pixels(), &mut self.upload_scratch);
+            self.upload_scratch_retention.record(bytes.len());
+            bytes
         } else {
             image.pixels()
         };
@@ -992,11 +1067,6 @@ impl Renderer {
             target.texture.size(),
         );
         self.uploaded_bytes += image.pixels().len() as u64;
-        // Release unusually large premultiply scratch spikes while keeping normal scene buffers warm.
-        if premultiply && self.upload_scratch.capacity() > (4 << 20) {
-            self.upload_scratch.clear();
-            self.upload_scratch.shrink_to(2 << 20);
-        }
     }
     pub fn render(&mut self, frame: &RenderFrame<'_>) -> Result<GpuFrame> {
         self.check()?;
@@ -1048,7 +1118,9 @@ impl Renderer {
         if let Some((previous, frame)) = &self.last_composition
             && previous == &key
         {
-            return Ok(frame.clone());
+            let frame = frame.clone();
+            self.finish_scratch_frame();
+            return Ok(frame);
         }
         self.last_composition = None;
         let frame = render(self)?;
@@ -1070,6 +1142,7 @@ impl Renderer {
         self.bindings.clear();
         let target = self.movie_textures.acquire(&self.device, [w, h]);
         self.write_image(&target, image, false);
+        self.finish_scratch_frame();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -1087,6 +1160,7 @@ impl Renderer {
         self.frame_start = self.clock;
         self.bindings.clear();
         let target = self.texture(image, Sampling::default())?;
+        self.finish_scratch_frame();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -1111,7 +1185,9 @@ impl Renderer {
         let filter = filter.into();
         let key = FrameKey::Movie(image.cache_key(), size, filter);
         self.reuse_or_render(key, |renderer| {
-            present::scale_image(renderer, image, size, filter)
+            let frame = present::scale_image(renderer, image, size, filter)?;
+            renderer.finish_scratch_frame();
+            Ok(frame)
         })
     }
     #[cfg(test)]
@@ -1311,6 +1387,7 @@ impl Renderer {
 
         // Pass 2: upload only cache-missed textures (empty on steady-state frames).
         self.pending_patches.clear();
+        self.pending_mipmaps.clear();
         self.patch_staging_bytes.clear();
         let mut upload_err = None;
         let staging_limit = self.device.limits().max_buffer_size;
@@ -1342,8 +1419,10 @@ impl Renderer {
             }
         }
         if let Some(err) = upload_err {
+            self.flush_pending_mipmaps();
             self.pending_patches.clear();
             self.patch_staging_bytes.clear();
+            self.finish_scratch_frame();
             draws.clear();
             self.draws_scratch = draws;
             inputs.clear();
@@ -1412,6 +1491,7 @@ impl Renderer {
             }
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_pending_mipmaps(&mut encoder);
         if !self.pending_patches.is_empty() {
             let staging_len = self.patch_staging_bytes.len() as u64;
             if staging_len > 0 {
@@ -1521,10 +1601,10 @@ impl Renderer {
         for patch in self.pending_patches.drain(..) {
             self.frames.insert(patch.id, patch.frame);
         }
+        self.patch_staging_retention
+            .record(self.patch_staging_bytes.len());
         self.patch_staging_bytes.clear();
-        if self.patch_staging_bytes.capacity() > (4 << 20) {
-            self.patch_staging_bytes.shrink_to(2 << 20);
-        }
+        self.finish_scratch_frame();
         draws.clear();
         self.draws_scratch = draws;
         inputs.clear();
@@ -2573,6 +2653,67 @@ mod tests {
             })
             .collect();
         assert_eq!(actual, expected.as_slice());
+    }
+
+    #[test]
+    fn scratch_retention_keeps_warm_buffers_across_large_frames_and_reclaims_when_idle() {
+        let large_len = 1920 * 1080 * 4;
+        let mut upload_scratch = Vec::new();
+        let mut upload_retention = ScratchRetention::default();
+
+        // Consecutive 1080p translucent frames retain capacity and length without shrinking.
+        upload_scratch.resize(large_len, 1);
+        let initial_ptr = upload_scratch.as_ptr();
+        let initial_cap = upload_scratch.capacity();
+        assert!(initial_cap > SCRATCH_RETAIN_THRESHOLD);
+        for _ in 0..8 {
+            upload_retention.record(large_len);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+            assert_eq!(upload_scratch.len(), large_len);
+            assert_eq!(upload_scratch.as_ptr(), initial_ptr);
+        }
+
+        // Periodic large frames interleaved with small/idle frames (e.g. 15 fps animation on
+        // a 60 fps display) reset the idle counter and keep the allocation warm.
+        for _ in 0..3 {
+            for _ in 0..10 {
+                upload_retention.record(256 << 10);
+                upload_retention.finish_frame(&mut upload_scratch);
+            }
+            upload_retention.record(large_len);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+            assert_eq!(upload_scratch.as_ptr(), initial_ptr);
+        }
+
+        // Sustained smaller/idle frames stay warm until SCRATCH_IDLE_FRAMES, then reclaim.
+        for _ in 0..(SCRATCH_IDLE_FRAMES - 1) {
+            upload_retention.record(512 << 10);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+        }
+        upload_retention.record(512 << 10);
+        upload_retention.finish_frame(&mut upload_scratch);
+        assert!(upload_scratch.is_empty());
+        assert!(upload_scratch.capacity() <= SCRATCH_SHRINK_TARGET);
+
+        // Cleared per-frame staging buffers (like patch_staging_bytes) behave identically.
+        let mut staging = Vec::with_capacity(6 << 20);
+        let mut staging_retention = ScratchRetention::default();
+        let staging_cap = staging.capacity();
+        for _ in 0..4 {
+            staging.resize(6 << 20, 0);
+            staging_retention.record(staging.len());
+            staging.clear();
+            staging_retention.finish_frame(&mut staging);
+            assert_eq!(staging.capacity(), staging_cap);
+        }
+        for _ in 0..SCRATCH_IDLE_FRAMES {
+            staging_retention.record(0);
+            staging_retention.finish_frame(&mut staging);
+        }
+        assert!(staging.capacity() <= SCRATCH_SHRINK_TARGET);
     }
 
     #[test]

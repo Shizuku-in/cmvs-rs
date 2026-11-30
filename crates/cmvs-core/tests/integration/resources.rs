@@ -311,3 +311,60 @@ fn resolve_under_and_loose_directory_reads_fold_ascii_case_without_escaping_root
         assert!(matches!(escaped, PathError::Format(_)));
     }
 }
+
+#[test]
+fn read_with_key_reports_archive_identity_and_omits_it_for_loose_overrides() {
+    use cmvs_core::format::cpz::{ArchiveIndex, Cpz7Parameters};
+    let root = Root::new();
+    let archive_bytes: Vec<_> = include_str!("../fixtures/cpz7-keyed.hex")
+        .trim()
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect();
+    let keys = Cpz7Parameters::from([0x10203040, 0x89abcdef, 0xfedcba98, 0x76543210]);
+    let index =
+        ArchiveIndex::read_with_cpz7_parameters(&mut std::io::Cursor::new(&archive_bytes), keys)
+            .unwrap();
+    let name = index.entries()[0].name.clone();
+    root.put("b/same.bin", &archive_bytes);
+
+    let paths = BTreeMap::from([
+        ((0x2011, 0), b"a\\".to_vec()),
+        ((0x2011, 1), b"b\\same.bin".to_vec()),
+    ]);
+    let mut archives = ResourceArchives::new(&root.0).unwrap();
+    archives.configure_parameters(&BTreeMap::from([((0x2011, 1), keys)]));
+
+    let read = archives
+        .with_paths(&paths, ResourceKind::Image)
+        .read_with_key(&name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.bytes, b"synthetic CPZ7 payload 0!!!");
+    assert!(read.key.is_some());
+    let archive_key = read.key;
+
+    // A higher-priority loose file returns its bytes with key = None instead of the archive key.
+    let loose_path = root.0.join("a").join(std::str::from_utf8(&name).unwrap());
+    fs::write(&loose_path, b"loose override").unwrap();
+    let loose = archives
+        .with_paths(&paths, ResourceKind::Image)
+        .read_with_key(&name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loose.bytes, b"loose override");
+    assert_eq!(loose.key, None);
+
+    // Removing the loose override restores the archive payload and its original identity.
+    fs::remove_file(&loose_path).unwrap();
+    let restored = archives
+        .with_paths(&paths, ResourceKind::Image)
+        .read_with_key(&name)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.bytes, b"synthetic CPZ7 payload 0!!!");
+    assert_eq!(restored.key, archive_key);
+}

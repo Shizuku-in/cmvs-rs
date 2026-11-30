@@ -612,20 +612,16 @@ fn load_inner(
     }
     // Pre-decryption decoded-cache fast path: skip disk read, CPZ decryption, checksum,
     // and content hashing when this immutable archive entry is already decoded.
-    let located = if reference_read {
-        None
-    } else {
-        match source.lookup_entry(name)? {
-            EntryLookup::Hit {
-                image,
-                identity,
-                entry,
-                refs,
-            } => return Ok(Some((image, Some(identity), Some((entry, refs))))),
-            EntryLookup::Miss(key) => Some(key),
-            EntryLookup::None => None,
-        }
-    };
+    if !reference_read
+        && let EntryLookup::Hit {
+            image,
+            identity,
+            entry,
+            refs,
+        } = source.lookup_entry(name)?
+    {
+        return Ok(Some((image, Some(identity), Some((entry, refs)))));
+    }
     if reference_read
         && let Err(error) = source.cache_next_read()
         && !error.is::<UnsupportedNextReadCache>()
@@ -644,9 +640,8 @@ fn load_inner(
             .into());
         }
     };
-    // For `reference_read`, `read_image` may have served bytes from the `0x203f` raw cache
-    // rather than the currently registered archive; use the read's recorded provenance.
-    let located = if reference_read { read.origin } else { located };
+    // Always alias under the provenance returned by the actual read (including `0x203f` hits).
+    let located = read.origin;
     load_from_read(source, name, read, located, chain, budget)
 }
 
@@ -1116,6 +1111,16 @@ mod decoded_cache_tests {
                 _name: &[u8],
             ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
                 Ok(Some(self.bytes.clone()))
+            }
+            fn read_with_key(
+                &mut self,
+                _name: &[u8],
+            ) -> Result<Option<crate::resources::ResourceRead>, Box<dyn Error + Send + Sync>>
+            {
+                Ok(Some(crate::resources::ResourceRead {
+                    bytes: self.bytes.clone(),
+                    key: self.origin,
+                }))
             }
             fn locate(
                 &mut self,

@@ -91,10 +91,10 @@ impl Cache {
     ) -> Result<Option<ImageRead>, Box<dyn Error + Send + Sync>> {
         // The original resets +24792 before lookup, including missing/failed reads.
         if !std::mem::take(&mut self.armed) {
-            return Ok(source.read(name)?.map(|bytes| ImageRead {
-                bytes,
+            return Ok(source.read_with_key(name)?.map(|read| ImageRead {
+                bytes: read.bytes,
                 cache_key: None,
-                origin: None,
+                origin: read.key,
             }));
         }
         let key = lookup_key(name)?;
@@ -106,14 +106,13 @@ impl Cache {
                 origin: entry.origin,
             }));
         }
-        let origin = source.locate(name)?;
-        let Some(bytes) = source.read(name)? else {
+        let Some(read) = source.read_with_key(name)? else {
             return Ok(None);
         };
         Ok(Some(ImageRead {
-            bytes,
+            bytes: read.bytes,
             cache_key: Some(key),
-            origin,
+            origin: read.key,
         }))
     }
     pub(super) fn finish(&mut self, read: ImageRead) {

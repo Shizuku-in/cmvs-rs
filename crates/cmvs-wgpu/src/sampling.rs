@@ -61,39 +61,47 @@ impl Sampling {
     }
 }
 
-pub(super) struct Mipmaps(wgpu::RenderPipeline);
+pub(super) struct Mipmaps {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
 impl Mipmaps {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite mipmaps"),
             source: wgpu::ShaderSource::Wgsl(include_str!("mipmaps.wgsl").into()),
         });
-        Self(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("sprite mipmaps"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
-                }),
-                multiview_mask: None,
-                cache: None,
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprite mipmaps"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
             }),
-        )
+            multiview_mask: None,
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        Self { pipeline, layout }
     }
 
-    pub fn generate(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) {
         let view = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 base_mip_level: level,
@@ -101,14 +109,12 @@ impl Mipmaps {
                 ..Default::default()
             })
         };
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let layout = self.0.get_bind_group_layout(0);
         let mut source = view(0);
         for level in 1..texture.mip_level_count() {
             let target = view(level);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mipmap source"),
-                layout: &layout,
+                layout: &self.layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&source),
@@ -127,12 +133,17 @@ impl Mipmaps {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.0);
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             source = target;
         }
+    }
+
+    pub fn generate(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.encode(device, &mut encoder, texture);
         queue.submit([encoder.finish()]);
     }
 }
