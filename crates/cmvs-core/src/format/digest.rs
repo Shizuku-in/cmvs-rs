@@ -52,15 +52,23 @@ impl Sha256 {
     }
     pub fn update(&mut self, mut data: &[u8]) {
         self.length = self.length.wrapping_add(data.len() as u64);
-        while !data.is_empty() {
+        if self.buffered != 0 {
             let take = (64 - self.buffered).min(data.len());
             self.block[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
             self.buffered += take;
             data = &data[take..];
             if self.buffered == 64 {
-                compress(&mut self.state, &self.block);
+                compress_blocks(&mut self.state, std::slice::from_ref(&self.block));
                 self.buffered = 0;
             }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        if !blocks.is_empty() {
+            compress_blocks(&mut self.state, blocks);
+        }
+        if !rest.is_empty() {
+            self.block[..rest.len()].copy_from_slice(rest);
+            self.buffered = rest.len();
         }
     }
     pub fn finish(mut self) -> [u8; 32] {
@@ -78,7 +86,96 @@ impl Sha256 {
     }
 }
 
-fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if cfg!(target_feature = "sha2") || std::arch::is_aarch64_feature_detected!("sha2") {
+        // SAFETY: ARMv8 SHA-256 crypto instructions verified above.
+        #[allow(unsafe_code)]
+        unsafe {
+            compress_blocks_sha2(state, blocks);
+        }
+        return;
+    }
+    for block in blocks {
+        compress_scalar(state, block);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_blocks_sha2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn rounds4(
+        abcd: &mut uint32x4_t,
+        efgh: &mut uint32x4_t,
+        w: uint32x4_t,
+        k_ptr: *const u32,
+    ) {
+        // SAFETY: ARMv8 `sha2` enabled; `k_ptr` points to 4 round constants inside `ROUND`.
+        unsafe {
+            let wk = vaddq_u32(w, vld1q_u32(k_ptr));
+            let orig_abcd = *abcd;
+            *abcd = vsha256hq_u32(orig_abcd, *efgh, wk);
+            *efgh = vsha256h2q_u32(*efgh, orig_abcd, wk);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn schedule4(
+        w0: uint32x4_t,
+        w1: uint32x4_t,
+        w2: uint32x4_t,
+        w3: uint32x4_t,
+    ) -> uint32x4_t {
+        // SAFETY: ARMv8 `sha2` enabled.
+        unsafe { vsha256su1q_u32(vsha256su0q_u32(w0, w1), w2, w3) }
+    }
+
+    // SAFETY: `state` has 8 `u32`s, each `block` has 64 bytes, and `ROUND` has 64 `u32`s.
+    unsafe {
+        let mut abcd = vld1q_u32(state.as_ptr());
+        let mut efgh = vld1q_u32(state.as_ptr().add(4));
+        let kp = ROUND.as_ptr();
+
+        for block in blocks {
+            let bp = block.as_ptr();
+            let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bp)));
+            let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bp.add(16))));
+            let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bp.add(32))));
+            let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bp.add(48))));
+
+            let orig_abcd = abcd;
+            let orig_efgh = efgh;
+
+            rounds4(&mut abcd, &mut efgh, m0, kp);
+            rounds4(&mut abcd, &mut efgh, m1, kp.add(4));
+            rounds4(&mut abcd, &mut efgh, m2, kp.add(8));
+            rounds4(&mut abcd, &mut efgh, m3, kp.add(12));
+
+            for r in (16..64).step_by(16) {
+                m0 = schedule4(m0, m1, m2, m3);
+                rounds4(&mut abcd, &mut efgh, m0, kp.add(r));
+                m1 = schedule4(m1, m2, m3, m0);
+                rounds4(&mut abcd, &mut efgh, m1, kp.add(r + 4));
+                m2 = schedule4(m2, m3, m0, m1);
+                rounds4(&mut abcd, &mut efgh, m2, kp.add(r + 8));
+                m3 = schedule4(m3, m0, m1, m2);
+                rounds4(&mut abcd, &mut efgh, m3, kp.add(r + 12));
+            }
+
+            abcd = vaddq_u32(abcd, orig_abcd);
+            efgh = vaddq_u32(efgh, orig_efgh);
+        }
+
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*chunk);
@@ -170,4 +267,80 @@ pub const fn parse_hex(text: &str) -> Option<[u8; 32]> {
         i += 1;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha256_scalar_reference(data: &[u8]) -> [u8; 32] {
+        let mut state = INITIAL;
+        let mut buf = [0u8; 64];
+        let mut len = 0usize;
+        for &b in data {
+            buf[len] = b;
+            len += 1;
+            if len == 64 {
+                compress_scalar(&mut state, &buf);
+                len = 0;
+            }
+        }
+        let bits = (data.len() as u64).wrapping_mul(8);
+        buf[len] = 0x80;
+        len += 1;
+        if len > 56 {
+            buf[len..].fill(0);
+            compress_scalar(&mut state, &buf);
+            len = 0;
+        }
+        buf[len..56].fill(0);
+        buf[56..64].copy_from_slice(&bits.to_be_bytes());
+        compress_scalar(&mut state, &buf);
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_scalar_across_chunk_boundaries() {
+        assert_eq!(
+            to_hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            to_hex(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let payload: Vec<u8> = (0..1027usize)
+            .map(|i| (i.wrapping_mul(131).wrapping_add(17)) as u8)
+            .collect();
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 256, 1027] {
+            let slice = &payload[..len];
+            let expected = sha256_scalar_reference(slice);
+            assert_eq!(sha256(slice), expected, "one-shot len={len}");
+            // Streaming across misaligned chunk sizes exercises buffered + multi-block paths.
+            let mut h = Sha256::new();
+            let mut off = 0;
+            for step in [7usize, 64, 13, 128, 1, 63, 257] {
+                if off >= len {
+                    break;
+                }
+                let end = (off + step).min(len);
+                h.update(&slice[off..end]);
+                off = end;
+            }
+            if off < len {
+                h.update(&slice[off..len]);
+            }
+            assert_eq!(h.finish(), expected, "streaming len={len}");
+        }
+    }
 }

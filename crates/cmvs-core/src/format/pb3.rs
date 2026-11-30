@@ -303,7 +303,7 @@ fn prefix_sum_u8(values: &mut [u8]) {
                 (0, 0)
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             if values.len() >= 16 {
                 // SAFETY: NEON is baseline on AArch64.
@@ -315,7 +315,10 @@ fn prefix_sum_u8(values: &mut [u8]) {
                 (0, 0)
             }
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             (0usize, 0u8)
         }
@@ -383,7 +386,7 @@ unsafe fn prefix_sum_u8_sse2(values: &mut [u8]) -> (usize, u8) {
     (chunks * 16, last)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn prefix_sum_u8_neon(values: &mut [u8]) -> (usize, u8) {

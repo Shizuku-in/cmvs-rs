@@ -46,14 +46,28 @@ pub struct Jbp1 {
 }
 
 /// `(c * v) >> 16` with the 32-bit wrapping multiply and arithmetic shift of the original.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 #[inline(always)]
 fn scale(c: i32, v: i32) -> i32 {
     c.wrapping_mul(v) >> 16
 }
 
 /// The odd half shared by both IDCT passes, from inputs 1, 3, 5, 7.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 #[inline(always)]
 fn odd(x1: i32, x3: i32, x5: i32, x7: i32) -> [i32; 4] {
     let a = scale(77062, x5.wrapping_add(x1).wrapping_add(x7).wrapping_add(x3));
@@ -70,7 +84,14 @@ fn odd(x1: i32, x3: i32, x5: i32, x7: i32) -> [i32; 4] {
 }
 
 /// The even half: [x0+x4 ± t2, x0-x4 ± t6] from inputs 0, 2, 4, 6.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 #[inline(always)]
 fn even(x0: i32, x2: i32, x4: i32, x6: i32) -> [i32; 4] {
     let z = scale(35467, x2.wrapping_add(x6));
@@ -108,7 +129,11 @@ fn idct(block: &mut [i16; 64], quant: &[u8; 64], dc_only: bool, ac_cols: u8) {
         }
         return;
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     {
         // SAFETY: NEON is baseline on AArch64; fixed-size 64-element arrays.
         #[allow(unsafe_code)]
@@ -116,11 +141,22 @@ fn idct(block: &mut [i16; 64], quant: &[u8; 64], dc_only: bool, ac_cols: u8) {
             idct_neon(block, quant, ac_cols);
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
     idct_scalar(block, quant, ac_cols);
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 fn idct_scalar(block: &mut [i16; 64], quant: &[u8; 64], ac_cols: u8) {
     for c in 0..8 {
         if ac_cols & (1 << c) == 0 {
@@ -333,7 +369,11 @@ unsafe fn idct_avx2(block: &mut [i16; 64], quant: &[u8; 64], ac_cols: u8) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn idct_neon(block: &mut [i16; 64], quant: &[u8; 64], ac_cols: u8) {
@@ -384,104 +424,124 @@ unsafe fn idct_neon(block: &mut [i16; 64], quant: &[u8; 64], ac_cols: u8) {
     }
 
     #[inline(always)]
-    unsafe fn transpose_4x4(r: [int32x4_t; 4]) -> [int32x4_t; 4] {
+    unsafe fn transpose_4x8_s16(r: [int16x8_t; 4]) -> [int16x8_t; 4] {
+        // Self-inverse 4x8 <-> 8x4 16-bit transpose (8 instructions instead of two 32-bit 4x4s):
+        // maps 4 rows `[r_i0..r_i7]` to 4 packed column pairs `[col_k | col_{k+4}]`, and vice versa.
         // SAFETY: NEON baseline on AArch64.
         unsafe {
-            let t0 = vreinterpretq_s64_s32(vtrn1q_s32(r[0], r[1]));
-            let t1 = vreinterpretq_s64_s32(vtrn2q_s32(r[0], r[1]));
-            let t2 = vreinterpretq_s64_s32(vtrn1q_s32(r[2], r[3]));
-            let t3 = vreinterpretq_s64_s32(vtrn2q_s32(r[2], r[3]));
+            let a0 = vreinterpretq_s32_s16(vtrn1q_s16(r[0], r[1]));
+            let a1 = vreinterpretq_s32_s16(vtrn2q_s16(r[0], r[1]));
+            let a2 = vreinterpretq_s32_s16(vtrn1q_s16(r[2], r[3]));
+            let a3 = vreinterpretq_s32_s16(vtrn2q_s16(r[2], r[3]));
             [
-                vreinterpretq_s32_s64(vzip1q_s64(t0, t2)),
-                vreinterpretq_s32_s64(vzip1q_s64(t1, t3)),
-                vreinterpretq_s32_s64(vzip2q_s64(t0, t2)),
-                vreinterpretq_s32_s64(vzip2q_s64(t1, t3)),
+                vreinterpretq_s16_s32(vtrn1q_s32(a0, a2)),
+                vreinterpretq_s16_s32(vtrn1q_s32(a1, a3)),
+                vreinterpretq_s16_s32(vtrn2q_s32(a0, a2)),
+                vreinterpretq_s16_s32(vtrn2q_s32(a1, a3)),
             ]
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn row_pass_4(r: [int16x8_t; 4], dst: *mut i16) {
+        // SAFETY: NEON baseline on AArch64; `dst` points to 32 writable `i16`s (4 rows of 8).
+        unsafe {
+            let [b0, b1, b2, b3] = transpose_4x8_s16(r);
+            let [e0, e1, e2, e3] = even_v(
+                vmovl_s16(vget_low_s16(b0)),
+                vmovl_s16(vget_low_s16(b2)),
+                vmovl_high_s16(b0),
+                vmovl_high_s16(b2),
+            );
+            let [o0, o1, o2, o3] = odd_v(
+                vmovl_s16(vget_low_s16(b1)),
+                vmovl_s16(vget_low_s16(b3)),
+                vmovl_high_s16(b1),
+                vmovl_high_s16(b3),
+            );
+            let p0 = vshrn_high_n_s32::<3>(vshrn_n_s32::<3>(vaddq_s32(e0, o0)), vsubq_s32(e3, o3));
+            let p1 = vshrn_high_n_s32::<3>(vshrn_n_s32::<3>(vaddq_s32(e1, o1)), vsubq_s32(e2, o2));
+            let p2 = vshrn_high_n_s32::<3>(vshrn_n_s32::<3>(vaddq_s32(e2, o2)), vsubq_s32(e1, o1));
+            let p3 = vshrn_high_n_s32::<3>(vshrn_n_s32::<3>(vaddq_s32(e3, o3)), vsubq_s32(e0, o0));
+            let [out0, out1, out2, out3] = transpose_4x8_s16([p0, p1, p2, p3]);
+            vst1q_s16(dst, out0);
+            vst1q_s16(dst.add(8), out1);
+            vst1q_s16(dst.add(16), out2);
+            vst1q_s16(dst.add(24), out3);
         }
     }
 
     // SAFETY: `block` has 64 `i16`s and `quant` has 64 `u8`s (8 rows of 8).
     unsafe {
-        // Column pass: 4 columns at a time (half = 0 for cols 0..4, half = 4 for cols 4..8).
-        // Always load `quant` at `r * 8` (8 bytes strictly within 0..64) and select the
-        // low or high 4 lanes so `r == 7, half == 4` never reads past the 64-byte array.
-        for half in [0usize, 4] {
-            let load_quant = |r: usize| -> int32x4_t {
-                let q16 = vmovl_u8(vld1_u8(quant.as_ptr().add(r * 8)));
-                let q32 = if half == 0 {
-                    vmovl_u16(vget_low_u16(q16))
-                } else {
-                    vmovl_high_u16(q16)
-                };
-                vreinterpretq_s32_u32(q32)
-            };
-            if ac_cols & (0x0f << half) == 0 {
-                let b0 = vmovl_s16(vld1_s16(block.as_ptr().add(half)));
-                let v0 = vmovn_s32(vmulq_s32(b0, load_quant(0)));
-                for r in 0..8 {
-                    vst1_s16(block.as_mut_ptr().add(r * 8 + half), v0);
-                }
-                continue;
-            }
-            let load = |r: usize| -> int32x4_t {
-                let b = vmovl_s16(vld1_s16(block.as_ptr().add(r * 8 + half)));
-                vmulq_s32(b, load_quant(r))
-            };
-            let [e0, e1, e2, e3] = even_v(load(0), load(2), load(4), load(6));
-            let [o0, o1, o2, o3] = odd_v(load(1), load(3), load(5), load(7));
-            let out = [
-                vaddq_s32(e0, o0),
-                vaddq_s32(e1, o1),
-                vaddq_s32(e2, o2),
-                vaddq_s32(e3, o3),
-                vsubq_s32(e3, o3),
-                vsubq_s32(e2, o2),
-                vsubq_s32(e1, o1),
-                vsubq_s32(e0, o0),
-            ];
-            for (r, v) in out.into_iter().enumerate() {
-                vst1_s16(block.as_mut_ptr().add(r * 8 + half), vmovn_s32(v));
-            }
-        }
-        // Row pass: 4 rows at a time using register-resident 4x4 transposes.
+        // Column pass: pack all 8 transformed rows into 8 `int16x8_t` registers (half the
+        // register footprint of separate 64-bit lo/hi halves) and keep everything register-
+        // resident across passes. `vmovl_u8` produces lanes in 0..=255 (non-negative as `i16`),
+        // so `vmull_s16` / `vmull_high_s16` multiplies `block * quant` into `int32x4_t` directly.
         let bp = block.as_ptr();
+        let qp = quant.as_ptr();
+        let b0_full = vld1q_s16(bp);
+        let q0_full = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(qp)));
+        let d0_lo = vmull_s16(vget_low_s16(b0_full), vget_low_s16(q0_full));
+        let d0_hi = vmull_high_s16(b0_full, q0_full);
+
+        let col_lo: [int16x4_t; 8] = if ac_cols & 0x0f == 0 {
+            [vmovn_s32(d0_lo); 8]
+        } else {
+            let load_lo = |r: usize| -> int32x4_t {
+                let b = vld1_s16(bp.add(r * 8));
+                let q = vget_low_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(qp.add(r * 8)))));
+                vmull_s16(b, q)
+            };
+            let [e0, e1, e2, e3] = even_v(d0_lo, load_lo(2), load_lo(4), load_lo(6));
+            let [o0, o1, o2, o3] = odd_v(load_lo(1), load_lo(3), load_lo(5), load_lo(7));
+            [
+                vmovn_s32(vaddq_s32(e0, o0)),
+                vmovn_s32(vaddq_s32(e1, o1)),
+                vmovn_s32(vaddq_s32(e2, o2)),
+                vmovn_s32(vaddq_s32(e3, o3)),
+                vmovn_s32(vsubq_s32(e3, o3)),
+                vmovn_s32(vsubq_s32(e2, o2)),
+                vmovn_s32(vsubq_s32(e1, o1)),
+                vmovn_s32(vsubq_s32(e0, o0)),
+            ]
+        };
+
+        let rows: [int16x8_t; 8] = if ac_cols & 0xf0 == 0 {
+            let v0 = vmovn_s32(d0_hi);
+            [
+                vcombine_s16(col_lo[0], v0),
+                vcombine_s16(col_lo[1], v0),
+                vcombine_s16(col_lo[2], v0),
+                vcombine_s16(col_lo[3], v0),
+                vcombine_s16(col_lo[4], v0),
+                vcombine_s16(col_lo[5], v0),
+                vcombine_s16(col_lo[6], v0),
+                vcombine_s16(col_lo[7], v0),
+            ]
+        } else {
+            let load_hi = |r: usize| -> int32x4_t {
+                let b = vld1q_s16(bp.add(r * 8));
+                let q = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(qp.add(r * 8))));
+                vmull_high_s16(b, q)
+            };
+            let [e0, e1, e2, e3] = even_v(d0_hi, load_hi(2), load_hi(4), load_hi(6));
+            let [o0, o1, o2, o3] = odd_v(load_hi(1), load_hi(3), load_hi(5), load_hi(7));
+            [
+                vmovn_high_s32(col_lo[0], vaddq_s32(e0, o0)),
+                vmovn_high_s32(col_lo[1], vaddq_s32(e1, o1)),
+                vmovn_high_s32(col_lo[2], vaddq_s32(e2, o2)),
+                vmovn_high_s32(col_lo[3], vaddq_s32(e3, o3)),
+                vmovn_high_s32(col_lo[4], vsubq_s32(e3, o3)),
+                vmovn_high_s32(col_lo[5], vsubq_s32(e2, o2)),
+                vmovn_high_s32(col_lo[6], vsubq_s32(e1, o1)),
+                vmovn_high_s32(col_lo[7], vsubq_s32(e0, o0)),
+            ]
+        };
+
+        // Row pass: 4 rows at a time directly from register-resident `rows`.
         let dst = block.as_mut_ptr();
-        for r_base in [0usize, 4] {
-            let r0 = vld1q_s16(bp.add(r_base * 8));
-            let r1 = vld1q_s16(bp.add((r_base + 1) * 8));
-            let r2 = vld1q_s16(bp.add((r_base + 2) * 8));
-            let r3 = vld1q_s16(bp.add((r_base + 3) * 8));
-            let [c0, c1, c2, c3] = transpose_4x4([
-                vmovl_s16(vget_low_s16(r0)),
-                vmovl_s16(vget_low_s16(r1)),
-                vmovl_s16(vget_low_s16(r2)),
-                vmovl_s16(vget_low_s16(r3)),
-            ]);
-            let [c4, c5, c6, c7] = transpose_4x4([
-                vmovl_high_s16(r0),
-                vmovl_high_s16(r1),
-                vmovl_high_s16(r2),
-                vmovl_high_s16(r3),
-            ]);
-            let [e0, e1, e2, e3] = even_v(c0, c2, c4, c6);
-            let [o0, o1, o2, o3] = odd_v(c1, c3, c5, c7);
-            let y0 = vshrq_n_s32::<3>(vaddq_s32(e0, o0));
-            let y1 = vshrq_n_s32::<3>(vaddq_s32(e1, o1));
-            let y2 = vshrq_n_s32::<3>(vaddq_s32(e2, o2));
-            let y3 = vshrq_n_s32::<3>(vaddq_s32(e3, o3));
-            let y4 = vshrq_n_s32::<3>(vsubq_s32(e3, o3));
-            let y5 = vshrq_n_s32::<3>(vsubq_s32(e2, o2));
-            let y6 = vshrq_n_s32::<3>(vsubq_s32(e1, o1));
-            let y7 = vshrq_n_s32::<3>(vsubq_s32(e0, o0));
-            let out_lo = transpose_4x4([y0, y1, y2, y3]);
-            let out_hi = transpose_4x4([y4, y5, y6, y7]);
-            for k in 0..4 {
-                vst1q_s16(
-                    dst.add((r_base + k) * 8),
-                    vcombine_s16(vmovn_s32(out_lo[k]), vmovn_s32(out_hi[k])),
-                );
-            }
-        }
+        row_pass_4([rows[0], rows[1], rows[2], rows[3]], dst);
+        row_pass_4([rows[4], rows[5], rows[6], rows[7]], dst.add(32));
     }
 }
 
@@ -501,17 +561,32 @@ pub(crate) fn ycbcr_row_to_rgba<const CHECK_BOUNDS: bool>(
         #[allow(unsafe_code)]
         return unsafe { ycbcr_row_to_rgba_avx2::<CHECK_BOUNDS>(luma, cb, cr, out) };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     {
         // SAFETY: NEON is baseline on AArch64; fixed-size arrays.
         #[allow(unsafe_code)]
         return unsafe { ycbcr_row_to_rgba_neon::<CHECK_BOUNDS>(luma, cb, cr, out) };
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
     ycbcr_row_to_rgba_scalar::<CHECK_BOUNDS>(luma, cb, cr, out)
 }
 
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
 fn ycbcr_row_to_rgba_scalar<const CHECK_BOUNDS: bool>(
     luma: &[i16; 16],
     cb: &[i16; 8],
@@ -562,7 +637,7 @@ fn ycbcr_row_to_rgba_scalar<const CHECK_BOUNDS: bool>(
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
-unsafe fn ycbcr_row_to_rgba_avx2<const CHECK_BOUNDS: bool>(
+pub(crate) unsafe fn ycbcr_row_to_rgba_avx2<const CHECK_BOUNDS: bool>(
     luma: &[i16; 16],
     cb: &[i16; 8],
     cr: &[i16; 8],
@@ -652,13 +727,94 @@ unsafe fn ycbcr_row_to_rgba_avx2<const CHECK_BOUNDS: bool>(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn ycbcr_row_to_rgba_neon<const CHECK_BOUNDS: bool>(
     luma: &[i16; 16],
     cb: &[i16; 8],
     cr: &[i16; 8],
+    out: &mut [u8; 64],
+) -> bool {
+    use std::arch::aarch64::vdupq_n_u8;
+    // SAFETY: NEON baseline on AArch64; fixed-size arrays.
+    unsafe { ycbcr_row_to_rgba_neon_with_alpha::<CHECK_BOUNDS>(luma, cb, cr, vdupq_n_u8(255), out) }
+}
+
+/// Converts 16 JBPE YCbCr 4:2:0 pixels together with 16 signed alpha samples (`-128..=383`)
+/// directly into 64 RGBA bytes on AArch64 NEON, rejecting any alpha sample outside `-128..=383`.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[inline(always)]
+pub(crate) fn ycbcr_row_to_rgba_alpha_neon(
+    luma: &[i16; 16],
+    cb: &[i16; 8],
+    cr: &[i16; 8],
+    alpha_lo: &[i16; 8],
+    alpha_hi: &[i16; 8],
+    out: &mut [u8; 64],
+) -> Result<(), FormatError> {
+    // SAFETY: NEON is baseline on AArch64; all inputs and output are fixed-size arrays.
+    #[allow(unsafe_code)]
+    unsafe {
+        ycbcr_row_to_rgba_alpha_neon_inner(luma, cb, cr, alpha_lo, alpha_hi, out)
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn ycbcr_row_to_rgba_alpha_neon_inner(
+    luma: &[i16; 16],
+    cb: &[i16; 8],
+    cr: &[i16; 8],
+    alpha_lo: &[i16; 8],
+    alpha_hi: &[i16; 8],
+    out: &mut [u8; 64],
+) -> Result<(), FormatError> {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON baseline on AArch64; fixed-size arrays.
+    unsafe {
+        let a0 = vld1q_s16(alpha_lo.as_ptr());
+        let a1 = vld1q_s16(alpha_hi.as_ptr());
+        let lo_bound = vdupq_n_s16(-128);
+        let hi_bound = vdupq_n_s16(383);
+        let bad0 = vorrq_u16(vcltq_s16(a0, lo_bound), vcgtq_s16(a0, hi_bound));
+        let bad1 = vorrq_u16(vcltq_s16(a1, lo_bound), vcgtq_s16(a1, hi_bound));
+        if vmaxvq_u16(vorrq_u16(bad0, bad1)) != 0 {
+            return Err(FormatError(
+                "JBPE alpha sample outside the verified clamp table",
+            ));
+        }
+        let alpha = vcombine_u8(vqmovun_s16(a0), vqmovun_s16(a1));
+        ycbcr_row_to_rgba_neon_with_alpha::<false>(luma, cb, cr, alpha, out);
+        Ok(())
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn ycbcr_row_to_rgba_neon_with_alpha<const CHECK_BOUNDS: bool>(
+    luma: &[i16; 16],
+    cb: &[i16; 8],
+    cr: &[i16; 8],
+    alpha: std::arch::aarch64::uint8x16_t,
     out: &mut [u8; 64],
 ) -> bool {
     use std::arch::aarch64::*;
@@ -737,7 +893,7 @@ unsafe fn ycbcr_row_to_rgba_neon<const CHECK_BOUNDS: bool>(
                 vcombine_u8(r_bytes[0], r_bytes[1]),
                 vcombine_u8(g_bytes[0], g_bytes[1]),
                 vcombine_u8(b_bytes[0], b_bytes[1]),
-                vdupq_n_u8(255),
+                alpha,
             ),
         );
         false
@@ -761,6 +917,33 @@ impl Default for Jbp1Mcu {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn render_jbp1_mcu_interior_avx2(
+    samples: &[[i16; 64]; 6],
+    mut row_at: usize,
+    row_stride: usize,
+    rgba: &mut [u8],
+) -> bool {
+    let mut outside = false;
+    for y in 0..16 {
+        let mut luma = [0i16; 16];
+        let luma_row = (y & 7) * 8;
+        let luma_top = (y >> 3) * 2;
+        luma[..8].copy_from_slice(&samples[luma_top][luma_row..luma_row + 8]);
+        luma[8..].copy_from_slice(&samples[luma_top + 1][luma_row..luma_row + 8]);
+        let chroma_row = (y >> 1) * 8;
+        let cb: &[i16; 8] = samples[4][chroma_row..chroma_row + 8].try_into().unwrap();
+        let cr: &[i16; 8] = samples[5][chroma_row..chroma_row + 8].try_into().unwrap();
+        let dst: &mut [u8; 64] = (&mut rgba[row_at..row_at + 64]).try_into().unwrap();
+        // SAFETY: AVX2 enabled by caller; fixed-size arrays.
+        outside |= unsafe { ycbcr_row_to_rgba_avx2::<true>(&luma, cb, cr, dst) };
+        row_at += row_stride;
+    }
+    outside
+}
+
 #[inline(always)]
 fn render_jbp1_mcu(
     samples: &[[i16; 64]; 6],
@@ -776,6 +959,17 @@ fn render_jbp1_mcu(
     if cols == 16 && y0 + 16 <= stored_height {
         let mut row_at = ((y0 - y_base) * stored_width + mx * 16) * 4;
         let row_stride = stored_width * 4;
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified once for the entire 16-row MCU.
+            #[allow(unsafe_code)]
+            let outside =
+                unsafe { render_jbp1_mcu_interior_avx2(samples, row_at, row_stride, rgba) };
+            if outside {
+                return Err(FormatError("JBP1 sample outside the original clamp table"));
+            }
+            return Ok(());
+        }
         for y in 0..16 {
             let mut luma = [0i16; 16];
             let luma_row = (y & 7) * 8;

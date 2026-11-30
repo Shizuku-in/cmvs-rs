@@ -114,7 +114,7 @@ pub(crate) fn convert_row_pair(
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         let chunks = pairs / 8;
         if chunks > 0 {
@@ -189,7 +189,11 @@ pub(crate) fn convert_row_pair(
         }
     }
 
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_os = "vita")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_os = "vita"
+    )))]
     convert_pair_scalar(luma0, luma1, cb, cr, out0, out1);
 }
 
@@ -258,7 +262,7 @@ fn convert_pairs(luma: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
             let simd_cb = &cb[..simd_pairs];
             let simd_cr = &cr[..simd_pairs];
             let simd_out = &mut out[..simd_pairs * 8];
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             // SAFETY: Advanced SIMD is enabled by supported AArch64 targets. The
             // checked slices cover `chunks * 16` luma bytes, `chunks * 8` chroma
             // bytes per plane, and `chunks * 64` exclusive output bytes.
@@ -287,7 +291,10 @@ fn convert_pairs(luma: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
                     chunks,
                 );
             }
-            #[cfg(not(any(target_arch = "aarch64", target_os = "vita")))]
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                target_os = "vita"
+            )))]
             convert_pairs_scalar(simd_luma, simd_cb, simd_cr, simd_out);
         }
 
@@ -760,7 +767,7 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[allow(unsafe_code)]
 mod neon {
     use std::arch::aarch64::*;
@@ -770,45 +777,47 @@ mod neon {
     unsafe fn neon_finish_row(
         luma: *const u8,
         out: *mut u8,
-        r0: int32x4_t,
-        r1: int32x4_t,
-        r2: int32x4_t,
-        r3: int32x4_t,
-        g0: int32x4_t,
-        g1: int32x4_t,
-        g2: int32x4_t,
-        g3: int32x4_t,
-        b0: int32x4_t,
-        b1: int32x4_t,
-        b2: int32x4_t,
-        b3: int32x4_t,
-        c298: int16x8_t,
-        bias: int32x4_t,
+        cb_lo: int16x8_t,
+        cb_hi: int16x8_t,
+        cr_lo: int16x8_t,
+        cr_hi: int16x8_t,
+        r_c_lo: int16x8_t,
+        r_c_hi: int16x8_t,
+        g_c_lo: int16x8_t,
+        g_c_hi: int16x8_t,
+        k42: int16x8_t,
+        neg_k4640: int16x8_t,
         alpha: uint8x16_t,
     ) {
-        // SAFETY: caller guarantees valid 16-byte luma and 64-byte output spans.
+        // SAFETY: caller guarantees NEON and valid 16-byte luma / 64-byte output spans.
+        // Exact 16-bit algebraic split matching `x86::sse2_finish_row`:
+        //   yc = 42*y - 4640 in [-4640, 6070], so every (yc + chroma_term) stays
+        //   strictly inside [-24224, 25501] without i16 overflow.
         unsafe {
             let vy = vld1q_u8(luma);
             let y_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy)));
             let y_hi = vreinterpretq_s16_u16(vmovl_high_u8(vy));
-            let l0 = vaddq_s32(vmull_s16(vget_low_s16(y_lo), vget_low_s16(c298)), bias);
-            let l1 = vaddq_s32(vmull_high_s16(y_lo, c298), bias);
-            let l2 = vaddq_s32(vmull_s16(vget_low_s16(y_hi), vget_low_s16(c298)), bias);
-            let l3 = vaddq_s32(vmull_high_s16(y_hi, c298), bias);
+            let yc_lo = vmlaq_s16(neg_k4640, y_lo, k42);
+            let yc_hi = vmlaq_s16(neg_k4640, y_hi, k42);
 
-            let channel = |c0, c1, c2, c3| {
-                let s0 = vshrq_n_s32::<8>(vaddq_s32(l0, c0));
-                let s1 = vshrq_n_s32::<8>(vaddq_s32(l1, c1));
-                let s2 = vshrq_n_s32::<8>(vaddq_s32(l2, c2));
-                let s3 = vshrq_n_s32::<8>(vaddq_s32(l3, c3));
-                let n_lo = vcombine_s16(vmovn_s32(s0), vmovn_s32(s1));
-                let n_hi = vcombine_s16(vmovn_s32(s2), vmovn_s32(s3));
-                vcombine_u8(vqmovun_s16(n_lo), vqmovun_s16(n_hi))
-            };
+            let r_lo = vsraq_n_s16::<8>(vaddq_s16(y_lo, cr_lo), vaddq_s16(yc_lo, r_c_lo));
+            let r_hi = vsraq_n_s16::<8>(vaddq_s16(y_hi, cr_hi), vaddq_s16(yc_hi, r_c_hi));
 
-            let r = channel(r0, r1, r2, r3);
-            let g = channel(g0, g1, g2, g3);
-            let b = channel(b0, b1, b2, b3);
+            let g_lo = vsraq_n_s16::<8>(vsubq_s16(y_lo, cr_lo), vaddq_s16(yc_lo, g_c_lo));
+            let g_hi = vsraq_n_s16::<8>(vsubq_s16(y_hi, cr_hi), vaddq_s16(yc_hi, g_c_hi));
+
+            let b_lo = vsraq_n_s16::<8>(
+                vaddq_s16(y_lo, vshlq_n_s16::<1>(cb_lo)),
+                vaddq_s16(yc_lo, vshlq_n_s16::<2>(cb_lo)),
+            );
+            let b_hi = vsraq_n_s16::<8>(
+                vaddq_s16(y_hi, vshlq_n_s16::<1>(cb_hi)),
+                vaddq_s16(yc_hi, vshlq_n_s16::<2>(cb_hi)),
+            );
+
+            let r = vcombine_u8(vqmovun_s16(r_lo), vqmovun_s16(r_hi));
+            let g = vcombine_u8(vqmovun_s16(g_lo), vqmovun_s16(g_hi));
+            let b = vcombine_u8(vqmovun_s16(b_lo), vqmovun_s16(b_hi));
             vst4q_u8(out, uint8x16x4_t(r, g, b, alpha));
         }
     }
@@ -826,50 +835,33 @@ mod neon {
     ) {
         // SAFETY: caller guarantees valid non-aliasing spans for `chunks` iterations.
         unsafe {
-            let c298 = vdupq_n_s16(298);
-            let bias = vdupq_n_s32(-4640);
             let c128 = vdupq_n_s16(128);
-            let c409 = vdupq_n_s16(409);
-            let c_neg100 = vdupq_n_s16(-100);
-            let c208 = vdupq_n_s16(208);
-            let c516 = vdupq_n_s16(516);
+            let k42 = vdupq_n_s16(42);
+            let neg_k4640 = vdupq_n_s16(-4640);
+            let k153 = vdupq_n_s16(153);
+            let k100 = vdupq_n_s16(100);
+            let k48 = vdupq_n_s16(48);
             let alpha = vdupq_n_u8(255);
 
             for _ in 0..chunks {
                 let cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cb))), c128);
                 let cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cr))), c128);
-
-                let cb_lo = vget_low_s16(cb16);
-                let cr_lo = vget_low_s16(cr16);
-                let r_ch_03 = vmull_s16(cr_lo, vget_low_s16(c409));
-                let g_ch_03 = vmlsl_s16(
-                    vmull_s16(cb_lo, vget_low_s16(c_neg100)),
-                    cr_lo,
-                    vget_low_s16(c208),
-                );
-                let b_ch_03 = vmull_s16(cb_lo, vget_low_s16(c516));
-
-                let r_ch_47 = vmull_high_s16(cr16, c409);
-                let g_ch_47 = vmlsl_high_s16(vmull_high_s16(cb16, c_neg100), cr16, c208);
-                let b_ch_47 = vmull_high_s16(cb16, c516);
+                let r_c = vmulq_s16(cr16, k153);
+                let g_c = vmlsq_s16(vmulq_s16(cr16, k48), cb16, k100);
 
                 neon_finish_row(
                     luma,
                     out,
-                    vzip1q_s32(r_ch_03, r_ch_03),
-                    vzip2q_s32(r_ch_03, r_ch_03),
-                    vzip1q_s32(r_ch_47, r_ch_47),
-                    vzip2q_s32(r_ch_47, r_ch_47),
-                    vzip1q_s32(g_ch_03, g_ch_03),
-                    vzip2q_s32(g_ch_03, g_ch_03),
-                    vzip1q_s32(g_ch_47, g_ch_47),
-                    vzip2q_s32(g_ch_47, g_ch_47),
-                    vzip1q_s32(b_ch_03, b_ch_03),
-                    vzip2q_s32(b_ch_03, b_ch_03),
-                    vzip1q_s32(b_ch_47, b_ch_47),
-                    vzip2q_s32(b_ch_47, b_ch_47),
-                    c298,
-                    bias,
+                    vzip1q_s16(cb16, cb16),
+                    vzip2q_s16(cb16, cb16),
+                    vzip1q_s16(cr16, cr16),
+                    vzip2q_s16(cr16, cr16),
+                    vzip1q_s16(r_c, r_c),
+                    vzip2q_s16(r_c, r_c),
+                    vzip1q_s16(g_c, g_c),
+                    vzip2q_s16(g_c, g_c),
+                    k42,
+                    neg_k4640,
                     alpha,
                 );
 
@@ -894,51 +886,36 @@ mod neon {
     ) {
         // SAFETY: caller guarantees valid non-aliasing spans for `chunks` iterations.
         unsafe {
-            let c298 = vdupq_n_s16(298);
-            let bias = vdupq_n_s32(-4640);
             let c128 = vdupq_n_s16(128);
-            let c409 = vdupq_n_s16(409);
-            let c_neg100 = vdupq_n_s16(-100);
-            let c208 = vdupq_n_s16(208);
-            let c516 = vdupq_n_s16(516);
+            let k42 = vdupq_n_s16(42);
+            let neg_k4640 = vdupq_n_s16(-4640);
+            let k153 = vdupq_n_s16(153);
+            let k100 = vdupq_n_s16(100);
+            let k48 = vdupq_n_s16(48);
             let alpha = vdupq_n_u8(255);
 
             for _ in 0..chunks {
                 let cb16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cb))), c128);
                 let cr16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cr))), c128);
+                let r_c = vmulq_s16(cr16, k153);
+                let g_c = vmlsq_s16(vmulq_s16(cr16, k48), cb16, k100);
 
-                let cb_lo = vget_low_s16(cb16);
-                let cr_lo = vget_low_s16(cr16);
-                let r_ch_03 = vmull_s16(cr_lo, vget_low_s16(c409));
-                let g_ch_03 = vmlsl_s16(
-                    vmull_s16(cb_lo, vget_low_s16(c_neg100)),
-                    cr_lo,
-                    vget_low_s16(c208),
-                );
-                let b_ch_03 = vmull_s16(cb_lo, vget_low_s16(c516));
-
-                let r_ch_47 = vmull_high_s16(cr16, c409);
-                let g_ch_47 = vmlsl_high_s16(vmull_high_s16(cb16, c_neg100), cr16, c208);
-                let b_ch_47 = vmull_high_s16(cb16, c516);
-
-                let r0 = vzip1q_s32(r_ch_03, r_ch_03);
-                let r1 = vzip2q_s32(r_ch_03, r_ch_03);
-                let r2 = vzip1q_s32(r_ch_47, r_ch_47);
-                let r3 = vzip2q_s32(r_ch_47, r_ch_47);
-                let g0 = vzip1q_s32(g_ch_03, g_ch_03);
-                let g1 = vzip2q_s32(g_ch_03, g_ch_03);
-                let g2 = vzip1q_s32(g_ch_47, g_ch_47);
-                let g3 = vzip2q_s32(g_ch_47, g_ch_47);
-                let b0 = vzip1q_s32(b_ch_03, b_ch_03);
-                let b1 = vzip2q_s32(b_ch_03, b_ch_03);
-                let b2 = vzip1q_s32(b_ch_47, b_ch_47);
-                let b3 = vzip2q_s32(b_ch_47, b_ch_47);
+                let cb_lo = vzip1q_s16(cb16, cb16);
+                let cb_hi = vzip2q_s16(cb16, cb16);
+                let cr_lo = vzip1q_s16(cr16, cr16);
+                let cr_hi = vzip2q_s16(cr16, cr16);
+                let r_c_lo = vzip1q_s16(r_c, r_c);
+                let r_c_hi = vzip2q_s16(r_c, r_c);
+                let g_c_lo = vzip1q_s16(g_c, g_c);
+                let g_c_hi = vzip2q_s16(g_c, g_c);
 
                 neon_finish_row(
-                    luma0, out0, r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, c298, bias, alpha,
+                    luma0, out0, cb_lo, cb_hi, cr_lo, cr_hi, r_c_lo, r_c_hi, g_c_lo, g_c_hi, k42,
+                    neg_k4640, alpha,
                 );
                 neon_finish_row(
-                    luma1, out1, r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, c298, bias, alpha,
+                    luma1, out1, cb_lo, cb_hi, cr_lo, cr_hi, r_c_lo, r_c_hi, g_c_lo, g_c_hi, k42,
+                    neg_k4640, alpha,
                 );
 
                 luma0 = luma0.add(16);

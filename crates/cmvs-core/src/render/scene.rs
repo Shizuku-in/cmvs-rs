@@ -86,6 +86,307 @@ pub struct ObjectImage {
     pub surface: bool,
 }
 
+/// Exact unsigned 32-bit reciprocal divider for any constant divisor `d >= 1`.
+///
+/// For `d >= 2`: `q = (t + ((n - t) >> 1)) >> post_shift` where `t = ((n as u64 * m_lo as u64) >> 32) as u32`.
+/// This is exact for all `n in 0..=u32::MAX` (Granlund-Montgomery):
+/// - Power-of-two `d = 1 << s` (`s >= 1`): `m_lo = 0, post_shift = s - 1` -> `(n >> 1) >> (s - 1) = n >> s`.
+/// - General `d >= 3`: `p = floor(log2(d)) + 1`, `m = ceil(2^(32 + p) / d) = 2^32 + m_lo`,
+///   `post_shift = p - 1`. Since `m * d - 2^(32 + p) <= d - 1 <= 2^p - 2`, the error term is
+///   strictly `< 2^(32 + p)` for every `n <= u32::MAX`.
+#[derive(Clone, Copy)]
+struct DivU32 {
+    m_lo: u32,
+    post_shift: u32,
+    is_one: bool,
+}
+
+impl DivU32 {
+    #[inline]
+    const fn new(d: u32) -> Self {
+        debug_assert!(d >= 1);
+        if d == 1 {
+            Self {
+                m_lo: 0,
+                post_shift: 0,
+                is_one: true,
+            }
+        } else if d.is_power_of_two() {
+            Self {
+                m_lo: 0,
+                post_shift: d.trailing_zeros() - 1,
+                is_one: false,
+            }
+        } else {
+            let p = d.ilog2() + 1;
+            let m = (1u128 << (32 + p)).div_ceil(d as u128);
+            Self {
+                m_lo: (m - (1u128 << 32)) as u32,
+                post_shift: p - 1,
+                is_one: false,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn div(self, n: u32) -> u32 {
+        if self.is_one {
+            return n;
+        }
+        let t = ((u64::from(n) * u64::from(self.m_lo)) >> 32) as u32;
+        (t + ((n - t) >> 1)) >> self.post_shift
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn build_prefix_sums_neon(
+    source: &[[u8; 4]],
+    plain: &mut [[u32; 4]],
+    indexed: &mut [[u32; 4]],
+    step: usize,
+    triangular: bool,
+) {
+    use std::arch::aarch64::*;
+    let width = source.len();
+    debug_assert_eq!(plain.len(), width);
+    debug_assert!(!triangular || indexed.len() == width);
+
+    #[inline(always)]
+    unsafe fn load_rgba_u32(px: &[u8; 4]) -> uint32x4_t {
+        // SAFETY: NEON baseline on AArch64; 4 bytes read into lane 0 and zero-extended to u32x4.
+        unsafe {
+            let v8 = vreinterpret_u8_u32(vdup_n_u32(u32::from_ne_bytes(*px)));
+            vmovl_u16(vget_low_u16(vmovl_u8(v8)))
+        }
+    }
+
+    // SAFETY: indices below are strictly `< width` matching `plain` (and `indexed` when `triangular`).
+    unsafe {
+        let pp = plain.as_mut_ptr().cast::<u32>();
+        if triangular {
+            let ip = indexed.as_mut_ptr().cast::<u32>();
+            if step == 1 {
+                let mut a = vdupq_n_u32(0);
+                let mut b = vdupq_n_u32(0);
+                for (j, px) in source.iter().enumerate() {
+                    let v = load_rgba_u32(px);
+                    a = vaddq_u32(a, v);
+                    b = vmlaq_n_u32(b, v, j as u32);
+                    vst1q_u32(pp.add(j * 4), a);
+                    vst1q_u32(ip.add(j * 4), b);
+                }
+            } else {
+                let first = step.min(width);
+                for (j, px) in source[..first].iter().enumerate() {
+                    let v = load_rgba_u32(px);
+                    vst1q_u32(pp.add(j * 4), v);
+                    vst1q_u32(ip.add(j * 4), vmulq_n_u32(v, j as u32));
+                }
+                for (j, px) in source.iter().enumerate().skip(first) {
+                    let v = load_rgba_u32(px);
+                    let a = vaddq_u32(vld1q_u32(pp.add((j - step) * 4)), v);
+                    let b = vmlaq_n_u32(vld1q_u32(ip.add((j - step) * 4)), v, j as u32);
+                    vst1q_u32(pp.add(j * 4), a);
+                    vst1q_u32(ip.add(j * 4), b);
+                }
+            }
+        } else if step == 1 {
+            let mut a = vdupq_n_u32(0);
+            for (j, px) in source.iter().enumerate() {
+                let v = load_rgba_u32(px);
+                a = vaddq_u32(a, v);
+                vst1q_u32(pp.add(j * 4), a);
+            }
+        } else {
+            let first = step.min(width);
+            for (j, px) in source[..first].iter().enumerate() {
+                vst1q_u32(pp.add(j * 4), load_rgba_u32(px));
+            }
+            for (j, px) in source.iter().enumerate().skip(first) {
+                let v = load_rgba_u32(px);
+                let a = vaddq_u32(vld1q_u32(pp.add((j - step) * 4)), v);
+                vst1q_u32(pp.add(j * 4), a);
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[inline(always)]
+unsafe fn div_u32x4_neon(
+    val: std::arch::aarch64::uint32x4_t,
+    m_lo_q: std::arch::aarch64::uint32x4_t,
+    m_lo_d: std::arch::aarch64::uint32x2_t,
+    neg_shift: std::arch::aarch64::int32x4_t,
+    is_one: bool,
+) -> std::arch::aarch64::uint32x4_t {
+    use std::arch::aarch64::*;
+    if is_one {
+        return val;
+    }
+    // SAFETY: NEON enabled by caller; `neg_shift` lanes are in `-31..=0`.
+    unsafe {
+        let lo = vmull_u32(vget_low_u32(val), m_lo_d);
+        let hi = vmull_high_u32(val, m_lo_q);
+        let t = vshrn_high_n_u64::<32>(vshrn_n_u64::<32>(lo), hi);
+        vshlq_u32(vhaddq_u32(t, val), neg_shift)
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn filter_inner_triangular_neon(
+    plain: [&[[u32; 4]]; 3],
+    indexed: [&[[u32; 4]]; 3],
+    out: &mut [[u8; 4]],
+    start_x: i64,
+    radius_plus_one: i64,
+    div: DivU32,
+) {
+    use std::arch::aarch64::*;
+    let [p_before, p_lo, p_last] = plain;
+    let [i_before, i_lo, i_last] = indexed;
+    let n = out.len();
+    debug_assert_eq!(p_before.len(), n);
+    debug_assert_eq!(p_lo.len(), n);
+    debug_assert_eq!(p_last.len(), n);
+    debug_assert_eq!(i_before.len(), n);
+    debug_assert_eq!(i_lo.len(), n);
+    debug_assert_eq!(i_last.len(), n);
+
+    // SAFETY: all 7 slices have length `n`, so `k < n` is strictly in bounds for every pointer.
+    unsafe {
+        let pb = p_before.as_ptr().cast::<u32>();
+        let pl = p_lo.as_ptr().cast::<u32>();
+        let pe = p_last.as_ptr().cast::<u32>();
+        let ib = i_before.as_ptr().cast::<u32>();
+        let il = i_lo.as_ptr().cast::<u32>();
+        let ie = i_last.as_ptr().cast::<u32>();
+        let op = out.as_mut_ptr().cast::<u8>();
+
+        let m_lo_d = vdup_n_u32(div.m_lo);
+        let m_lo_q = vdupq_n_u32(div.m_lo);
+        let neg_shift = vdupq_n_s32(-(div.post_shift as i32));
+        let is_one = div.is_one;
+        let mut f_l = (radius_plus_one - start_x) as u32;
+        let mut f_r = (radius_plus_one + start_x) as u32;
+
+        let mut k = 0usize;
+        while k + 2 <= n {
+            let off0 = k * 4;
+            let pl0 = vld1q_u32(pl.add(off0));
+            let il0 = vld1q_u32(il.add(off0));
+            let vl0 = vsubq_u32(pl0, vld1q_u32(pb.add(off0)));
+            let jvl0 = vsubq_u32(il0, vld1q_u32(ib.add(off0)));
+            let vr0 = vsubq_u32(vld1q_u32(pe.add(off0)), pl0);
+            let jvr0 = vsubq_u32(vld1q_u32(ie.add(off0)), il0);
+            let s0 = vsubq_u32(vmlaq_n_u32(vmlaq_n_u32(jvl0, vl0, f_l), vr0, f_r), jvr0);
+            let q0 = div_u32x4_neon(s0, m_lo_q, m_lo_d, neg_shift, is_one);
+            f_l = f_l.wrapping_sub(1);
+            f_r = f_r.wrapping_add(1);
+
+            let off1 = (k + 1) * 4;
+            let pl1 = vld1q_u32(pl.add(off1));
+            let il1 = vld1q_u32(il.add(off1));
+            let vl1 = vsubq_u32(pl1, vld1q_u32(pb.add(off1)));
+            let jvl1 = vsubq_u32(il1, vld1q_u32(ib.add(off1)));
+            let vr1 = vsubq_u32(vld1q_u32(pe.add(off1)), pl1);
+            let jvr1 = vsubq_u32(vld1q_u32(ie.add(off1)), il1);
+            let s1 = vsubq_u32(vmlaq_n_u32(vmlaq_n_u32(jvl1, vl1, f_l), vr1, f_r), jvr1);
+            let q1 = div_u32x4_neon(s1, m_lo_q, m_lo_d, neg_shift, is_one);
+            f_l = f_l.wrapping_sub(1);
+            f_r = f_r.wrapping_add(1);
+
+            let packed16 = vmovn_high_u32(vmovn_u32(q0), q1);
+            vst1_u8(op.add(off0), vmovn_u16(packed16));
+            k += 2;
+        }
+        if k < n {
+            let off = k * 4;
+            let pl0 = vld1q_u32(pl.add(off));
+            let il0 = vld1q_u32(il.add(off));
+            let vl0 = vsubq_u32(pl0, vld1q_u32(pb.add(off)));
+            let jvl0 = vsubq_u32(il0, vld1q_u32(ib.add(off)));
+            let vr0 = vsubq_u32(vld1q_u32(pe.add(off)), pl0);
+            let jvr0 = vsubq_u32(vld1q_u32(ie.add(off)), il0);
+            let s0 = vsubq_u32(vmlaq_n_u32(vmlaq_n_u32(jvl0, vl0, f_l), vr0, f_r), jvr0);
+            let q0 = div_u32x4_neon(s0, m_lo_q, m_lo_d, neg_shift, is_one);
+            let u16s = vmovn_u32(q0);
+            let u8s = vmovn_u16(vcombine_u16(u16s, u16s));
+            let px = vget_lane_u32::<0>(vreinterpret_u32_u8(u8s));
+            out[k] = px.to_ne_bytes();
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn filter_inner_box_neon(
+    p_before: &[[u32; 4]],
+    p_last: &[[u32; 4]],
+    out: &mut [[u8; 4]],
+    div: DivU32,
+) {
+    use std::arch::aarch64::*;
+    let n = out.len();
+    debug_assert_eq!(p_before.len(), n);
+    debug_assert_eq!(p_last.len(), n);
+
+    // SAFETY: `p_before`, `p_last`, and `out` all have length `n`.
+    unsafe {
+        let pb = p_before.as_ptr().cast::<u32>();
+        let pe = p_last.as_ptr().cast::<u32>();
+        let op = out.as_mut_ptr().cast::<u8>();
+        let m_lo_d = vdup_n_u32(div.m_lo);
+        let m_lo_q = vdupq_n_u32(div.m_lo);
+        let neg_shift = vdupq_n_s32(-(div.post_shift as i32));
+        let is_one = div.is_one;
+
+        let mut k = 0usize;
+        while k + 2 <= n {
+            let off0 = k * 4;
+            let s0 = vsubq_u32(vld1q_u32(pe.add(off0)), vld1q_u32(pb.add(off0)));
+            let q0 = div_u32x4_neon(s0, m_lo_q, m_lo_d, neg_shift, is_one);
+            let off1 = (k + 1) * 4;
+            let s1 = vsubq_u32(vld1q_u32(pe.add(off1)), vld1q_u32(pb.add(off1)));
+            let q1 = div_u32x4_neon(s1, m_lo_q, m_lo_d, neg_shift, is_one);
+            let packed16 = vmovn_high_u32(vmovn_u32(q0), q1);
+            vst1_u8(op.add(off0), vmovn_u16(packed16));
+            k += 2;
+        }
+        if k < n {
+            let off = k * 4;
+            let s0 = vsubq_u32(vld1q_u32(pe.add(off)), vld1q_u32(pb.add(off)));
+            let q0 = div_u32x4_neon(s0, m_lo_q, m_lo_d, neg_shift, is_one);
+            let u16s = vmovn_u32(q0);
+            let u8s = vmovn_u16(vcombine_u16(u16s, u16s));
+            let px = vget_lane_u32::<0>(vreinterpret_u32_u8(u8s));
+            out[k] = px.to_ne_bytes();
+        }
+    }
+}
+
 /// The row filter of modes 256 (`triangular`) and 512: samples at offsets -radius,
 /// -radius + step, ... up to radius, weighted `radius - |offset| + 1` or 1, summed and
 /// divided in wrapping 32-bit arithmetic as the original does. Sums over the strided
@@ -99,10 +400,17 @@ pub(crate) fn filter_rows(
     let radius = i64::from((extra & 0xffff).max(1));
     let step = i64::from((extra >> 16).max(1));
     let width = image.width() as usize;
-    let mut pixels = image.pixels().to_vec();
-    // Per channel: sums of v and of index * v over j, j - step, j - 2 * step, ...
+    let mut pixels = vec![0u8; image.pixels().len()];
+    if width == 0 || image.height() == 0 {
+        return Ok(pixels);
+    }
+    // Per channel: sums of v and (when triangular) of index * v over j, j - step, ...
     let mut plain = vec![[0u32; 4]; width];
-    let mut indexed = vec![[0u32; 4]; width];
+    let mut indexed = if triangular {
+        vec![[0u32; 4]; width]
+    } else {
+        Vec::new()
+    };
     // Samples first..=last in steps of `step`; `first` is at least 0.
     let range = |sums: &[[u32; 4]], first: i64, last: i64| -> [u32; 4] {
         let mut sum = sums[last as usize];
@@ -124,97 +432,326 @@ pub(crate) fn filter_rows(
         };
         (count * (radius + 1) - distance) as u32
     };
+    // The samples of pixel x: (first, last below x if any, last), all in bounds.
+    let samples = |x: i64| -> Option<(i64, Option<i64>, i64)> {
+        let skipped = ((radius - x).max(0) + step - 1) / step;
+        let first = x - radius + skipped * step;
+        let last = first + ((x + radius).min(width as i64 - 1) - first).div_euclid(step) * step;
+        (last >= first).then(|| {
+            let left = (first < x).then(|| first + (x - 1 - first) / step * step);
+            (first, left, last)
+        })
+    };
+    let weight = |x: i64, (first, left, last): (i64, Option<i64>, i64)| -> u32 {
+        if !triangular {
+            return ((last - first) / step + 1) as u32;
+        }
+        let right = left.map_or(first, |j| j + step);
+        let mut weight = left.map_or(0, |left| weights(first - x, left - x));
+        if right <= last {
+            weight = weight.wrapping_add(weights(right - x, last - x));
+        }
+        weight
+    };
+    // Away from the row ends every pixel has the same relative sample layout and weight;
+    // hoist this calculation and the exact u32 reciprocal divider outside the row loop.
+    let inner = radius..width as i64 - radius;
+    let inner_samples = samples(radius)
+        .filter(|_| !inner.is_empty())
+        .map(|(first, left, last)| (first - radius, left.map(|j| j - radius), last - radius));
+    let inner_weight =
+        inner_samples.map_or(0, |_| samples(radius).map_or(0, |at| weight(radius, at)));
+    if inner_samples.is_some() && inner_weight == 0 {
+        return Err(crate::FormatError(
+            "horizontal image filter has no in-bounds samples",
+        ));
+    }
+    let inner_div = (inner_weight != 0).then(|| DivU32::new(inner_weight));
+    let step_usize = step as usize;
+
+    let eval_pixel = |x: i64,
+                      plain: &[[u32; 4]],
+                      indexed: &[[u32; 4]],
+                      (first, left, last): (i64, Option<i64>, i64),
+                      w: u32,
+                      div: Option<DivU32>|
+     -> Result<[u8; 4], crate::FormatError> {
+        if w == 0 {
+            return Err(crate::FormatError(
+                "horizontal image filter has no in-bounds samples",
+            ));
+        }
+        let sums = if triangular {
+            // Left of x the weight is radius + 1 - x + j, from x on radius + 1 + x - j.
+            let mut sums = [0u32; 4];
+            if let Some(left) = left {
+                let (v, jv) = (range(plain, first, left), range(indexed, first, left));
+                let factor = (radius + 1 - x) as u32;
+                for c in 0..4 {
+                    sums[c] = factor.wrapping_mul(v[c]).wrapping_add(jv[c]);
+                }
+            }
+            let right = left.map_or(first, |j| j + step);
+            if right <= last {
+                let (v, jv) = (range(plain, right, last), range(indexed, right, last));
+                let factor = (radius + 1 + x) as u32;
+                for c in 0..4 {
+                    sums[c] = sums[c]
+                        .wrapping_add(factor.wrapping_mul(v[c]))
+                        .wrapping_sub(jv[c]);
+                }
+            }
+            sums
+        } else {
+            range(plain, first, last)
+        };
+        Ok(match div {
+            Some(d) => [
+                d.div(sums[0]) as u8,
+                d.div(sums[1]) as u8,
+                d.div(sums[2]) as u8,
+                d.div(sums[3]) as u8,
+            ],
+            None => [
+                (sums[0] / w) as u8,
+                (sums[1] / w) as u8,
+                (sums[2] / w) as u8,
+                (sums[3] / w) as u8,
+            ],
+        })
+    };
+
     for (source, target) in image
         .pixels()
         .chunks_exact(width * 4)
         .zip(pixels.chunks_exact_mut(width * 4))
     {
-        let step = step as usize;
-        for (j, texel) in source.as_chunks::<4>().0.iter().enumerate() {
-            let (mut a, mut b) = ([0u32; 4], [0u32; 4]);
-            if j >= step {
-                (a, b) = (plain[j - step], indexed[j - step]);
+        let src_px = source.as_chunks::<4>().0;
+        let dst_px = target.as_chunks_mut::<4>().0;
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        {
+            // SAFETY: NEON is enabled on this target; slice lengths match `width`.
+            #[allow(unsafe_code)]
+            unsafe {
+                build_prefix_sums_neon(src_px, &mut plain, &mut indexed, step_usize, triangular);
             }
-            for c in 0..4 {
-                let v = u32::from(texel[c]);
-                a[c] = a[c].wrapping_add(v);
-                b[c] = b[c].wrapping_add(v.wrapping_mul(j as u32));
-            }
-            (plain[j], indexed[j]) = (a, b);
         }
-        let step = step as i64;
-        // The samples of pixel x: (first, last below x if any, last), all in bounds.
-        let samples = |x: i64| -> Option<(i64, Option<i64>, i64)> {
-            let skipped = ((radius - x).max(0) + step - 1) / step;
-            let first = x - radius + skipped * step;
-            let last = first + ((x + radius).min(width as i64 - 1) - first).div_euclid(step) * step;
-            (last >= first).then(|| {
-                let left = (first < x).then(|| first + (x - 1 - first) / step * step);
-                (first, left, last)
-            })
-        };
-        let weight = |x: i64, (first, left, last): (i64, Option<i64>, i64)| -> u32 {
-            if !triangular {
-                return ((last - first) / step + 1) as u32;
-            }
-            let right = left.map_or(first, |j| j + step);
-            let mut weight = left.map_or(0, |left| weights(first - x, left - x));
-            if right <= last {
-                weight = weight.wrapping_add(weights(right - x, last - x));
-            }
-            weight
-        };
-        // Away from the row ends every pixel has the same samples relative to itself.
-        let inner = radius..width as i64 - radius;
-        let inner_samples = samples(radius)
-            .filter(|_| !inner.is_empty())
-            .map(|(first, left, last)| (first - radius, left.map(|j| j - radius), last - radius));
-        let inner_weight = samples(radius).map_or(0, |at| weight(radius, at));
-        for (x, pixel) in target.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = x as i64;
-            let (at, weight) = match inner_samples {
-                Some((first, left, last)) if inner.contains(&x) => {
-                    ((x + first, left.map(|j| x + j), x + last), inner_weight)
-                }
-                _ => {
-                    let at = samples(x).ok_or(crate::FormatError(
-                        "horizontal image filter has no in-bounds samples",
-                    ))?;
-                    (at, weight(x, at))
-                }
-            };
-            if weight == 0 {
-                return Err(crate::FormatError(
-                    "horizontal image filter has no in-bounds samples",
-                ));
-            }
-            let (first, left, last) = at;
-            let sums = if triangular {
-                // Left of x the weight is radius + 1 - x + j, from x on radius + 1 + x - j.
-                let mut sums = [0u32; 4];
-                if let Some(left) = left {
-                    let (v, jv) = (range(&plain, first, left), range(&indexed, first, left));
-                    let factor = (radius + 1 - x) as u32;
-                    for c in 0..4 {
-                        sums[c] = factor.wrapping_mul(v[c]).wrapping_add(jv[c]);
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
+        {
+            if triangular {
+                if step_usize == 1 {
+                    let (mut a, mut b) = ([0u32; 4], [0u32; 4]);
+                    for (j, texel) in src_px.iter().enumerate() {
+                        let ju = j as u32;
+                        for c in 0..4 {
+                            let v = u32::from(texel[c]);
+                            a[c] = a[c].wrapping_add(v);
+                            b[c] = b[c].wrapping_add(v.wrapping_mul(ju));
+                        }
+                        plain[j] = a;
+                        indexed[j] = b;
+                    }
+                } else {
+                    let first = step_usize.min(width);
+                    for (j, texel) in src_px[..first].iter().enumerate() {
+                        let ju = j as u32;
+                        for c in 0..4 {
+                            let v = u32::from(texel[c]);
+                            plain[j][c] = v;
+                            indexed[j][c] = v.wrapping_mul(ju);
+                        }
+                    }
+                    for j in first..width {
+                        let texel = src_px[j];
+                        let ju = j as u32;
+                        let prev_a = plain[j - step_usize];
+                        let prev_b = indexed[j - step_usize];
+                        for c in 0..4 {
+                            let v = u32::from(texel[c]);
+                            plain[j][c] = prev_a[c].wrapping_add(v);
+                            indexed[j][c] = prev_b[c].wrapping_add(v.wrapping_mul(ju));
+                        }
                     }
                 }
-                let right = left.map_or(first, |j| j + step);
-                if right <= last {
-                    let (v, jv) = (range(&plain, right, last), range(&indexed, right, last));
-                    let factor = (radius + 1 + x) as u32;
+            } else if step_usize == 1 {
+                let mut a = [0u32; 4];
+                for (j, texel) in src_px.iter().enumerate() {
                     for c in 0..4 {
-                        sums[c] = sums[c]
-                            .wrapping_add(factor.wrapping_mul(v[c]))
-                            .wrapping_sub(jv[c]);
+                        a[c] = a[c].wrapping_add(u32::from(texel[c]));
                     }
+                    plain[j] = a;
                 }
-                sums
             } else {
-                range(&plain, first, last)
-            };
-            for (channel, sum) in pixel.iter_mut().zip(sums) {
-                *channel = (sum / weight) as u8;
+                let first = step_usize.min(width);
+                for (j, texel) in src_px[..first].iter().enumerate() {
+                    for c in 0..4 {
+                        plain[j][c] = u32::from(texel[c]);
+                    }
+                }
+                for j in first..width {
+                    let texel = src_px[j];
+                    let prev_a = plain[j - step_usize];
+                    for c in 0..4 {
+                        plain[j][c] = prev_a[c].wrapping_add(u32::from(texel[c]));
+                    }
+                }
+            }
+        }
+
+        if let (Some((first_off, left_off, last_off)), Some(div)) = (inner_samples, inner_div) {
+            let inner_start = inner.start as usize;
+            let inner_end = inner.end as usize;
+            // Left border: 0..inner_start.
+            for (x, pixel) in dst_px[..inner_start].iter_mut().enumerate() {
+                let xi = x as i64;
+                let at = samples(xi).ok_or(crate::FormatError(
+                    "horizontal image filter has no in-bounds samples",
+                ))?;
+                *pixel = eval_pixel(xi, &plain, &indexed, at, weight(xi, at), None)?;
+            }
+            // Hot inner region: `x >= step - first_off` guarantees `x + first_off - step >= 0`.
+            let hot_start = inner.start.max(step - first_off).min(inner.end) as usize;
+            for (x, pixel) in (inner_start..hot_start).zip(&mut dst_px[inner_start..hot_start]) {
+                let xi = x as i64;
+                let at = (xi + first_off, left_off.map(|j| xi + j), xi + last_off);
+                *pixel = eval_pixel(xi, &plain, &indexed, at, inner_weight, Some(div))?;
+            }
+            let hot_count = inner_end - hot_start;
+            if hot_count > 0 {
+                let before_off = first_off - step;
+                let before_base = (hot_start as i64 + before_off) as usize;
+                let last_base = (hot_start as i64 + last_off) as usize;
+                if triangular {
+                    if let Some(lo) = left_off
+                        && lo + step <= last_off
+                    {
+                        let lo_base = (hot_start as i64 + lo) as usize;
+                        let p_before = &plain[before_base..before_base + hot_count];
+                        let p_lo = &plain[lo_base..lo_base + hot_count];
+                        let p_last = &plain[last_base..last_base + hot_count];
+                        let i_before = &indexed[before_base..before_base + hot_count];
+                        let i_lo = &indexed[lo_base..lo_base + hot_count];
+                        let i_last = &indexed[last_base..last_base + hot_count];
+                        let out_slice = &mut dst_px[hot_start..inner_end];
+                        #[cfg(all(
+                            target_arch = "aarch64",
+                            target_feature = "neon",
+                            target_endian = "little"
+                        ))]
+                        {
+                            // SAFETY: NEON enabled on this target; all 7 slices have length `hot_count`.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                filter_inner_triangular_neon(
+                                    [p_before, p_lo, p_last],
+                                    [i_before, i_lo, i_last],
+                                    out_slice,
+                                    hot_start as i64,
+                                    radius + 1,
+                                    div,
+                                );
+                            }
+                        }
+                        #[cfg(not(all(
+                            target_arch = "aarch64",
+                            target_feature = "neon",
+                            target_endian = "little"
+                        )))]
+                        {
+                            let mut f_l = (radius + 1 - hot_start as i64) as u32;
+                            let mut f_r = (radius + 1 + hot_start as i64) as u32;
+                            for k in 0..hot_count {
+                                let pb = p_before[k];
+                                let pl = p_lo[k];
+                                let pe = p_last[k];
+                                let ib = i_before[k];
+                                let il = i_lo[k];
+                                let ie = i_last[k];
+                                let mut px = [0u8; 4];
+                                for c in 0..4 {
+                                    let vl = pl[c].wrapping_sub(pb[c]);
+                                    let jvl = il[c].wrapping_sub(ib[c]);
+                                    let vr = pe[c].wrapping_sub(pl[c]);
+                                    let jvr = ie[c].wrapping_sub(il[c]);
+                                    let sum = f_l
+                                        .wrapping_mul(vl)
+                                        .wrapping_add(jvl)
+                                        .wrapping_add(f_r.wrapping_mul(vr))
+                                        .wrapping_sub(jvr);
+                                    px[c] = div.div(sum) as u8;
+                                }
+                                out_slice[k] = px;
+                                f_l = f_l.wrapping_sub(1);
+                                f_r = f_r.wrapping_add(1);
+                            }
+                        }
+                    } else {
+                        for (x, pixel) in
+                            (hot_start..inner_end).zip(&mut dst_px[hot_start..inner_end])
+                        {
+                            let xi = x as i64;
+                            let at = (xi + first_off, left_off.map(|j| xi + j), xi + last_off);
+                            *pixel = eval_pixel(xi, &plain, &indexed, at, inner_weight, Some(div))?;
+                        }
+                    }
+                } else {
+                    let p_before = &plain[before_base..before_base + hot_count];
+                    let p_last = &plain[last_base..last_base + hot_count];
+                    let out_slice = &mut dst_px[hot_start..inner_end];
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        target_feature = "neon",
+                        target_endian = "little"
+                    ))]
+                    {
+                        // SAFETY: NEON enabled on this target; all 3 slices have length `hot_count`.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            filter_inner_box_neon(p_before, p_last, out_slice, div);
+                        }
+                    }
+                    #[cfg(not(all(
+                        target_arch = "aarch64",
+                        target_feature = "neon",
+                        target_endian = "little"
+                    )))]
+                    {
+                        for k in 0..hot_count {
+                            let pb = p_before[k];
+                            let pe = p_last[k];
+                            out_slice[k] = [
+                                div.div(pe[0].wrapping_sub(pb[0])) as u8,
+                                div.div(pe[1].wrapping_sub(pb[1])) as u8,
+                                div.div(pe[2].wrapping_sub(pb[2])) as u8,
+                                div.div(pe[3].wrapping_sub(pb[3])) as u8,
+                            ];
+                        }
+                    }
+                }
+            }
+            // Right border: inner_end..width.
+            for (x, pixel) in (inner_end..width).zip(&mut dst_px[inner_end..]) {
+                let xi = x as i64;
+                let at = samples(xi).ok_or(crate::FormatError(
+                    "horizontal image filter has no in-bounds samples",
+                ))?;
+                *pixel = eval_pixel(xi, &plain, &indexed, at, weight(xi, at), None)?;
+            }
+        } else {
+            for (x, pixel) in dst_px.iter_mut().enumerate() {
+                let xi = x as i64;
+                let at = samples(xi).ok_or(crate::FormatError(
+                    "horizontal image filter has no in-bounds samples",
+                ))?;
+                *pixel = eval_pixel(xi, &plain, &indexed, at, weight(xi, at), None)?;
             }
         }
     }
@@ -2280,7 +2817,7 @@ mod filter_tests {
             state ^= state << 5;
             state
         };
-        for width in [1u32, 2, 3, 5, 8, 17, 40] {
+        for width in [1u32, 2, 3, 5, 8, 17, 40, 65] {
             let pixels = (0..width * 2 * 4).map(|_| next() as u8).collect();
             let image = RgbaImage::new(width, 2, pixels).unwrap();
             for radius in [0u32, 1, 2, 3, 7, 16, 39, 40, 41, 200, 0xffff] {
@@ -2384,6 +2921,62 @@ mod filter_tests {
                 let mut expected = Vec::with_capacity(pixels.len());
                 filter_color_tail(&pixels, mode, factors, &mut expected);
                 assert_eq!(actual, expected, "mode={mode}, factors={factors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn div_u32_matches_exact_division_across_edge_divisors_and_dividends() {
+        let divisors = [
+            1u32,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            15,
+            16,
+            17,
+            255,
+            256,
+            257,
+            1023,
+            1024,
+            1025,
+            65535,
+            65536,
+            65537,
+            0x7fff_ffff,
+            0x8000_0000,
+            0x8000_0001,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        for d in divisors {
+            let fast = DivU32::new(d);
+            let mut edges = vec![
+                0u32,
+                1,
+                2,
+                d.saturating_sub(1),
+                d,
+                d.saturating_add(1),
+                d.saturating_mul(2).saturating_sub(1),
+                d.saturating_mul(2),
+                u32::MAX / 2,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for _ in 0..64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                edges.push((seed >> 32) as u32);
+            }
+            for n in edges {
+                assert_eq!(fast.div(n), n / d, "n={n}, d={d}");
             }
         }
     }

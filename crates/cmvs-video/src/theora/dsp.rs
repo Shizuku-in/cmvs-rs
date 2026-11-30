@@ -1,12 +1,32 @@
 //! Integer reconstruction kernels. All packet parsing stays in safe Rust.
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 pub(super) enum Residual {
     Dc(i16),
     Ac([[i16; 8]; 8]),
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 impl Residual {
     pub fn row(&self, row: usize) -> [i16; 8] {
         match self {
@@ -50,7 +70,24 @@ pub(crate) fn inter_dc(
     unsafe {
         x86::inter_dc(dst, stride, first, second, dc);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked slices cover all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::inter_dc(dst, stride, first, second, dc);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     inter_scalar(dst, stride, first, second, &Residual::Dc(dc));
 }
 
@@ -63,7 +100,24 @@ pub(crate) fn intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8:
     unsafe {
         x86::intra_sparse2(dst, stride, c0, c1, c8);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked destination covers all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::intra_sparse2(dst, stride, c0, c1, c8);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let mut coeffs = [0i16; 64];
         coeffs[0] = c0;
@@ -94,7 +148,24 @@ pub(crate) fn inter_sparse2(
     unsafe {
         x86::inter_sparse2(dst, stride, first, second, c0, c1, c8);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked slices cover all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::inter_sparse2(dst, stride, first, second, c0, c1, c8);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let mut coeffs = [0i16; 64];
         coeffs[0] = c0;
@@ -114,7 +185,24 @@ pub(crate) fn intra_sparse4(dst: &mut [u8], stride: usize, s: &[i16; 10]) {
     unsafe {
         x86::intra_sparse4(dst, stride, s);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked destination covers all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::intra_sparse4(dst, stride, s);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let coeffs = sparse4_array(s);
         let ac = idct_partial::<4>(&coeffs);
@@ -140,7 +228,24 @@ pub(crate) fn inter_sparse4(
     unsafe {
         x86::inter_sparse4(dst, stride, first, second, s);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked slices cover all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::inter_sparse4(dst, stride, first, second, s);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let coeffs = sparse4_array(s);
         let ac = idct_partial::<4>(&coeffs);
@@ -157,7 +262,24 @@ pub(crate) fn intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
     unsafe {
         x86::intra_full(dst, stride, coeffs);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked destination covers all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::intra_full(dst, stride, coeffs);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let ac = idct_scalar(coeffs);
         intra(dst, stride, &Residual::Ac(ac));
@@ -182,14 +304,38 @@ pub(crate) fn inter_full(
     unsafe {
         x86::inter_full(dst, stride, first, second, coeffs);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; checked slices cover all 8 strided rows.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::inter_full(dst, stride, first, second, coeffs);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         let ac = idct_scalar(coeffs);
         inter_scalar(dst, stride, first, second, &Residual::Ac(ac));
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )
+)))]
 fn sparse4_array(s: &[i16; 10]) -> [i16; 64] {
     let mut coeffs = [0i16; 64];
     coeffs[0] = s[0];
@@ -251,11 +397,39 @@ pub(super) fn inter(
     unsafe {
         x86::inter(dst, stride, first, second, residual);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64. The checked rectangles cover all
+    // eight rows; dst is exclusive and reference planes are read-only.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::inter(dst, stride, first, second, residual);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     inter_scalar(dst, stride, first, second, residual);
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 fn inter_scalar(
     dst: &mut [u8],
     stride: usize,
@@ -278,7 +452,17 @@ fn inter_scalar(
     }
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 #[inline]
 pub(super) fn intra(dst: &mut [u8], stride: usize, residual: &Residual) {
     let dst = &mut dst[..extent(stride)];
@@ -296,7 +480,25 @@ pub(super) fn intra(dst: &mut [u8], stride: usize, residual: &Residual) {
     unsafe {
         x86::intra(dst, stride, residual);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64; the checked destination covers eight
+    // complete rows, and the INTRA specialization does not access reference pointers.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::intra(dst, stride, residual);
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     for row in 0..8 {
         put(
             (&mut dst[row * stride..row * stride + 8])
@@ -309,7 +511,17 @@ pub(super) fn intra(dst: &mut [u8], stride: usize, residual: &Residual) {
 }
 
 // Theora I §7.9.3.1. Narrowing at the specified intermediate steps is normative.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 fn idct_1d<const N: usize>(y: [i16; N]) -> [i16; 8] {
     let y = std::array::from_fn::<_, 8, _>(|i| if i < N { i32::from(y[i]) } else { 0 });
     let mul = |c: i32, v: i32| (c * v) >> 16;
@@ -338,7 +550,17 @@ fn idct_1d<const N: usize>(y: [i16; N]) -> [i16; 8] {
 }
 
 #[allow(clippy::needless_range_loop)] // The second pass traverses columns.
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 fn idct_partial<const N: usize>(coeffs: &[i16; 64]) -> [[i16; 8]; 8] {
     let mut rows = [[0i16; 8]; 8];
     for (src, dst) in coeffs.as_chunks::<8>().0.iter().zip(&mut rows).take(N) {
@@ -353,12 +575,32 @@ fn idct_partial<const N: usize>(coeffs: &[i16; 64]) -> [[i16; 8]; 8] {
     rows
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 pub(super) fn idct_scalar(coeffs: &[i16; 64]) -> [[i16; 8]; 8] {
     idct_partial::<8>(coeffs)
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 pub(super) fn idct_sparse_scalar(coeffs: &[i16; 64], ncoeffs: u8) -> [[i16; 8]; 8] {
     match ncoeffs {
         // The first 3/10 zig-zag coefficients fit inside a 2x2/4x4 corner.
@@ -377,13 +619,41 @@ pub(super) fn idct(coeffs: &[i16; 64], ncoeffs: u8) -> [[i16; 8]; 8] {
     unsafe {
         x86::idct(coeffs, ncoeffs)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: NEON is baseline on AArch64. The fixed input and output contain
+    // eight rows of exactly eight i16 lanes.
+    #[allow(unsafe_code)]
+    unsafe {
+        neon::idct(coeffs, ncoeffs)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     {
         idct_sparse_scalar(coeffs, ncoeffs)
     }
 }
 
-#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 pub(super) fn put_scalar(dst: &mut [u8; 8], pred: &[u8; 8], residual: &[i16; 8]) {
     for i in 0..8 {
         dst[i] = (i32::from(pred[i]) + i32::from(residual[i])).clamp(0, 255) as u8;
@@ -399,19 +669,40 @@ pub(super) fn put(dst: &mut [u8; 8], pred: &[u8; 8], residual: &[i16; 8]) {
     unsafe {
         x86::put(dst, pred, residual);
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     // SAFETY: Advanced SIMD is enabled by the supported AArch64 targets. The
     // fixed arrays prove every load and store footprint and cannot alias.
     #[allow(unsafe_code)]
     unsafe {
         neon::put(dst, pred, residual);
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     put_scalar(dst, pred, residual);
 }
 
 #[inline]
-#[cfg(any(test, not(target_arch = "x86_64")))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 pub(super) fn average(dst: &mut [u8; 8], a: &[u8; 8], b: &[u8; 8]) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is the architecture baseline; the fixed arrays cover all
@@ -420,14 +711,25 @@ pub(super) fn average(dst: &mut [u8; 8], a: &[u8; 8], b: &[u8; 8]) {
     unsafe {
         x86::average(dst, a, b);
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     // SAFETY: supported AArch64 targets enable NEON; the fixed arrays cover
     // all eight-byte vector accesses and mutable output is exclusive.
     #[allow(unsafe_code)]
     unsafe {
         neon::average(dst, a, b);
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     for i in 0..8 {
         dst[i] = ((u16::from(a[i]) + u16::from(b[i])) >> 1) as u8;
     }
@@ -444,14 +746,32 @@ pub(crate) fn filter_h(pixels: &mut [u8], start: usize, stride: usize, limit: u8
         )
         .expect("Theora filter_h offset overflow");
     let slice = &mut pixels[start..end];
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is baseline on x86-64. `slice` covers 4 rows of 8 bytes at
-    // `stride` intervals.
-    #[allow(unsafe_code)]
-    unsafe {
-        x86::filter_h(slice.as_mut_ptr(), stride, limit);
+    if stride >= 8 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is baseline on x86-64. `slice` covers 4 non-overlapping rows of
+            // 8 bytes at `stride` intervals.
+            #[allow(unsafe_code)]
+            unsafe {
+                x86::filter_h(slice.as_mut_ptr(), stride, limit);
+            }
+            return;
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        {
+            // SAFETY: NEON is enabled on this target. `slice` covers 4 non-overlapping rows of
+            // 8 bytes at `stride` intervals.
+            #[allow(unsafe_code)]
+            unsafe {
+                neon::filter_h(slice.as_mut_ptr(), stride, limit);
+            }
+            return;
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
     filter_scalar(slice, stride, 1, limit);
 }
 
@@ -466,18 +786,35 @@ pub(crate) fn filter_v(pixels: &mut [u8], start: usize, stride: usize, limit: u8
         )
         .expect("Theora filter_v offset overflow");
     let slice = &mut pixels[start..end];
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: SSE2 is baseline on x86-64. `slice` covers 8 rows of 4 bytes at
-    // `stride` intervals.
-    #[allow(unsafe_code)]
-    unsafe {
-        x86::filter_v(slice.as_mut_ptr(), stride, limit);
+    if stride >= 4 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: SSE2 is baseline on x86-64. `slice` covers 8 non-overlapping rows of
+            // 4 bytes at `stride` intervals.
+            #[allow(unsafe_code)]
+            unsafe {
+                x86::filter_v(slice.as_mut_ptr(), stride, limit);
+            }
+            return;
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        {
+            // SAFETY: NEON is enabled on this target. `slice` covers 8 non-overlapping rows of
+            // 4 bytes at `stride` intervals.
+            #[allow(unsafe_code)]
+            unsafe {
+                neon::filter_v(slice.as_mut_ptr(), stride, limit);
+            }
+            return;
+        }
     }
-    #[cfg(not(target_arch = "x86_64"))]
     filter_scalar(slice, 1, stride, limit);
 }
 
-#[cfg(any(test, not(target_arch = "x86_64")))]
 fn filter_scalar(slice: &mut [u8], step: usize, advance: usize, limit: u8) {
     let limit = i32::from(limit);
     for i in 0..8 {
@@ -1088,11 +1425,477 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+// The IDCT transpose and vertical filter scatter assume little-endian lane packing.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[allow(unsafe_code)]
 mod neon {
+    #[cfg(test)]
+    use super::Residual;
     use std::arch::aarch64::*;
 
+    #[inline]
+    unsafe fn block<const INTRA: bool, const HALF: bool, const DC: bool>(
+        dst: *mut u8,
+        stride: usize,
+        first: *const u8,
+        second: *const u8,
+        dc: i16,
+        residual: *const i16,
+    ) {
+        // SAFETY: callers check all strided 8x8 footprints before dispatch.
+        // Null source/residual pointers are passed only to specializations
+        // whose constant branches never load those pointers.
+        unsafe {
+            let intra_pred = vdupq_n_s16(128);
+            let dc_v = vdupq_n_s16(dc);
+            for row in 0..8 {
+                let pred = if INTRA {
+                    intra_pred
+                } else {
+                    let a = vld1_u8(first.add(row * stride));
+                    let p = if HALF {
+                        vhadd_u8(a, vld1_u8(second.add(row * stride)))
+                    } else {
+                        a
+                    };
+                    vreinterpretq_s16_u16(vmovl_u8(p))
+                };
+                let r = if DC {
+                    dc_v
+                } else {
+                    vld1q_s16(residual.add(row * 8))
+                };
+                vst1_u8(dst.add(row * stride), vqmovun_s16(vqaddq_s16(pred, r)));
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn apply_rows<const INTRA: bool, const HALF: bool>(
+        dst: *mut u8,
+        stride: usize,
+        first: *const u8,
+        second: *const u8,
+        rows: [int16x8_t; 8],
+    ) {
+        // SAFETY: callers check all strided 8x8 footprints before dispatch.
+        unsafe {
+            let intra_pred = vdupq_n_s16(128);
+            for (row, r) in rows.into_iter().enumerate() {
+                let pred = if INTRA {
+                    intra_pred
+                } else {
+                    let a = vld1_u8(first.add(row * stride));
+                    let p = if HALF {
+                        vhadd_u8(a, vld1_u8(second.add(row * stride)))
+                    } else {
+                        a
+                    };
+                    vreinterpretq_s16_u16(vmovl_u8(p))
+                };
+                vst1_u8(dst.add(row * stride), vqmovun_s16(vqaddq_s16(pred, r)));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn inter_dc(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        dc: i16,
+    ) {
+        // SAFETY: wrapper checked all footprints and NEON is baseline on AArch64.
+        unsafe {
+            let d = dst.as_mut_ptr();
+            let a = first.as_ptr();
+            match second {
+                None => block::<false, false, true>(
+                    d,
+                    stride,
+                    a,
+                    std::ptr::null(),
+                    dc,
+                    std::ptr::null(),
+                ),
+                Some(b) => {
+                    block::<false, true, true>(d, stride, a, b.as_ptr(), dc, std::ptr::null())
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8: i16) {
+        // SAFETY: wrapper checked dst and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_sparse2_rows(c0, c1, c8);
+            apply_rows::<true, false>(
+                dst.as_mut_ptr(),
+                stride,
+                std::ptr::null(),
+                std::ptr::null(),
+                rows,
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn inter_sparse2(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        c0: i16,
+        c1: i16,
+        c8: i16,
+    ) {
+        // SAFETY: wrapper checked all footprints and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_sparse2_rows(c0, c1, c8);
+            let d = dst.as_mut_ptr();
+            let a = first.as_ptr();
+            match second {
+                None => apply_rows::<false, false>(d, stride, a, std::ptr::null(), rows),
+                Some(b) => apply_rows::<false, true>(d, stride, a, b.as_ptr(), rows),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn intra_sparse4(dst: &mut [u8], stride: usize, s: &[i16; 10]) {
+        // SAFETY: wrapper checked dst and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_sparse4_rows(s);
+            apply_rows::<true, false>(
+                dst.as_mut_ptr(),
+                stride,
+                std::ptr::null(),
+                std::ptr::null(),
+                rows,
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn inter_sparse4(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        s: &[i16; 10],
+    ) {
+        // SAFETY: wrapper checked all footprints and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_sparse4_rows(s);
+            let d = dst.as_mut_ptr();
+            let a = first.as_ptr();
+            match second {
+                None => apply_rows::<false, false>(d, stride, a, std::ptr::null(), rows),
+                Some(b) => apply_rows::<false, true>(d, stride, a, b.as_ptr(), rows),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
+        // SAFETY: wrapper checked dst and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_full_rows(coeffs);
+            apply_rows::<true, false>(
+                dst.as_mut_ptr(),
+                stride,
+                std::ptr::null(),
+                std::ptr::null(),
+                rows,
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn inter_full(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        coeffs: &[i16; 64],
+    ) {
+        // SAFETY: wrapper checked all footprints and NEON is baseline on AArch64.
+        unsafe {
+            let rows = idct_full_rows(coeffs);
+            let d = dst.as_mut_ptr();
+            let a = first.as_ptr();
+            match second {
+                None => apply_rows::<false, false>(d, stride, a, std::ptr::null(), rows),
+                Some(b) => apply_rows::<false, true>(d, stride, a, b.as_ptr(), rows),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn inter(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        residual: &Residual,
+    ) {
+        // SAFETY: wrapper checked all footprints and NEON is baseline on AArch64.
+        unsafe {
+            let d = dst.as_mut_ptr();
+            let a = first.as_ptr();
+            match (second, residual) {
+                (None, Residual::Dc(dc)) => block::<false, false, true>(
+                    d,
+                    stride,
+                    a,
+                    std::ptr::null(),
+                    *dc,
+                    std::ptr::null(),
+                ),
+                (Some(b), Residual::Dc(dc)) => {
+                    block::<false, true, true>(d, stride, a, b.as_ptr(), *dc, std::ptr::null())
+                }
+                (None, Residual::Ac(rows)) => block::<false, false, false>(
+                    d,
+                    stride,
+                    a,
+                    std::ptr::null(),
+                    0,
+                    rows.as_ptr().cast(),
+                ),
+                (Some(b), Residual::Ac(rows)) => {
+                    block::<false, true, false>(d, stride, a, b.as_ptr(), 0, rows.as_ptr().cast())
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn intra(dst: &mut [u8], stride: usize, residual: &Residual) {
+        if let Residual::Ac(rows) = residual {
+            // SAFETY: wrapper checked dst and NEON; INTRA never dereferences reference pointers.
+            unsafe {
+                block::<true, false, false>(
+                    dst.as_mut_ptr(),
+                    stride,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    rows.as_ptr().cast(),
+                );
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn multiply<const C: i32>(v: int16x8_t) -> int16x8_t {
+        // SAFETY: register-only NEON arithmetic. For C >= 32768 the signed high
+        // multiply uses cs = C - 65536; adding v restores floor(C*v/65536).
+        // Even constants (25080 and 36410 -> cs = -29126) use single-instruction
+        // SQDMULH with cs/2 (never -32768, so saturation cannot occur).
+        unsafe {
+            let cs = C as i16;
+            let product = if cs & 1 == 0 {
+                vqdmulhq_s16(v, vdupq_n_s16(cs >> 1))
+            } else {
+                let c = vdupq_n_s16(cs);
+                let lo = vshrn_n_s32::<16>(vmull_s16(vget_low_s16(v), vget_low_s16(c)));
+                vshrn_high_n_s32::<16>(lo, vmull_high_s16(v, c))
+            };
+            if C >= 32768 {
+                vaddq_s16(product, v)
+            } else {
+                product
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn transform(y: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON arithmetic matching Theora I §7.9.3.1.
+        unsafe {
+            let a = multiply::<46341>(vaddq_s16(y[0], y[4]));
+            let b = multiply::<46341>(vsubq_s16(y[0], y[4]));
+            let c = vsubq_s16(multiply::<25080>(y[2]), multiply::<60547>(y[6]));
+            let d = vaddq_s16(multiply::<60547>(y[2]), multiply::<25080>(y[6]));
+            let e = vsubq_s16(multiply::<12785>(y[1]), multiply::<64277>(y[7]));
+            let f = vsubq_s16(multiply::<54491>(y[5]), multiply::<36410>(y[3]));
+            let g = vaddq_s16(multiply::<36410>(y[5]), multiply::<54491>(y[3]));
+            let h = vaddq_s16(multiply::<64277>(y[1]), multiply::<12785>(y[7]));
+            let ef = multiply::<46341>(vsubq_s16(e, f));
+            let hg = multiply::<46341>(vsubq_s16(h, g));
+            let t = [
+                vaddq_s16(a, d),
+                vaddq_s16(b, c),
+                vsubq_s16(b, c),
+                vsubq_s16(a, d),
+                vaddq_s16(e, f),
+                vsubq_s16(hg, ef),
+                vaddq_s16(hg, ef),
+                vaddq_s16(h, g),
+            ];
+            [
+                vaddq_s16(t[0], t[7]),
+                vaddq_s16(t[1], t[6]),
+                vaddq_s16(t[2], t[5]),
+                vaddq_s16(t[3], t[4]),
+                vsubq_s16(t[3], t[4]),
+                vsubq_s16(t[2], t[5]),
+                vsubq_s16(t[1], t[6]),
+                vsubq_s16(t[0], t[7]),
+            ]
+        }
+    }
+
+    #[inline]
+    unsafe fn transpose(v: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON permutes without memory access.
+        unsafe {
+            let a = [
+                vreinterpretq_s32_s16(vzip1q_s16(v[0], v[1])),
+                vreinterpretq_s32_s16(vzip2q_s16(v[0], v[1])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[2], v[3])),
+                vreinterpretq_s32_s16(vzip2q_s16(v[2], v[3])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[4], v[5])),
+                vreinterpretq_s32_s16(vzip2q_s16(v[4], v[5])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[6], v[7])),
+                vreinterpretq_s32_s16(vzip2q_s16(v[6], v[7])),
+            ];
+            let b = [
+                vreinterpretq_s64_s32(vzip1q_s32(a[0], a[2])),
+                vreinterpretq_s64_s32(vzip2q_s32(a[0], a[2])),
+                vreinterpretq_s64_s32(vzip1q_s32(a[1], a[3])),
+                vreinterpretq_s64_s32(vzip2q_s32(a[1], a[3])),
+                vreinterpretq_s64_s32(vzip1q_s32(a[4], a[6])),
+                vreinterpretq_s64_s32(vzip2q_s32(a[4], a[6])),
+                vreinterpretq_s64_s32(vzip1q_s32(a[5], a[7])),
+                vreinterpretq_s64_s32(vzip2q_s32(a[5], a[7])),
+            ];
+            [
+                vreinterpretq_s16_s64(vzip1q_s64(b[0], b[4])),
+                vreinterpretq_s16_s64(vzip2q_s64(b[0], b[4])),
+                vreinterpretq_s16_s64(vzip1q_s64(b[1], b[5])),
+                vreinterpretq_s16_s64(vzip2q_s64(b[1], b[5])),
+                vreinterpretq_s16_s64(vzip1q_s64(b[2], b[6])),
+                vreinterpretq_s16_s64(vzip2q_s64(b[2], b[6])),
+                vreinterpretq_s16_s64(vzip1q_s64(b[3], b[7])),
+                vreinterpretq_s16_s64(vzip2q_s64(b[3], b[7])),
+            ]
+        }
+    }
+
+    #[inline]
+    unsafe fn sparse_rows(v: [int16x8_t; 8], four: bool) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON permutes; discarded lanes are zero.
+        unsafe {
+            let a = [
+                vreinterpretq_s32_s16(vzip1q_s16(v[0], v[1])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[2], v[3])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[4], v[5])),
+                vreinterpretq_s32_s16(vzip1q_s16(v[6], v[7])),
+            ];
+            let lo = [
+                vreinterpretq_s64_s32(vzip1q_s32(a[0], a[1])),
+                vreinterpretq_s64_s32(vzip1q_s32(a[2], a[3])),
+            ];
+            let zero = vdupq_n_s16(0);
+            let (row2, row3) = if four {
+                let hi = [
+                    vreinterpretq_s64_s32(vzip2q_s32(a[0], a[1])),
+                    vreinterpretq_s64_s32(vzip2q_s32(a[2], a[3])),
+                ];
+                (
+                    vreinterpretq_s16_s64(vzip1q_s64(hi[0], hi[1])),
+                    vreinterpretq_s16_s64(vzip2q_s64(hi[0], hi[1])),
+                )
+            } else {
+                (zero, zero)
+            };
+            [
+                vreinterpretq_s16_s64(vzip1q_s64(lo[0], lo[1])),
+                vreinterpretq_s16_s64(vzip2q_s64(lo[0], lo[1])),
+                row2,
+                row3,
+                zero,
+                zero,
+                zero,
+                zero,
+            ]
+        }
+    }
+
+    #[inline]
+    unsafe fn round_rows(rows: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON SRSHR computes widened (X + 8) >> 4 without i16 overflow.
+        unsafe { rows.map(|v| vrshrq_n_s16::<4>(v)) }
+    }
+
+    #[inline]
+    unsafe fn idct_sparse2_rows(c0: i16, c1: i16, c8: i16) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON arithmetic.
+        unsafe {
+            let zero = vdupq_n_s16(0);
+            let y0 = vsetq_lane_s16::<1>(c8, vsetq_lane_s16::<0>(c0, zero));
+            let y1 = vsetq_lane_s16::<0>(c1, zero);
+            let rows = sparse_rows(
+                transform([y0, y1, zero, zero, zero, zero, zero, zero]),
+                false,
+            );
+            round_rows(transform(rows))
+        }
+    }
+
+    #[inline]
+    unsafe fn idct_sparse4_rows(s: &[i16; 10]) -> [int16x8_t; 8] {
+        // SAFETY: register-only NEON arithmetic over fixed stack arrays.
+        unsafe {
+            let zero = vdupq_n_s16(0);
+            let y0 = vld1q_s16([s[0], s[2], s[3], s[9], 0, 0, 0, 0].as_ptr());
+            let y1 = vld1q_s16([s[1], s[4], s[8], 0, 0, 0, 0, 0].as_ptr());
+            let y2 = vld1q_s16([s[5], s[7], 0, 0, 0, 0, 0, 0].as_ptr());
+            let y3 = vsetq_lane_s16::<0>(s[6], zero);
+            let rows = sparse_rows(transform([y0, y1, y2, y3, zero, zero, zero, zero]), true);
+            round_rows(transform(rows))
+        }
+    }
+
+    #[inline]
+    unsafe fn idct_full_rows(coeffs: &[i16; 64]) -> [int16x8_t; 8] {
+        // SAFETY: fixed 8x8 i16 array covers all 8 vector loads.
+        unsafe {
+            let rows = std::array::from_fn(|i| vld1q_s16(coeffs.as_ptr().add(i * 8)));
+            round_rows(transform(transpose(transform(transpose(rows)))))
+        }
+    }
+
+    pub(super) unsafe fn idct(coeffs: &[i16; 64], ncoeffs: u8) -> [[i16; 8]; 8] {
+        // SAFETY: NEON and fixed 8x8 footprints are guaranteed by the caller.
+        unsafe {
+            let rows = if ncoeffs <= 3 {
+                idct_sparse2_rows(coeffs[0], coeffs[1], coeffs[8])
+            } else if ncoeffs <= 10 {
+                idct_sparse4_rows(&[
+                    coeffs[0], coeffs[1], coeffs[8], coeffs[16], coeffs[9], coeffs[2], coeffs[3],
+                    coeffs[10], coeffs[17], coeffs[24],
+                ])
+            } else {
+                idct_full_rows(coeffs)
+            };
+            let mut out = [[0i16; 8]; 8];
+            for (v, row) in rows.into_iter().zip(&mut out) {
+                vst1q_s16(row.as_mut_ptr(), v);
+            }
+            out
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(super) unsafe fn average(dst: &mut [u8; 8], a: &[u8; 8], b: &[u8; 8]) {
         // SAFETY: caller guarantees NEON and fixed eight-byte footprints.
@@ -1104,6 +1907,7 @@ mod neon {
         }
     }
 
+    #[inline]
     pub(super) unsafe fn put(dst: &mut [u8; 8], pred: &[u8; 8], residual: &[i16; 8]) {
         // SAFETY: the caller guarantees NEON and fixed arrays cover the vector
         // footprints. The u8 predictor extends into positive signed i16 lanes.
@@ -1111,6 +1915,86 @@ mod neon {
             let p = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(pred.as_ptr())));
             let r = vld1q_s16(residual.as_ptr());
             vst1_u8(dst.as_mut_ptr(), vqmovun_s16(vqaddq_s16(p, r)));
+        }
+    }
+
+    #[inline]
+    unsafe fn filter_edge_8(
+        p0: int16x8_t,
+        p1: int16x8_t,
+        p2: int16x8_t,
+        p3: int16x8_t,
+        limit: u8,
+    ) -> (uint8x8_t, uint8x8_t) {
+        // SAFETY: register-only NEON arithmetic. All intermediate values fit in
+        // i16 without overflow (|(p0 - p3) + 3*(p2 - p1)| <= 1020).
+        unsafe {
+            let zero = vdupq_n_s16(0);
+            let diff = vsubq_s16(p2, p1);
+            let three_diff = vaddq_s16(diff, vshlq_n_s16::<1>(diff));
+            let sum = vaddq_s16(vsubq_s16(p0, p3), three_diff);
+            let r = vrshrq_n_s16::<3>(sum);
+            let abs_r = vabsq_s16(r);
+            let two_limit = vdupq_n_s16(2 * i16::from(limit));
+            let bound = vmaxq_s16(zero, vsubq_s16(two_limit, abs_r));
+            let abs_delta = vminq_s16(abs_r, bound);
+            let sign = vshrq_n_s16::<15>(r);
+            let delta = vsubq_s16(veorq_s16(abs_delta, sign), sign);
+            (
+                vqmovun_s16(vaddq_s16(p1, delta)),
+                vqmovun_s16(vsubq_s16(p2, delta)),
+            )
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn filter_h(ptr: *mut u8, stride: usize, limit: u8) {
+        // SAFETY: caller validated 4 rows of 8 bytes at `stride` intervals.
+        unsafe {
+            let r0 = ptr;
+            let r1 = ptr.add(stride);
+            let r2 = ptr.add(stride * 2);
+            let r3 = ptr.add(stride * 3);
+            let p0 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r0)));
+            let p1 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r1)));
+            let p2 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r2)));
+            let p3 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r3)));
+            let (p1_new, p2_new) = filter_edge_8(p0, p1, p2, p3, limit);
+            vst1_u8(r1, p1_new);
+            vst1_u8(r2, p2_new);
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn filter_v(ptr: *mut u8, stride: usize, limit: u8) {
+        // SAFETY: caller validated 8 rows of 4 bytes at `stride` intervals.
+        unsafe {
+            let load4 = |r: usize| ptr.add(r * stride).cast::<u32>().read_unaligned();
+            let r0123 =
+                vreinterpretq_u8_u32(vld1q_u32([load4(0), load4(1), load4(2), load4(3)].as_ptr()));
+            let r4567 =
+                vreinterpretq_u8_u32(vld1q_u32([load4(4), load4(5), load4(6), load4(7)].as_ptr()));
+            let evens = vuzp1q_u8(r0123, r4567);
+            let odds = vuzp2q_u8(r0123, r4567);
+            let p0 =
+                vreinterpretq_s16_u16(vmovl_u8(vuzp1_u8(vget_low_u8(evens), vget_high_u8(evens))));
+            let p2 =
+                vreinterpretq_s16_u16(vmovl_u8(vuzp2_u8(vget_low_u8(evens), vget_high_u8(evens))));
+            let p1 =
+                vreinterpretq_s16_u16(vmovl_u8(vuzp1_u8(vget_low_u8(odds), vget_high_u8(odds))));
+            let p3 =
+                vreinterpretq_s16_u16(vmovl_u8(vuzp2_u8(vget_low_u8(odds), vget_high_u8(odds))));
+            let (p1_new, p2_new) = filter_edge_8(p0, p1, p2, p3, limit);
+            let lo = vget_lane_u64::<0>(vreinterpret_u64_u8(vzip1_u8(p1_new, p2_new)));
+            let hi = vget_lane_u64::<0>(vreinterpret_u64_u8(vzip2_u8(p1_new, p2_new)));
+            for r in 0..4 {
+                ptr.add(r * stride + 1)
+                    .cast::<u16>()
+                    .write_unaligned((lo >> (r * 16)) as u16);
+                ptr.add((r + 4) * stride + 1)
+                    .cast::<u16>()
+                    .write_unaligned((hi >> (r * 16)) as u16);
+            }
         }
     }
 }
@@ -1210,7 +2094,7 @@ mod tests {
             seed ^= seed << 5;
             seed as u8
         };
-        for stride in [8, 9, 16, 31, 128] {
+        for stride in [1, 3, 4, 7, 8, 9, 16, 31, 128] {
             for offset in 0..16 {
                 let len = offset + stride * 7 + 8 + 16;
                 let base: Vec<u8> = (0..len).map(|_| next()).collect();

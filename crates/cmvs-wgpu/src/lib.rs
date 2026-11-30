@@ -309,10 +309,10 @@ fn premultiply_rgba<'a>(src: &[u8], dst: &'a mut Vec<u8>) -> &'a [u8] {
             }
             done
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
-            if len >= 64 {
-                // SAFETY: NEON is baseline on AArch64; `out` and `src` have equal length `len`.
+            if len >= 32 {
+                // SAFETY: NEON is enabled on this target; `out` and `src` have equal length `len`.
                 #[allow(unsafe_code)]
                 unsafe {
                     premultiply_rgba_neon(src, out)
@@ -321,7 +321,10 @@ fn premultiply_rgba<'a>(src: &[u8], dst: &'a mut Vec<u8>) -> &'a [u8] {
                 0
             }
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         {
             0
         }
@@ -354,20 +357,22 @@ fn premultiply_rgba_scalar(src: &[u8], out: &mut [u8]) {
             d[off + 3] = s[off + 3];
         }
     }
-    for (s, d) in src_tail
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst_tail.as_chunks_mut::<4>().0.iter_mut())
-    {
+    let (src_px, src_rem) = src_tail.as_chunks::<4>();
+    let (dst_px, dst_rem) = dst_tail.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
         let a = u16::from(s[3]);
         d[0] = premul_u8(s[0], a);
         d[1] = premul_u8(s[1], a);
         d[2] = premul_u8(s[2], a);
         d[3] = s[3];
     }
+    if !src_rem.is_empty() {
+        dst_rem.copy_from_slice(src_rem);
+    }
 }
 
+/// # Safety
+/// Caller must ensure `out.len() >= src.len()` and that AVX2 is supported at runtime.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
@@ -412,6 +417,8 @@ unsafe fn premultiply_rgba_avx2(src: &[u8], out: &mut [u8]) -> usize {
     i
 }
 
+/// # Safety
+/// Caller must ensure `out.len() >= src.len()` and that SSE2 is supported.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "sse2")]
@@ -419,6 +426,7 @@ unsafe fn premultiply_rgba_sse2(src: &[u8], out: &mut [u8]) -> usize {
     use std::arch::x86_64::*;
     let chunks = src.len() / 16;
     let zero = _mm_setzero_si128();
+    let opaque = _mm_set1_epi8(-1);
     let c128 = _mm_set1_epi16(128);
     let alpha_mask = _mm_set1_epi32(0xff00_0000u32 as i32);
     let mut i = 0usize;
@@ -426,6 +434,18 @@ unsafe fn premultiply_rgba_sse2(src: &[u8], out: &mut [u8]) -> usize {
         // SAFETY: `i + 16 <= src.len() == out.len()`.
         unsafe {
             let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let op_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, opaque));
+            if (op_mask & 0x8888) == 0x8888 {
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast::<__m128i>(), v);
+                i += 16;
+                continue;
+            }
+            let z_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero));
+            if (z_mask & 0x8888) == 0x8888 {
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast::<__m128i>(), zero);
+                i += 16;
+                continue;
+            }
             let lo = _mm_unpacklo_epi8(v, zero);
             let hi = _mm_unpackhi_epi8(v, zero);
             let a_lo = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(lo));
@@ -446,27 +466,50 @@ unsafe fn premultiply_rgba_sse2(src: &[u8], out: &mut [u8]) -> usize {
     i
 }
 
-#[cfg(target_arch = "aarch64")]
+/// # Safety
+/// Caller must ensure `out.len() >= src.len()` and that NEON is supported.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn premultiply_rgba_neon(src: &[u8], out: &mut [u8]) -> usize {
     use std::arch::aarch64::*;
     let chunks = src.len() / 64;
     let c128 = vdupq_n_u16(128);
+    let zero = vdupq_n_u8(0);
     let mut i = 0usize;
     for _ in 0..chunks {
         // SAFETY: `i + 64 <= src.len() == out.len()`.
         unsafe {
-            let rgba = vld4q_u8(src.as_ptr().add(i));
+            let sptr = src.as_ptr().add(i);
+            let dptr = out.as_mut_ptr().add(i);
+            let rgba = vld4q_u8(sptr);
             let a = rgba.3;
+            if vminvq_u8(a) == 255 {
+                let v0 = vld1q_u8(sptr);
+                let v1 = vld1q_u8(sptr.add(16));
+                let v2 = vld1q_u8(sptr.add(32));
+                let v3 = vld1q_u8(sptr.add(48));
+                vst1q_u8(dptr, v0);
+                vst1q_u8(dptr.add(16), v1);
+                vst1q_u8(dptr.add(32), v2);
+                vst1q_u8(dptr.add(48), v3);
+                i += 64;
+                continue;
+            }
+            if vmaxvq_u8(a) == 0 {
+                vst1q_u8(dptr, zero);
+                vst1q_u8(dptr.add(16), zero);
+                vst1q_u8(dptr.add(32), zero);
+                vst1q_u8(dptr.add(48), zero);
+                i += 64;
+                continue;
+            }
             let a_lo = vget_low_u8(a);
-            let a_hi = vget_high_u8(a);
             let premul_lane = |ch: uint8x16_t| -> uint8x16_t {
-                let t_lo = vaddq_u16(vmull_u8(vget_low_u8(ch), a_lo), c128);
-                let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
-                let t_hi = vaddq_u16(vmull_u8(vget_high_u8(ch), a_hi), c128);
-                let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
-                vcombine_u8(r_lo, r_hi)
+                let t_lo = vmlal_u8(c128, vget_low_u8(ch), a_lo);
+                let r_lo = vshrn_n_u16::<8>(vsraq_n_u16::<8>(t_lo, t_lo));
+                let t_hi = vmlal_high_u8(c128, ch, a);
+                vshrn_high_n_u16::<8>(r_lo, vsraq_n_u16::<8>(t_hi, t_hi))
             };
             let result = uint8x16x4_t(
                 premul_lane(rgba.0),
@@ -474,9 +517,37 @@ unsafe fn premultiply_rgba_neon(src: &[u8], out: &mut [u8]) -> usize {
                 premul_lane(rgba.2),
                 a,
             );
-            vst4q_u8(out.as_mut_ptr().add(i), result);
+            vst4q_u8(dptr, result);
         }
         i += 64;
+    }
+    if src.len() - i >= 32 {
+        // SAFETY: `i + 32 <= src.len() == out.len()`.
+        unsafe {
+            let sptr = src.as_ptr().add(i);
+            let dptr = out.as_mut_ptr().add(i);
+            let rgba = vld4_u8(sptr);
+            let a = rgba.3;
+            if vminv_u8(a) == 255 {
+                let v0 = vld1q_u8(sptr);
+                let v1 = vld1q_u8(sptr.add(16));
+                vst1q_u8(dptr, v0);
+                vst1q_u8(dptr.add(16), v1);
+            } else if vmaxv_u8(a) == 0 {
+                vst1q_u8(dptr, zero);
+                vst1q_u8(dptr.add(16), zero);
+            } else {
+                let premul8 = |ch: uint8x8_t| -> uint8x8_t {
+                    let t = vmlal_u8(c128, ch, a);
+                    vshrn_n_u16::<8>(vsraq_n_u16::<8>(t, t))
+                };
+                vst4_u8(
+                    dptr,
+                    uint8x8x4_t(premul8(rgba.0), premul8(rgba.1), premul8(rgba.2), a),
+                );
+            }
+        }
+        i += 32;
     }
     i
 }
@@ -2624,14 +2695,41 @@ mod tests {
                 assert_eq!(premul_u8(c, u16::from(a)), expected, "c={c}, a={a}");
             }
         }
-        // Exercise all-opaque chunk, all-transparent chunk, mixed chunk, SSE2 16B tail,
-        // and unaligned 4B tail — plus all 65,536 (c, a) pairs through the SIMD path.
+        // Exercise 64B all-opaque chunk, 64B all-transparent chunk, mixed chunks,
+        // 32B NEON / 16B SSE2 tail, and unaligned 4B tail — plus all 65,536 (c, a) pairs
+        // through the SIMD path.
+        let reference = |bytes: &[u8]| -> Vec<u8> {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|px| {
+                    let a = u16::from(px[3]);
+                    [
+                        ((u16::from(px[0]) * a + 127) / 255) as u8,
+                        ((u16::from(px[1]) * a + 127) / 255) as u8,
+                        ((u16::from(px[2]) * a + 127) / 255) as u8,
+                        px[3],
+                    ]
+                })
+                .collect()
+        };
         let mut src = Vec::new();
-        for i in 0..8u8 {
-            src.extend_from_slice(&[i * 31, i * 17, i * 13, 255]);
+        for i in 0..16u8 {
+            src.extend_from_slice(&[
+                i.wrapping_mul(31),
+                i.wrapping_mul(17),
+                i.wrapping_mul(13),
+                255,
+            ]);
         }
-        for i in 0..8u8 {
-            src.extend_from_slice(&[i * 23, i * 19, i * 11, 0]);
+        for i in 0..16u8 {
+            src.extend_from_slice(&[
+                i.wrapping_mul(23),
+                i.wrapping_mul(19),
+                i.wrapping_mul(11),
+                0,
+            ]);
         }
         for a in 0u8..=255 {
             for c in (0u8..=255).step_by(3) {
@@ -2647,22 +2745,72 @@ mod tests {
             ]);
         }
         let mut scratch = Vec::new();
-        let actual = premultiply_rgba(&src, &mut scratch);
-        let expected: Vec<u8> = src
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|px| {
-                let a = u16::from(px[3]);
+        assert_eq!(premultiply_rgba(&src, &mut scratch), reference(&src));
+
+        // Explicitly exercise standalone 8-pixel (32B) tail fast paths (all-opaque,
+        // all-transparent, blended) and small/misaligned sizes (0..=100B).
+        let opaque_32: Vec<u8> = (0..8u8)
+            .flat_map(|i| {
                 [
-                    ((u16::from(px[0]) * a + 127) / 255) as u8,
-                    ((u16::from(px[1]) * a + 127) / 255) as u8,
-                    ((u16::from(px[2]) * a + 127) / 255) as u8,
-                    px[3],
+                    i.wrapping_mul(37),
+                    i.wrapping_mul(53),
+                    i.wrapping_mul(71),
+                    255,
                 ]
             })
             .collect();
-        assert_eq!(actual, expected.as_slice());
+        let clear_32: Vec<u8> = (0..8u8)
+            .flat_map(|i| {
+                [
+                    i.wrapping_mul(29),
+                    i.wrapping_mul(41),
+                    i.wrapping_mul(67),
+                    0,
+                ]
+            })
+            .collect();
+        let mixed_100: Vec<u8> = (0..25u8)
+            .flat_map(|i| {
+                [
+                    i.wrapping_mul(13),
+                    255u8.wrapping_sub(i.wrapping_mul(7)),
+                    i.wrapping_mul(19),
+                    if i < 16 { 255 } else { i.wrapping_mul(29) },
+                ]
+            })
+            .collect();
+        for case in [
+            &opaque_32[..0],
+            &opaque_32[..4],
+            &opaque_32[..16],
+            &opaque_32[..28],
+            &opaque_32[..32],
+            &clear_32[..32],
+            &mixed_100[..36],
+            &mixed_100[64..100],
+            &mixed_100[..60],
+            &mixed_100[..96],
+            &mixed_100[..100],
+        ] {
+            assert_eq!(
+                premultiply_rgba(case, &mut scratch),
+                reference(case),
+                "len={}",
+                case.len()
+            );
+        }
+
+        // On x86_64 AVX2 hosts, also exercise `premultiply_rgba_sse2` directly across all-opaque,
+        // all-transparent, and blended 16B chunks so SSE2 fast paths are always covered.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut sse_out = vec![0u8; src.len()];
+            // SAFETY: SSE2 is baseline on x86_64; `src` and `sse_out` have equal length.
+            #[allow(unsafe_code)]
+            let done = unsafe { premultiply_rgba_sse2(&src, &mut sse_out) };
+            premultiply_rgba_scalar(&src[done..], &mut sse_out[done..]);
+            assert_eq!(sse_out, reference(&src));
+        }
     }
 
     #[test]

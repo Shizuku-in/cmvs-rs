@@ -66,29 +66,44 @@ const ROW_I16: [[i16; 32]; 4] = {
     out
 };
 
-#[cfg(target_arch = "aarch64")]
-const ROW_NEON: [[[i16; 4]; 8]; 4] = {
-    let mut out = [[[0i16; 4]; 8]; 4];
-    let mut t = 0;
-    while t < 4 {
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+static ROW_NEON_BY_ROW: [[[i16; 4]; 8]; 8] = {
+    let mut out = [[[0i16; 4]; 8]; 8];
+    let mut r = 0;
+    while r < 8 {
+        let t = ROW_TABLE[r];
         let mut j = 0;
         while j < 4 {
-            out[t][0][j] = ROW[t][2 * j] as i16;
-            out[t][1][j] = ROW[t][2 * j + 1] as i16;
-            out[t][2][j] = ROW[t][8 + 2 * j] as i16;
-            out[t][3][j] = ROW[t][9 + 2 * j] as i16;
-            out[t][4][j] = ROW[t][16 + 2 * j] as i16;
-            out[t][5][j] = ROW[t][17 + 2 * j] as i16;
-            out[t][6][j] = ROW[t][24 + 2 * j] as i16;
-            out[t][7][j] = ROW[t][25 + 2 * j] as i16;
+            out[r][0][j] = ROW[t][2 * j] as i16;
+            out[r][1][j] = ROW[t][2 * j + 1] as i16;
+            out[r][2][j] = ROW[t][8 + 2 * j] as i16;
+            out[r][3][j] = ROW[t][9 + 2 * j] as i16;
+            out[r][4][j] = ROW[t][16 + 2 * j] as i16;
+            out[r][5][j] = ROW[t][17 + 2 * j] as i16;
+            out[r][6][j] = ROW[t][24 + 2 * j] as i16;
+            out[r][7][j] = ROW[t][25 + 2 * j] as i16;
             j += 1;
         }
-        t += 1;
+        r += 1;
     }
     out
 };
 
-#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 #[inline(always)]
 fn idct_row(x: &[i16], c: &[i32; 32]) -> [i16; 8] {
     let mut row = [0i16; 8];
@@ -162,7 +177,11 @@ fn idct(block: &mut [i16; 64], rows: u8, dc_only: bool) {
             idct_sse2(block, rows);
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
     {
         // SAFETY: NEON is baseline on AArch64; `block` is a fixed 64-element array.
         #[allow(unsafe_code)]
@@ -170,11 +189,28 @@ fn idct(block: &mut [i16; 64], rows: u8, dc_only: bool) {
             idct_neon(block, rows);
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )))]
     idct_scalar(block, rows);
 }
 
-#[cfg(any(test, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    ))
+))]
 fn idct_scalar(block: &mut [i16; 64], rows: u8) {
     for r in 0..8 {
         if rows & (1 << r) != 0 {
@@ -288,7 +324,11 @@ unsafe fn idct_sse2(block: &mut [i16; 64], rows: u8) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
 unsafe fn idct_neon(block: &mut [i16; 64], rows: u8) {
@@ -299,62 +339,94 @@ unsafe fn idct_neon(block: &mut [i16; 64], rows: u8) {
         // SAFETY: NEON baseline on AArch64.
         unsafe {
             let lo = vshrn_n_s32::<16>(vmull_s16(vget_low_s16(a), vget_low_s16(b)));
-            let hi = vshrn_n_s32::<16>(vmull_high_s16(a, b));
-            vcombine_s16(lo, hi)
+            vshrn_high_n_s32::<16>(lo, vmull_high_s16(a, b))
         }
     }
 
     #[inline(always)]
     unsafe fn row_neon(x: int16x8_t, c: &[[i16; 4]; 8]) -> int16x8_t {
-        // SAFETY: NEON baseline on AArch64; `c` has 8 rows of 4 `i16`s.
+        // SAFETY: NEON baseline on AArch64; `c` has 8 contiguous `[i16; 4]` rows (32 `i16`s).
         unsafe {
-            let x_lo = vget_low_s16(x);
-            let x_hi = vget_high_s16(x);
+            let cp = c.as_ptr().cast::<i16>();
+            let c01 = vld1q_s16(cp);
+            let c23 = vld1q_s16(cp.add(8));
+            let c45 = vld1q_s16(cp.add(16));
+            let c67 = vld1q_s16(cp.add(24));
+
             let mut e = vdupq_n_s32(1024);
-            e = vmlal_lane_s16::<0>(e, vld1_s16(c[0].as_ptr()), x_lo);
-            e = vmlal_lane_s16::<2>(e, vld1_s16(c[1].as_ptr()), x_lo);
-            e = vmlal_lane_s16::<0>(e, vld1_s16(c[2].as_ptr()), x_hi);
-            e = vmlal_lane_s16::<2>(e, vld1_s16(c[3].as_ptr()), x_hi);
+            e = vmlal_laneq_s16::<0>(e, vget_low_s16(c01), x);
+            e = vmlal_high_laneq_s16::<2>(e, c01, x);
+            e = vmlal_laneq_s16::<4>(e, vget_low_s16(c23), x);
+            e = vmlal_high_laneq_s16::<6>(e, c23, x);
 
-            let mut o = vmull_lane_s16::<1>(vld1_s16(c[4].as_ptr()), x_lo);
-            o = vmlal_lane_s16::<3>(o, vld1_s16(c[5].as_ptr()), x_lo);
-            o = vmlal_lane_s16::<1>(o, vld1_s16(c[6].as_ptr()), x_hi);
-            o = vmlal_lane_s16::<3>(o, vld1_s16(c[7].as_ptr()), x_hi);
+            let mut o = vmull_laneq_s16::<1>(vget_low_s16(c45), x);
+            o = vmlal_high_laneq_s16::<3>(o, c45, x);
+            o = vmlal_laneq_s16::<5>(o, vget_low_s16(c67), x);
+            o = vmlal_high_laneq_s16::<7>(o, c67, x);
 
-            let lo = vqmovn_s32(vshrq_n_s32::<11>(vaddq_s32(e, o)));
-            let hi = vrev64_s16(vqmovn_s32(vshrq_n_s32::<11>(vsubq_s32(e, o))));
+            let lo = vqshrn_n_s32::<11>(vaddq_s32(e, o));
+            let hi = vrev64_s16(vqshrn_n_s32::<11>(vsubq_s32(e, o)));
             vcombine_s16(lo, hi)
         }
     }
 
     // SAFETY: NEON baseline on AArch64; `block` has 64 `i16`s.
     unsafe {
-        let bp = block.as_ptr();
+        let dst = block.as_mut_ptr();
+        let bp = dst.cast_const();
+        if rows == 1 {
+            let x0 = row_neon(vld1q_s16(bp), &ROW_NEON_BY_ROW[0]);
+            let c1 = vdupq_n_s16(1);
+            let c31 = vdupq_n_s16(31);
+            let c32 = vdupq_n_s16(32);
+            let q = vqaddq_s16(x0, c32);
+            let t = vqaddq_s16(x0, c31);
+            let r01 = vshrq_n_s16::<6>(vqaddq_s16(q, c1));
+            let r2 = vshrq_n_s16::<6>(vqsubq_s16(t, c1));
+            let r34 = vshrq_n_s16::<6>(t);
+            let r5 = vshrq_n_s16::<6>(vqaddq_s16(t, c1));
+            let r67 = vshrq_n_s16::<6>(vqsubq_s16(q, c1));
+            vst1q_s16(dst, r01);
+            vst1q_s16(dst.add(8), r01);
+            vst1q_s16(dst.add(16), r2);
+            vst1q_s16(dst.add(24), r34);
+            vst1q_s16(dst.add(32), r34);
+            vst1q_s16(dst.add(40), r5);
+            vst1q_s16(dst.add(48), r67);
+            vst1q_s16(dst.add(56), r67);
+            return;
+        }
         let zero = vdupq_n_s16(0);
         let mut x = [zero; 8];
-        for r in 0..8 {
-            if rows & (1 << r) != 0 {
-                x[r] = row_neon(vld1q_s16(bp.add(r * 8)), &ROW_NEON[ROW_TABLE[r]]);
-            }
+        // Iterate only over set row bits (`r < 8` because `rem: u8 != 0`), keeping one compact
+        // `row_neon` body in I-cache with zero bounds checks.
+        let mut rem = rows;
+        let tbl = ROW_NEON_BY_ROW.as_ptr();
+        while rem != 0 {
+            let r = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            *x.as_mut_ptr().add(r) = row_neon(vld1q_s16(bp.add(r * 8)), &*tbl.add(r));
         }
-        let c13036 = vdupq_n_s16(13036);
-        let cm21746 = vdupq_n_s16(-21746);
-        let c27146 = vdupq_n_s16(27146);
+        // Even constants (13036, -21746, 27146) use half-value SQDMULH (`vqdmulhq_s16`),
+        // which computes `(2 * v * (c/2)) >> 16` without saturation since `c/2 != -32768`.
+        let c6518 = vdupq_n_s16(6518);
+        let cm10873 = vdupq_n_s16(-10873);
+        let c13573 = vdupq_n_s16(13573);
         let cm19195 = vdupq_n_s16(-19195);
         let c1 = vdupq_n_s16(1);
         let c31 = vdupq_n_s16(31);
         let c32 = vdupq_n_s16(32);
 
-        let a = vqsubq_s16(mulhi_s16(c13036, x[1]), x[7]);
-        let b = vqaddq_s16(mulhi_s16(x[7], c13036), x[1]);
-        let d = vqaddq_s16(vqaddq_s16(mulhi_s16(x[5], cm21746), x[5]), x[3]);
-        let e = vqsubq_s16(x[5], vqaddq_s16(mulhi_s16(cm21746, x[3]), x[3]));
+        let a = vqsubq_s16(vqdmulhq_s16(x[1], c6518), x[7]);
+        let b = vqaddq_s16(vqdmulhq_s16(x[7], c6518), x[1]);
+        let d = vqaddq_s16(vqaddq_s16(vqdmulhq_s16(x[5], cm10873), x[5]), x[3]);
+        let e = vqsubq_s16(x[5], vqaddq_s16(vqdmulhq_s16(x[3], cm10873), x[3]));
         let f = vqaddq_s16(vqaddq_s16(d, b), c1);
         let g = vqaddq_s16(vqsubq_s16(a, e), c1);
         let h = vqaddq_s16(a, e);
         let i = vqsubq_s16(b, d);
-        let j = vqaddq_s16(mulhi_s16(x[6], c27146), x[2]);
-        let k = vqsubq_s16(mulhi_s16(c27146, x[2]), x[6]);
+        let j = vqaddq_s16(vqdmulhq_s16(x[6], c13573), x[2]);
+        let k = vqsubq_s16(vqdmulhq_s16(x[2], c13573), x[6]);
         let l = vqaddq_s16(x[4], x[0]);
         let m = vqsubq_s16(l, j);
         let ig_add = vqaddq_s16(i, g);
@@ -367,7 +439,6 @@ unsafe fn idct_neon(block: &mut [i16; 64], rows: u8) {
         let u = vqaddq_s16(vqaddq_s16(s, k), c32);
         let v = vqaddq_s16(m, c31);
 
-        let dst = block.as_mut_ptr();
         vst1q_s16(dst, vshrq_n_s16::<6>(vqaddq_s16(f, q)));
         vst1q_s16(dst.add(8), vshrq_n_s16::<6>(vqaddq_s16(u, n)));
         vst1q_s16(dst.add(16), vshrq_n_s16::<6>(vqaddq_s16(t, p)));
@@ -1042,6 +1113,34 @@ impl Default for JbpdMcu {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn render_mcu_opaque_avx2(
+    samples: &[[i16; 64]; 10],
+    bh: usize,
+    mut row_at: usize,
+    row_stride: usize,
+    pixels: &mut [u8],
+) {
+    for y in 0..bh {
+        let luma_top = (y >> 3) * 2;
+        let luma_off = (y & 7) * 8;
+        let mut luma = [0i16; 16];
+        luma[..8].copy_from_slice(&samples[luma_top][luma_off..luma_off + 8]);
+        luma[8..].copy_from_slice(&samples[luma_top + 1][luma_off..luma_off + 8]);
+        let chroma_off = (y >> 1) * 8;
+        let cb: &[i16; 8] = samples[4][chroma_off..chroma_off + 8].try_into().unwrap();
+        let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
+        let dst: &mut [u8; 64] = (&mut pixels[row_at..row_at + 64]).try_into().unwrap();
+        // SAFETY: AVX2 enabled by caller; fixed-size arrays.
+        unsafe {
+            crate::format::jbp1::ycbcr_row_to_rgba_avx2::<false>(&luma, cb, cr, dst);
+        }
+        row_at += row_stride;
+    }
+}
+
 #[inline(always)]
 fn render_mcu_into(
     samples: &[[i16; 64]; 10],
@@ -1055,6 +1154,15 @@ fn render_mcu_into(
     let mut row_at = ((y0 - y_base) * w + x0) * 4;
     let row_stride = w * 4;
     if bw == 16 && !alpha {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified once for the entire 16-row MCU.
+            #[allow(unsafe_code)]
+            unsafe {
+                render_mcu_opaque_avx2(samples, bh, row_at, row_stride, pixels);
+            }
+            return Ok(());
+        }
         for y in 0..bh {
             let luma_top = (y >> 3) * 2;
             let luma_off = (y & 7) * 8;
@@ -1066,6 +1174,34 @@ fn render_mcu_into(
             let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
             let dst: &mut [u8; 64] = (&mut pixels[row_at..row_at + 64]).try_into().unwrap();
             crate::format::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, dst);
+            row_at += row_stride;
+        }
+        return Ok(());
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if bw == 16 && alpha {
+        for y in 0..bh {
+            let luma_top = (y >> 3) * 2;
+            let luma_off = (y & 7) * 8;
+            let mut luma = [0i16; 16];
+            luma[..8].copy_from_slice(&samples[luma_top][luma_off..luma_off + 8]);
+            luma[8..].copy_from_slice(&samples[luma_top + 1][luma_off..luma_off + 8]);
+            let chroma_off = (y >> 1) * 8;
+            let cb: &[i16; 8] = samples[4][chroma_off..chroma_off + 8].try_into().unwrap();
+            let cr: &[i16; 8] = samples[5][chroma_off..chroma_off + 8].try_into().unwrap();
+            let alpha_top = 6 + luma_top;
+            let a_lo: &[i16; 8] = samples[alpha_top][luma_off..luma_off + 8]
+                .try_into()
+                .unwrap();
+            let a_hi: &[i16; 8] = samples[alpha_top + 1][luma_off..luma_off + 8]
+                .try_into()
+                .unwrap();
+            let dst: &mut [u8; 64] = (&mut pixels[row_at..row_at + 64]).try_into().unwrap();
+            crate::format::jbp1::ycbcr_row_to_rgba_alpha_neon(&luma, cb, cr, a_lo, a_hi, dst)?;
             row_at += row_stride;
         }
         return Ok(());
@@ -1894,6 +2030,24 @@ mod tests {
             seed ^= seed << 17;
             seed as i16
         };
+        // Explicitly test `rows == 0` and `rows == 1` across saturating extremes near
+        // `i16::MAX` / `i16::MIN` as well as randomized masks.
+        for (rows, row0) in [
+            (0u8, [0i16; 8]),
+            (
+                1u8,
+                [32735, 32736, 32737, 32766, 32767, -32768, -32767, -32736],
+            ),
+            (1u8, [4095, 4096, 4097, -4096, -4095, 32767, -32768, 0]),
+        ] {
+            let mut block = [0i16; 64];
+            block[..8].copy_from_slice(&row0);
+            let mut actual = block;
+            let mut expected = block;
+            idct(&mut actual, rows, false);
+            idct_scalar(&mut expected, rows);
+            assert_eq!(actual, expected, "jbpd idct edge mismatch rows={rows:#x}");
+        }
         for case in 0..256u16 {
             let rows = match case {
                 0 => 1u8,
@@ -2039,6 +2193,54 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "w={w} h={h} mx={mx} my={my} alpha={alpha}"
+            );
+        }
+    }
+
+    #[test]
+    fn jbpe_alpha_render_clamps_and_rejects_exact_boundaries() {
+        let mut samples = [[0i16; 64]; 10];
+        // Populate out-of-JBP1-range RGB samples (< -256 and > 511) to confirm JBPE's alpha
+        // path clamps RGB without rejecting (`CHECK_BOUNDS = false`), checking only alpha.
+        samples[0][..8].copy_from_slice(&[-600, -300, -1, 0, 255, 512, 800, 1024]);
+        samples[1][..8].copy_from_slice(&[900, 600, 300, 128, -500, -257, 512, 700]);
+        samples[4][..8].copy_from_slice(&[-200, 200, -150, 150, 100, -100, 250, -250]);
+        samples[5][..8].copy_from_slice(&[200, -200, 150, -150, -100, 100, -250, 250]);
+        let valid: [i16; 16] = [
+            -128, -127, -1, 0, 1, 127, 128, 254, 255, 256, 300, 382, 383, 64, 192, -64,
+        ];
+        samples[6][..8].copy_from_slice(&valid[..8]);
+        samples[7][..8].copy_from_slice(&valid[8..]);
+        let mut out = vec![0u8; 16 * 16 * 4];
+        render_mcu_into(&samples, [0, 0], 0, [16, 16], true, &mut out).unwrap();
+        let mut expected_rgb = [0u8; 64];
+        let mut luma = [0i16; 16];
+        luma[..8].copy_from_slice(&samples[0][..8]);
+        luma[8..].copy_from_slice(&samples[1][..8]);
+        let cb: &[i16; 8] = samples[4][..8].try_into().unwrap();
+        let cr: &[i16; 8] = samples[5][..8].try_into().unwrap();
+        crate::format::jbp1::ycbcr_row_to_rgba::<false>(&luma, cb, cr, &mut expected_rgb);
+        for (x, &v) in valid.iter().enumerate() {
+            assert_eq!(
+                &out[x * 4..x * 4 + 3],
+                &expected_rgb[x * 4..x * 4 + 3],
+                "rgb mismatch at x={x}"
+            );
+            assert_eq!(out[x * 4 + 3], v.clamp(0, 255) as u8, "x={x} v={v}");
+        }
+        for (lane, bad) in [
+            (0usize, -129i16),
+            (7, i16::MIN),
+            (8, 384),
+            (15, i16::MAX),
+            (3, 384),
+            (12, -129),
+        ] {
+            let mut bad_samples = samples;
+            bad_samples[6 + (lane >> 3)][lane & 7] = bad;
+            assert!(
+                render_mcu_into(&bad_samples, [0, 0], 0, [16, 16], true, &mut out).is_err(),
+                "lane={lane} bad={bad} must fail"
             );
         }
     }

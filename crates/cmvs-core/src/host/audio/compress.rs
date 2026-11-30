@@ -248,14 +248,36 @@ impl VoiceCompressor {
         let base = self.in_pos;
         let mut best = 0.0f32;
         let mut lag = self.min_lag;
-        for candidate in self.min_lag..=self.max_lag {
-            let mut sum = 0.0f32;
-            for k in 0..self.template {
-                sum += self.sample(base + k) * self.sample(base + candidate + k);
+        let base_idx = base as usize;
+        let tpl_len = self.template as usize;
+        let in_bounds = base_idx
+            .checked_add(self.max_lag as usize)
+            .and_then(|v| v.checked_add(tpl_len))
+            .is_some_and(|end| end <= self.input.len());
+        if in_bounds {
+            let tpl = &self.input[base_idx..base_idx + tpl_len];
+            for candidate in self.min_lag..=self.max_lag {
+                let start = base_idx + candidate as usize;
+                let win = &self.input[start..start + tpl_len];
+                let mut sum = 0.0f32;
+                for (&a, &b) in tpl.iter().zip(win) {
+                    sum += a * b;
+                }
+                if sum > best {
+                    best = sum;
+                    lag = candidate;
+                }
             }
-            if sum > best {
-                best = sum;
-                lag = candidate;
+        } else {
+            for candidate in self.min_lag..=self.max_lag {
+                let mut sum = 0.0f32;
+                for k in 0..self.template {
+                    sum += self.sample(base + k) * self.sample(base + candidate + k);
+                }
+                if sum > best {
+                    best = sum;
+                    lag = candidate;
+                }
             }
         }
         let out = self.out_end;

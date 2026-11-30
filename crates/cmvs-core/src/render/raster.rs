@@ -620,23 +620,73 @@ fn composite(target: &mut u32, pixel: [u8; 4]) {
     *target = channel(0, 16) | channel(1, 8) | channel(2, 0);
 }
 
-/// CRC-32 (ISO-HDLC, reflected 0xEDB88320) as PNG chunks require.
-pub fn crc32(bytes: &[u8]) -> u32 {
+const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
-    for (n, entry) in table.iter_mut().enumerate() {
+    let mut n = 0usize;
+    while n < 256 {
         let mut c = n as u32;
-        for _ in 0..8 {
+        let mut bit = 0;
+        while bit < 8 {
             c = if c & 1 != 0 {
                 0xedb8_8320 ^ (c >> 1)
             } else {
                 c >> 1
             };
+            bit += 1;
         }
-        *entry = c;
+        table[n] = c;
+        n += 1;
     }
+    table
+};
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_aarch64(bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+    let mut crc = !0u32;
+    let (chunks, mut rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        crc = __crc32d(crc, u64::from_le_bytes(*chunk));
+    }
+    if rest.len() >= 4 {
+        let (head, tail) = rest.split_at(4);
+        crc = __crc32w(
+            crc,
+            u32::from_le_bytes([head[0], head[1], head[2], head[3]]),
+        );
+        rest = tail;
+    }
+    if rest.len() >= 2 {
+        let (head, tail) = rest.split_at(2);
+        crc = __crc32h(crc, u16::from_le_bytes([head[0], head[1]]));
+        rest = tail;
+    }
+    if let Some(&b) = rest.first() {
+        crc = __crc32b(crc, b);
+    }
+    !crc
+}
+
+#[inline]
+fn crc32_scalar(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0u32, |c, &b| {
-        table[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8)
+        CRC32_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8)
     })
+}
+
+/// CRC-32 (ISO-HDLC, reflected 0xEDB88320) as PNG chunks require.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if cfg!(target_feature = "crc") || std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: ARMv8 `crc` feature verified above.
+        #[allow(unsafe_code)]
+        unsafe {
+            return crc32_aarch64(bytes);
+        }
+    }
+    crc32_scalar(bytes)
 }
 
 /// Adler-32 checksum that ends a zlib stream.
@@ -907,5 +957,21 @@ mod movie_canvas_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn crc32_matches_standard_vector_and_scalar_across_tail_lengths() {
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let payload: Vec<u8> = (0..131usize)
+            .map(|i| (i.wrapping_mul(73).wrapping_add(19)) as u8)
+            .collect();
+        for len in 0..=payload.len() {
+            assert_eq!(
+                crc32(&payload[..len]),
+                crc32_scalar(&payload[..len]),
+                "len={len}"
+            );
+        }
     }
 }
