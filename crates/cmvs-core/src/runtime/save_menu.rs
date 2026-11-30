@@ -146,7 +146,8 @@ impl SaveMenu {
         };
         Self::scan_family(source, count as u16, SaveFamily::Cmvs)
     }
-    /// CVNS 0x21a1 (0x467a20): the count is unsigned and clamped to 256.
+    /// Scans `requested.min(256)` CVNS (`CSP1..=CSP9`) save slot headers starting at file slot `1`.
+    // CVNS 0x21a1 (0x467a20).
     pub fn scan_cvns(source: &mut (impl SaveSource + ?Sized), requested: u32) -> io::Result<Self> {
         Self::scan_family(source, requested.min(256) as u16, SaveFamily::Cvns)
     }
@@ -240,10 +241,8 @@ impl SaveMenuHost {
     pub fn popup_enabled(&self) -> bool {
         self.popup_enabled
     }
-    /// +1496 / +1500 as the startup loader 0x14000a3c0 sets them: the registry values
-    /// SI_DlgLoad / SI_DlgSave when present, else `[SYSTEM_INFO]` DLG_LOAD / DLG_SAVE of
-    /// cmvs.cfg (GetPrivateProfileIntA, default 0). The host supplies them; the registry is
-    /// not read here.
+    /// Sets the load and save confirmation prompt flags (from `[SYSTEM_INFO]` `DLG_LOAD` / `DLG_SAVE`).
+    // Engine +1496 / +1500; startup loader 0x14000a3c0 reads SI_DlgLoad/SI_DlgSave or cmvs.cfg.
     pub fn set_confirmations(&mut self, load: bool, save: bool) {
         self.confirm = [load, save];
     }

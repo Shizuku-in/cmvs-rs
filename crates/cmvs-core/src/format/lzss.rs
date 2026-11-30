@@ -267,9 +267,10 @@ pub(crate) fn encode_split(input: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (flags, data)
 }
 
-/// CSV2 section encoder 0x140068210: 2048-byte window, 33-byte lookahead (start 2015),
-/// 11-bit positions and 5-bit lengths, the inverse of `decode`. Empty input yields no bytes
-/// (the original returns -1 and its callers never pass empty sections).
+/// Compresses `input` with the CSV2 LZSS scheme (2048-byte window, 33-byte lookahead, 11-bit position / 5-bit length).
+///
+/// Inverse of [`decode`]. Empty input produces an empty vector.
+// CSV2 section encoder 0x140068210 (initial ring position 2015; original returns -1 on empty input).
 pub fn encode(input: &[u8]) -> Vec<u8> {
     encode_tree(input, 2048, 33, |position| ((position >> 3) & 0xe0) as u8)
 }

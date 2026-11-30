@@ -53,7 +53,8 @@ pub trait MovieSource {
     ) -> Result<Option<OpenedMgv>, Box<dyn Error + Send + Sync>> {
         Err("MGV source unavailable".into())
     }
-    /// Ok(None) when the file does not exist (0x1400379f0 then fails quietly).
+    /// Opens a CMV container by name, returning `Ok(None)` when the file does not exist.
+    // 0x1400379f0 fails quietly when the file is absent.
     fn open(&mut self, name: &[u8]) -> Result<Option<OpenedMovie>, Box<dyn Error + Send + Sync>>;
     /// Opens a CMV container and optionally retains its reader handle across frames so
     /// filesystem-backed sources do not re-resolve and re-open the file per video tick.
@@ -73,7 +74,12 @@ pub trait MovieSource {
     }
 }
 
-/// Files below the game root and the 0x2015 directory (engine +4832 = root + entry).
+/// [`MovieSource`] resolving movie files under the game root joined with a registered video directory.
+///
+/// [`Self::directory`] is `Option` so callers can construct the source before registration, but
+/// [`MovieSource::open`], [`MovieSource::open_stream`], and [`MovieSource::open_mgv`] return `Err`
+/// when `directory` is `None` rather than falling back to `root`.
+// Engine +4832 = root + 0x2015 video directory entry.
 pub struct DirectoryMovies<'a> {
     pub root: &'a Path,
     pub directory: Option<&'a [u8]>,
@@ -155,7 +161,8 @@ impl DirectoryMovies<'_> {
     }
 }
 
-/// 0x1400383c0 / 0x1400390b0: a scene player, initially stopped, bound to a separate object.
+/// Scene-embedded movie player bound to a scene object slot (initially stopped).
+// Original scene player: 0x1400383c0 / 0x1400390b0.
 #[derive(Debug)]
 pub struct SceneMovie {
     pub object_slot: u8,
@@ -175,7 +182,8 @@ pub struct SceneMovie {
 #[derive(Debug)]
 pub enum SceneMovieIndex {
     Cmv6(CmvIndex),
-    /// 32-bit JBPE frames with alpha (0x1400390b0 type 4).
+    /// 32-bit JBPE frames with an alpha channel.
+    // 0x1400390b0 type 4.
     Cmv8(CmvIndex),
     Cmv9(crate::format::cmv9::Cmv9Index),
 }

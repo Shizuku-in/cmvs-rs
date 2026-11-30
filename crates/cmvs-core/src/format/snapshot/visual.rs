@@ -463,10 +463,13 @@ pub struct SavedImage {
     pub name: Vec<u8>,
     pub size: [u32; 2],
     pub filter: Option<[u32; 3]>,
-    /// +1204..+1212 while +1200 is clear: earlier parameters the loader ignores.
+    /// Retained filter parameters stored while filtering is disabled (ignored on load).
+    // +1204..+1212 while +1200 is clear.
     pub disabled_filter: [u32; 3],
-    /// Kind 3 surface (`ObjectImage::surface`): `Some(alpha flag +1232)`, no file name.
-    /// The reader 0x140035590 rebuilds it blank with 0x140034f60 from the saved size.
+    /// Blank drawing surface flag (`Some(alpha)` for kind-3 surfaces with no resource file name).
+    ///
+    /// Restored as a blank surface of `size` pixels.
+    // Kind 3 surface (`ObjectImage::surface`): alpha flag +1232; reader 0x140035590 -> 0x140034f60.
     pub surface: Option<bool>,
 }
 
@@ -668,7 +671,8 @@ pub struct SavedScene {
     pub draw: Option<DrawState>,
     /// Optional 0x749 vertex stream, including an allocated but empty mesh.
     pub collision_vertices: Option<Vec<[u32; 3]>>,
-    /// +6264..+6304. Active modes 1/16 rebuild their independent children on load.
+    /// Per-object effect parameter words; active modes `1` and `16` rebuild their generated effect children on load.
+    // Object +6264..+6304.
     pub effect_words: [u32; 11],
     pub children: BTreeMap<u16, SavedScene>,
 }

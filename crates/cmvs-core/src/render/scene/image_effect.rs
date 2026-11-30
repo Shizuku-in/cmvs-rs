@@ -2,10 +2,13 @@
 use super::{DrawState, SceneHost, SceneObject};
 use crate::{FormatError, vm::bytecode::DecodeError, vm::dispatch::Call};
 
-/// The native writer saves the header, then recreates the independent list on load.
+/// Per-object special effect parameters and generated effect child objects.
+///
+/// Snapshots serialize `words` and rebuild `children` on load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectEffect {
-    /// Active, nine parameters, elapsed (native +6264..+6304).
+    /// Active flag, nine effect parameters, and elapsed time in milliseconds.
+    // Native object +6264..+6304.
     pub words: [u32; 11],
     pub children: Vec<SceneObject>,
     active_start: usize,

@@ -7,17 +7,21 @@
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call, vm::evaluate::error};
 use std::collections::VecDeque;
 
-/// 0x14005e7e0 constructs a list with capacity 128.
+/// Maximum number of retained message history entries (`128`).
+// 0x14005e7e0 constructs a list with capacity 128.
 pub const HISTORY_CAPACITY: usize = 128;
-/// Research allocation bound for the dynamically allocated third string, not a format limit.
+/// Upper bound in bytes on the dynamically sized message text field (`strings[2]`).
+// Allocation guard for the third string; not an on-disk format limit.
 pub const MAX_HISTORY_TEXT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
-    /// SP-4/-8/-12/-16. Strings 0,1,3 occupy 32-byte fields at +8/+40/+72;
-    /// string 2 is separately allocated and referenced at +104. No encoding assumed.
+    /// Raw encoded byte strings for the entry (speaker/voice metadata in slots `0`, `1`, `3`; message text in slot `2`).
+    // SP-4/-8/-12/-16: strings 0, 1, 3 occupy 32-byte fields at +8/+40/+72;
+    // string 2 is heap-allocated at +104. No encoding assumed.
     pub strings: [Vec<u8>; 4],
-    /// SP-20..SP-40, copied to +112..+132 without conversion.
+    /// Six raw metadata words stored verbatim alongside the entry.
+    // SP-20..SP-40, copied to +112..+132 without conversion.
     pub words: [u32; 6],
 }
 
@@ -161,8 +165,8 @@ impl HistoryHost {
     }
 }
 
-/// Constructor 0x140016e20: +11820, the number of newest entries the snapshot keeps.
-/// Only 0x22b1 changes it, and no Amatsutsumi script uses that command.
+/// Maximum number of newest history entries serialized into a gameplay snapshot (`32`).
+// Constructor 0x140016e20: +11820 (only 0x22b1 changes it).
 pub const SAVED_ENTRIES: usize = 32;
 
 impl HistoryHost {

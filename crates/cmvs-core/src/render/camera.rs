@@ -37,7 +37,8 @@ pub struct Camera {
 }
 
 impl Default for Camera {
-    /// 0x14004fab0 writes every word; unlisted ones are zero.
+    /// Creates a screen camera initialized to default projection and viewport parameters.
+    // 0x14004fab0 writes every word; unlisted ones are zero.
     fn default() -> Self {
         let mut words = [0; CAMERA_WORDS];
         for (index, value) in [
@@ -162,38 +163,52 @@ impl Camera {
     }
 }
 
-/// 0x14004ef40's result for a drawn object (camera type 3; see `Camera::project_object`).
+/// Projected screen placement and attenuation for a world-space scene object
+/// (see [`CameraHost::project_object`] and [`Camera::project_object`]).
+// Produced by type-3 (0x14004ef40) and legacy type-1/type-2 camera projections.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObjectProjection {
-    /// Screen position of the object's origin (output +0/+4).
+    /// Projected screen coordinates `[x, y]` of the object's origin.
+    // Output +0/+4.
     pub position: [f32; 2],
-    /// z − camera z (+8); the queue key adds the draw state's depth bias (`queue_key`).
+    /// View depth `z - camera.z` (the draw queue key additionally adds the draw state's depth bias).
+    // Output +8.
     pub depth: f32,
-    /// (reference / depth)², times the input scale 1.0 of a top-level object (+12/+16).
+    /// Perspective scale factor for a unit-scale top-level object (`(reference / depth)^2` for
+    /// camera types `2` and `3`; a depth-delta scale formula for camera type `1`).
+    // Output +12/+16.
     pub scale: f32,
-    /// 255, or (int)((depth − 9) × 256) below depth 10; scales the opacity by /255 (+20).
+    /// Near-plane opacity factor applied as `fade / 255`: `255` at depth `>= 10.0` (ramping from
+    /// depth `9.0`) for camera types `2` and `3`, or `255` at depth `>= 0.5` (ramping from
+    /// depth `0.0`) for camera type `1`.
+    // Output +20.
     pub fade: i32,
 }
 
 impl Camera {
-    /// +148: camera 1's queue 6 is drawn only while set (0x14004eca0).
+    /// Whether this camera is enabled for rendering (checked for camera 1's mode-3 queue; camera 0
+    /// is drawn regardless).
+    // +148: camera 1's queue 6 is drawn only while set (0x14004eca0).
     pub fn enabled(&self) -> bool {
         self.words[37] != 0
     }
-    /// +152 (0x209c): nonzero draws the camera's queue into an effect target first
-    /// (0x14004ecc0 in 0x140015fc0).
+    /// Camera post-process effect selector (nonzero renders the camera's queue into an effect target first).
+    // +152 (0x209c): 0x14004ecc0 in 0x140015fc0.
     pub fn effect(&self) -> u32 {
         self.words[38]
     }
-    /// 0x14003de80 keys a projected object by 0x14004ef30 applied to 0x14001f360:
-    /// (draw +108 + z) − camera z (+12), for any camera type. Only keys above 0 (not NaN)
-    /// are enqueued; children of such objects are skipped with their parent.
+    /// Computes the draw-queue depth key `(bias + z) - camera_z` for any camera type.
+    ///
+    /// Only objects with keys strictly greater than `0.0` (and not `NaN`) are enqueued;
+    /// skipped parents also skip their children.
+    // 0x14003de80 -> 0x14004ef30(0x14001f360): (draw +108 + z) - camera z (+12).
     pub fn queue_key(&self, z: f32, bias: f32) -> f32 {
         (bias + z) - self.float(3)
     }
-    /// 0x14004ef40 for camera type 3 (+0): the x/y terms equal the 0x2056 projection of
-    /// the current position, the offset being draw +64 and the reference depth draw +60.
-    /// Objects at depth ≤ 9 (also NaN) are not drawn. Types 1 and 2 are not verified.
+    /// Projects a world-space point through a type-3 camera using the given vertical `offset` and `reference` depth.
+    ///
+    /// Returns `Ok(None)` for objects at depth `<= 9.0` (or `NaN`). Camera types other than `3` return `Err`.
+    // 0x14004ef40 for camera type 3 (+0): offset = draw +64, reference = draw +60.
     pub fn project_object(
         &self,
         world: [f32; 3],
@@ -490,11 +505,13 @@ impl CameraHost {
     pub fn camera(&self, index: usize) -> Option<&Camera> {
         self.cameras.get(index)
     }
-    /// Camera 0 +84: a move is running (0x206a).
+    /// Returns `true` while camera 0 has an active interpolation move running.
+    // Camera 0 +84 (0x206a).
     pub fn moving(&self) -> bool {
         self.cameras[0].words[MOVING] != 0
     }
-    /// Camera updates are the last part of 0x140015900, camera 0 then camera 1.
+    /// Advances camera and 3D view motion by `delta` milliseconds.
+    // Last part of main frame update 0x140015900 (camera 0 then camera 1).
     pub fn advance_frame(&mut self, delta: u32) {
         for camera in &mut self.cameras {
             camera.advance_move(delta);
@@ -572,7 +589,8 @@ impl CameraHost {
         Ok(())
     }
 
-    /// 0x2069 / 0x14006fd90: wait on camera 0, using 0x4004/0xa000/0xc004.
+    /// Handles a pending camera-0 move wait command (`0x2069`) if one is active on `vm`.
+    // 0x2069 / 0x14006fd90: uses 0x4004 / 0xa000 / 0xc004.
     pub fn try_wait_move(
         &mut self,
         vm: &mut Machine,

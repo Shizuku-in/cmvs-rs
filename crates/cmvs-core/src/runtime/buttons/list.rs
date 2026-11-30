@@ -16,7 +16,9 @@ pub struct ListGroup {
     pub keep_input: bool,
     pub disable_navigation: bool,
     pub hit_area: [i32; 4],
-    /// +96/+100 are first initialized by 0x2377, not the constructor.
+    /// Result of the most recent list input poll: pointer coordinates `[x, y]` relative to the hit
+    /// button, `Some([-1, -1])` on a miss, or `None` before the list has been polled.
+    // +96/+100 are first written by 0x2377 (not the constructor) and queried by 0x237f.
     pub hit_point: Option<[i32; 2]>,
 }
 

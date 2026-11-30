@@ -20,47 +20,65 @@ pub const BUTTON_STATES: usize = 4;
 /// Research limit; the original allocates list nodes without a bound.
 const BUTTON_LIMIT: usize = 1024;
 
-/// Node +48 + 16 * state: what 0x2215/0x2217 apply to a child of the group's object.
-/// State 0 is normal, 1 hovered, 2 pressed and 3 disabled.
+/// Child-object crop and origin applied for one button visual state.
+///
+/// State indices are `0` normal, `1` hovered, `2` pressed, and `3` disabled.
+// Node +48 + 16 * state: applied by 0x2215/0x2217 to a child of the group's object.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ButtonImage {
     pub child: i32,
-    /// Source x/y/width/height for the 0x2044 setter 0x14003b070.
+    /// Source crop rectangle `[x, y, width, height]`.
+    // 0x2044 setter 0x14003b070.
     pub crop: [i16; 4],
-    /// Origin x/y for the 0x2046 setter 0x14003b0a0.
+    /// Draw origin `[x, y]`.
+    // 0x2046 setter 0x14003b0a0.
     pub origin: [i16; 2],
 }
 
-/// A 0x70-byte list node from 0x14005f070.
+/// Interactive button entry inside a [`ButtonGroup`] or [`ListGroup`].
+// 0x70-byte list node from 0x14005f070.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Button {
     pub id: u32,
-    /// Node +8, set at creation; 0x2215 shows image 3 instead of 0 when cleared, and the
-    /// pointer hit test skips the button.
+    /// Whether this button accepts hit tests; when `false`, state `3` (disabled) is shown instead of `0`.
+    // Node +8, set at creation; checked by 0x2215 and hit testing.
     pub enabled: bool,
-    /// Node +16..+28 from 0x2213: x, y, width, height in script coordinates.
+    /// Hit rectangle `[x, y, width, height]` in script coordinates (relative to the parent
+    /// object's position when used inside a [`ListGroup`]).
+    // Node +16..+28 from 0x2213.
     pub rect: [i32; 4],
-    /// Node +32..+44: previous and next ids in insertion order, then -1, -1.
+    /// Keyboard navigation link IDs (`-1` for none): `links[0]` (previous) and `links[1]` (next)
+    /// default to insertion order and are followed by input polling; `links[2]` and `links[3]` are
+    /// stored but unused by the current input planner.
+    // Node +32..+44.
     pub links: [i32; 4],
     pub images: [ButtonImage; BUTTON_STATES],
 }
 
-/// A 0x48-byte group from 0x14005ef80. Its six screen metrics come from two values copied
-/// twice, so the pointer scaling in 0x14005f700 cancels out and is not modeled.
+/// Interactive button group bound to a parent scene object slot.
+// 0x48-byte group from 0x14005ef80; its six screen metrics come from two values copied
+// twice, so the pointer scaling in 0x14005f700 cancels out and is not modeled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ButtonGroup {
-    /// Scene slot whose object pointer the original stores at +48.
+    /// Scene slot of the parent object owning this group's button children.
+    // Scene slot whose object pointer the original stores at +48.
     pub object: u8,
     pub buttons: Vec<Button>,
-    /// +16: hovered button (index into `buttons`).
+    /// Currently hovered button index within `buttons`.
+    // +16.
     pub current: Option<usize>,
-    /// +60: the pressed image (state 2) is shown.
+    /// Whether the pressed visual state (`2`) is currently displayed.
+    // +60.
     pub pressed_visual: bool,
-    /// +64: button that was current when action 0 went down.
+    /// Button index that was hovered when the confirm action went down.
+    // +64.
     pub press_target: Option<usize>,
-    /// Device size and 0x221b's script space, when they differ: NATSUUTA 0x43efa0 maps
-    /// the pointer to `scale * p / device` for the hit test and a navigation centre back
-    /// with `device * c / scale`, in wrapping 32-bit signed arithmetic.
+    /// Optional `[device_w, device_h, script_w, script_h]` scale mapping between device and script coordinates.
+    ///
+    /// When set, pointer coordinates are mapped via `script * p / device` for hit testing and
+    /// navigation cursor centers map back via `device * c / script` using wrapping 32-bit signed
+    /// multiplication and signed truncating division.
+    // NATSUUTA 0x221b / 0x43efa0.
     pub pointer_scale: Option<[u32; 4]>,
 }
 impl ButtonGroup {

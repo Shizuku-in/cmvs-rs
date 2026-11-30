@@ -64,9 +64,10 @@ impl Css1Save {
         Self::encode_with_marker(&self.marker, state, game_id, parameters, lists)
     }
 
-    /// First save without a source file. The annotation is not consumed by the
-    /// native loader (0x140018da0); identify our output instead of inventing a
-    /// loaded template. Persistent variables must still all be known.
+    /// Encodes a first-time CSS1 save without an existing template file.
+    ///
+    /// Tags the unused annotation field with `cmvs-rs`. All persistent variables must still be known.
+    // Annotation is not consumed by the native loader (0x140018da0).
     pub fn encode_initial_state(
         state: &State,
         game_id: u32,
@@ -249,8 +250,10 @@ impl super::SystemSaveHost {
         Ok(())
     }
 
-    /// The CSS1 writer 0x1400179e0 (or CSS0 0x420460), which the slot writer also calls.
-    /// Random draws are committed only after the sink accepted the file.
+    /// Encodes and writes a CSS1 (or CVNS CSS0) system save to `sink`.
+    ///
+    /// Random obfuscation draws on `random` are committed only if `sink` accepts the write.
+    // Original writers: CSS1 0x1400179e0, CSS0 0x420460.
     pub fn write_now(
         &mut self,
         state: &crate::vm::evaluate::State,

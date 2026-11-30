@@ -17,8 +17,11 @@ pub struct PositionPlayback {
     pub current: u32,
     pub elapsed: u32,
 }
-/// 0x140024f00 clears only the active flag and sixteen 16-byte keys. Header +4..+16
-/// is unknown until play, represented by None rather than invented zero values.
+/// Keyframed 2D integer-position motion track for a scene object.
+///
+/// `playback` stays `None` until playback starts.
+// 0x140024f00 clears only the active flag and sixteen 16-byte keys; header +4..+16 is
+// uninitialized until play and represented as None rather than invented zero values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PositionMotion {
     pub playback: Option<PositionPlayback>,

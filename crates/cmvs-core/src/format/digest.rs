@@ -1,4 +1,4 @@
-//! SHA-256 (FIPS 180-4) binding research evidence to exact input files; no dependencies.
+//! Zero-dependency SHA-256 (FIPS 180-4) implementation for content and profile hashing.
 use std::io::{self, Read};
 
 const ROUND: [u32; 64] = [
@@ -137,7 +137,7 @@ pub fn sha256_reader(mut reader: impl Read) -> io::Result<[u8; 32]> {
     }
 }
 
-/// Lowercase hexadecimal, as used in the research documents.
+/// Formats a 32-byte digest as a 64-character lowercase hexadecimal string.
 pub fn to_hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }

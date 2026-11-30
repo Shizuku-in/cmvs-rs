@@ -360,7 +360,8 @@ pub(super) fn resource_with_checksum(bytes: &mut [u8], keys: &Keys, seed: u32) -
     ResourceCipher::for_cpz67(keys).decrypt_with_checksum(bytes, seed)
 }
 
-/// 0x140062fc0: wrapping sum of little-endian u32 words, then of the tail bytes, from 0x5a902b7c.
+/// Computes the CPZ wrapping checksum over little-endian `u32` words and trailing bytes seeded with `0x5a902b7c`.
+// Original checksum routine: 0x140062fc0.
 pub fn data_checksum(bytes: &[u8]) -> u32 {
     let (words, remainder) = bytes.as_chunks::<4>();
     let sum = words.iter().fold(0x5a902b7c_u32, |sum, word| {

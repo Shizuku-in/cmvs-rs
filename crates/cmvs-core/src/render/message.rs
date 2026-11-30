@@ -45,7 +45,7 @@ pub const MESSAGE_WINDOWS: usize = 8;
 /// Number of auxiliary-text slots, separate from message-window indices.
 pub const AUXILIARY_TEXTS: usize = 8;
 // Screen info +8/+12 (configuration words 0/1 of every window) is not modeled.
-/// Fallback logical screen dimensions used by the research viewport.
+/// Default fallback logical screen dimensions (`1280 x 720`).
 pub const RESEARCH_SCREEN: [u32; 2] = [1280, 720];
 /// Number of independently addressable text-object slots.
 pub const TEXT_OBJECTS: usize = 12;
@@ -61,8 +61,8 @@ pub struct WindowButton {
     // Record +0; 0x2192 / 0x14005df70. Clear records are skipped by 0x14005dff0.
     /// Whether hit testing includes this button.
     pub enabled: bool,
-    // Record +4 + 12 * state; six u16 words from 0x2190 / 0x14005dee0.
-    /// Raw per-state source-rectangle and position words; their full meaning is unverified.
+    // Record +4 + 12 * state; six u16 words from 0x2190 / 0x14005dee0; full meaning unverified.
+    /// Raw per-state source-rectangle and layout words (preserved verbatim across snapshots).
     pub states: [[u16; 6]; BUTTON_STATES],
     // Record +64..+70; unsigned reads in 0x14005dff0, set by 0x2191 / 0x14005df40.
     /// Hit rectangle `[x, y, width, height]` relative to the window position.
@@ -464,9 +464,10 @@ impl MessageHost {
             self.default_face = Some(Arc::from(face));
         }
     }
-    /// 0x140081520 after OK: text objects requesting the default face (0x14005ade0)
-    /// reselect the global face for their font object (0x14005ab40). Auxiliary text
-    /// fonts are not part of that loop.
+    /// Reselects the current global default font face on all text objects that do not specify an explicit face.
+    ///
+    /// Auxiliary text fonts are not modified.
+    // 0x140081520 after OK: text objects requesting the default face (0x14005ade0 -> 0x14005ab40).
     pub fn refresh_default_fonts(&mut self) {
         let face = self.default_face();
         for (index, text) in self.texts.iter_mut().enumerate() {
@@ -515,8 +516,13 @@ impl MessageHost {
     pub fn auxiliary_font_present(&self, slot: usize) -> Option<bool> {
         self.auxiliary_fonts.get(slot).copied()
     }
-    /// Explicit research mode only: records the supported single-line 0x2152 branch,
-    /// without font rasterization. Default false preserves the output barrier.
+    /// Enables or disables recording text output descriptors without font rasterization.
+    ///
+    /// When `true`, window (`0x2152`/`0x2154`/`0x2157`/`0x2159`), direct text (`0x210b`), and
+    /// auxiliary text (`0x238b`) output commands lay out glyphs (including multi-line wrapping,
+    /// newlines, and ruby) into glyph records instead of stopping at the output barrier.
+    /// Defaults to `false`.
+    // Controls whether text output commands record glyph descriptors instead of stopping at the output barrier.
     pub fn set_record_output(&mut self, enabled: bool) {
         self.record_output = enabled;
     }
@@ -730,10 +736,12 @@ impl MessageHost {
     pub fn font_present(&self, index: usize) -> bool {
         self.fonts.get(index).copied().unwrap_or(false)
     }
-    /// The window part of the frame update 0x140015900: after the slot objects and text
-    /// objects, each window's +2520 object runs 0x14003d0c0. The window object itself is
-    /// never destroyed here, only its marked children. Text object updates (0x14005ae70)
-    /// are not modeled.
+    /// Advances glyph reveal timers and window-owned scene object effects by `delta` milliseconds.
+    ///
+    /// Marked child objects of message windows are disposed when their effects finish, while
+    /// the window objects themselves remain alive.
+    // Window part of main frame update 0x140015900: each window's +2520 object runs 0x14003d0c0.
+    // Text object updates (0x14005ae70) are not modeled.
     pub fn advance_frame(&mut self, delta: u32) {
         for text in self.texts.iter_mut().flatten() {
             for glyph in &mut text.glyphs {

@@ -1,4 +1,5 @@
-//! CVNS (`cvns-20090203`) 2D image buffers, 1536-slot sprite table, transitions, fade, and quake.
+//! CVNS 2D image buffers, 1536-slot sprite table, transitions, fade, and screen quake.
+// Targets the cvns-20090203 engine model.
 
 use super::ImageSource;
 use crate::{
@@ -165,7 +166,8 @@ pub struct CvnsMaskLayer {
     pub name: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// Single-byte mask intensity per pixel (`sub_438ba0` extracts blue / index channel).
+    /// Single-byte mask intensity per pixel (extracted from the source blue/index channel).
+    // sub_438ba0.
     pub data: Vec<u8>,
 }
 
@@ -199,7 +201,8 @@ impl CvnsImageBuffer {
         self.layers[0].as_ref()
     }
 
-    /// `sub_439a90`: composites layers `1..16` over base layer 0, or clears `composited` if none exist.
+    /// Composites overlay layers `1..16` over base layer `0`, or clears `composited` if no overlay layers exist.
+    // Original compositor: sub_439a90.
     pub fn rebuild_composite(&mut self) -> Result<bool, Box<dyn Error + Send + Sync>> {
         if !self.layers[1..].iter().any(Option::is_some) {
             self.composited = None;
@@ -993,7 +996,8 @@ pub struct CvnsMaskTransition {
     pub elapsed_ms: u32,
     pub width: u32,
     pub height: u32,
-    /// `sub_445030` extracts green channel / 8-bit index per pixel.
+    /// Single-byte mask intensity per pixel (extracted from the source green/index channel).
+    // sub_445030.
     pub mask: Vec<u8>,
     pub thresholds: [u32; 256],
 }
@@ -1131,7 +1135,9 @@ impl CvnsQuake {
         (self.rng >> 16) & 0x7fff
     }
 
-    /// `sub_445ab0`: returns `(dx, dy)` applying to `target_kind` (1 = window, 2 = background sprite).
+    /// Returns the pixel shake offset `[dx, dy]` for window layers (`is_window = true`) or scene
+    /// sprites (`false`), or `[0, 0]` while paused or when `kind` excludes the requested layer.
+    // sub_445ab0: target_kind 1 = window, 2 = background sprite.
     pub fn offset_for(&self, is_window: bool) -> [i32; 2] {
         if self.paused {
             return [0, 0];

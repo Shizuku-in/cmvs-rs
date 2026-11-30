@@ -1,11 +1,8 @@
-//! CMV full-screen player state, commands and frame timing.
-//!
-//! The full-screen player at engine +4472 (0x38-byte object, constructor 0x1400375e0) is
-//! driven by 0x20c0 (open and play), 0x20c1 (stop) and 0x20c2 (current frame). It opens a
-//! CMV6 file below the 0x2015 video directory, starts the Ogg soundtrack on audio device
-//! channel 2 and advances one frame index per decoded frame. Desktop enables JBPD decoding;
-//! timing-only research remains explicit. The clock still stands in for soundtrack position.
-//!
+//! CMV full-screen player state, commands, and frame timing.
+// The full-screen player at engine +4472 (0x38-byte object, constructor 0x1400375e0) is
+// driven by 0x20c0 (open and play), 0x20c1 (stop) and 0x20c2 (current frame). It opens a
+// CMV6 file below the 0x2015 video directory, starts the Ogg soundtrack on audio device
+// channel 2 and advances one frame index per decoded frame.
 use super::{MovieHost, MovieSource};
 use crate::{
     format::cmv::CmvIndex,
@@ -16,15 +13,24 @@ use crate::{
 };
 use std::error::Error;
 
-/// The +4472 player while a movie runs.
+/// Active full-screen CMV movie playback state.
+// Engine +4472 player while a movie runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Movie {
     pub path: Vec<u8>,
     pub index: CmvIndex,
-    /// +44: the frame index 0x20c2 reports; frame 0 is decoded when opening.
+    /// Current playback frame index (starts at `0` when the movie opens, even when frame decoding
+    /// is disabled or [`Self::image`] is `None`).
+    // +44: frame index reported by 0x20c2.
     pub frame: u32,
-    /// Milliseconds since opening, standing in for the soundtrack position.
+    /// Monotonic playback timestamp in milliseconds (updated from [`MovieAudioClock::Playing`] when
+    /// active, or accumulated from frame `delta_ms` as a fallback).
     pub elapsed: u32,
+    /// Decoded RGBA pixels for [`Self::frame`] if that frame was decoded, or `None` if it was
+    /// opened or advanced without decoding.
+    ///
+    /// Toggling [`MovieHost::set_decode_frames`] affects subsequent opens and frame advances; it
+    /// does not clear or retroactively populate the current frame's image.
     pub image: Option<crate::render::raster::RgbaImage>,
 }
 
@@ -230,10 +236,13 @@ impl MovieHost {
         }
     }
 
-    /// Frame update (main loop 0x14000e4a4 -> 0x140037bb0): a later frame index is decoded
-    /// and becomes current; an index at or past `max_sequence` fails to decode and the main
-    /// loop destroys the player. That happens when the soundtrack has ended, so no stop
-    /// request is needed here.
+    /// Advances the active full-screen CMV movie clock by `delta_ms` without decoding frames.
+    ///
+    /// Has no effect on MGV playback (use [`Self::advance_decoded`] or [`Self::advance_with_clock`]).
+    /// Advancing to a new frame clears [`Movie::image`] to `None`; when the target frame index
+    /// reaches or exceeds `max_sequence`, the CMV player ends and is cleared without issuing a
+    /// soundtrack stop request.
+    // Main loop 0x14000e4a4 -> 0x140037bb0; soundtrack has already ended so no stop request is needed.
     pub fn advance(&mut self, delta_ms: u32) {
         let Some(movie) = &mut self.player else {
             return;

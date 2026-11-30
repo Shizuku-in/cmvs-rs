@@ -2,25 +2,31 @@
 use super::{ANIMATION_FRAMES, DrawState, SceneHost};
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call, vm::evaluate::error};
 
-/// Keys in the 0x94-byte opacity track (0x1400267a0 zeroes them all).
+/// Number of keyframe entries in an [`OpacityTrack`] (`8`).
+// 0x94-byte opacity track (0x1400267a0 zeroes all keys).
 pub const OPACITY_KEYS: usize = 8;
 
-/// One 16-byte key at track +20 + 16 * index, written by 0x140026870.
+/// One keyframe in an [`OpacityTrack`].
+// 16-byte key at track +20 + 16 * index, written by 0x140026870.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpacityKey {
-    /// +0: the key 0x1400268d0 moves to next; negative ends the track (-2 also marks the
-    /// object for disposal).
+    /// Next keyframe index; negative ends the track, and `-2` also marks the owning object for disposal.
+    // +0 (0x1400268d0).
     pub next: i32,
-    /// +4: target opacity, |value| % 256 as C computes it.
+    /// Target opacity value (`0..=255`; VM commands normalize inputs via `arg.wrapping_abs() % 256`
+    /// when writing keys, and playback uses the stored value directly).
+    // +4.
     pub value: i32,
-    /// +8: while its low byte is set the opacity holds instead of interpolating.
+    /// When the low byte is nonzero, holds the opacity instead of interpolating.
+    // +8.
     pub hold: u32,
-    /// +12: milliseconds to reach `value`, compared unsigned with the elapsed time.
+    /// Duration in milliseconds to reach `value` (compared unsigned against elapsed time).
+    // +12.
     pub duration: u32,
 }
 
-/// The draw state +128 opacity track (0x21ea). Header words: +0 playing, +4 base value,
-/// +8 start key, +12 current key, +16 elapsed milliseconds.
+/// Opacity interpolation track attached to a [`DrawState`].
+// DrawState +128 (0x21ea): +0 playing, +4 base, +8 start, +12 current, +16 elapsed ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpacityTrack {
     pub playing: bool,

@@ -13,7 +13,7 @@ pub struct Header {
 }
 
 impl Header {
-    /// Parses and validates an MSK0 mask header against research bounds.
+    /// Parses and bounds-checks an `MSK0` mask header.
     pub fn parse(raw: &[u8]) -> Result<Self, FormatError> {
         if raw.len() > MAX_PAYLOAD || raw.get(..4) != Some(b"MSK0") {
             return Err(FormatError("expected bounded MSK0 mask"));

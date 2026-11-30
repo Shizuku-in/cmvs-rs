@@ -379,9 +379,9 @@ pub enum SnapshotPolicy {
     /// Capture the supported engine state, returning an error for unsupported records.
     #[default]
     Capture,
-    /// Stop at the first snapshot point (research).
+    /// Stop execution at the first snapshot point without building an image.
     Barrier,
-    /// Apply only the live-state effect and continue without an image (research).
+    /// Apply only the live VM side effect and continue without building a snapshot image.
     ContinueWithoutImage,
 }
 

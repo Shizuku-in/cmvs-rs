@@ -13,8 +13,8 @@ const CVNS_KEY: &[u8] = b"SAVE_IMAGE_ARC";
 pub enum SaveFamily {
     /// CMVS `CSV2`..`CSV9`; slot N is `saveNNN.dat`.
     Cmvs,
-    /// CVNS `CSP1`..`CSP9` (cvns-20090203 0x46d5f0); slot N is `save(N+1).dat`, because
-    /// `save000.dat` holds the CSS0 system save.
+    /// CVNS `CSP1`..`CSP9`; slot `N` maps to `save(N+1).dat` because `save000.dat` stores the CSS0 system save.
+    // cvns-20090203 0x46d5f0.
     Cvns,
 }
 
@@ -261,10 +261,13 @@ impl Csv2Save {
         Ok((header, auxiliary))
     }
 
-    /// Writer 0x140080b20 (CMVS) and 0x4506a0 (CVNS): `header` is the prepared 600-byte
-    /// block carrying the label and metadata. Fills packed/decoded lengths (560..592),
-    /// checksum offset (540), and encoding mode 1 (546), compresses all three sections with
-    /// `lzss::encode`, transforms section 0 with `(byte + 0x80) ^ key`, and appends the sum.
+    /// Encodes a CMVS `CSV2` gameplay save file from a prepared 600-byte `header` and three sections.
+    ///
+    /// Populates packed lengths (`560..572`), decoded lengths (`580..592`), checksum offset
+    /// (`540`), and encoding mode `1` (`546`), LZSS-compresses all three sections, obfuscates
+    /// section 0 with `(byte + 0x80) ^ key`, and appends the trailing 16-bit checksum over
+    /// obfuscated section 0.
+    // Original writers: 0x140080b20 (CMVS) and 0x4506a0 (CVNS).
     pub fn encode(
         header: &[u8; HEADER_SIZE],
         snapshot: &[u8],

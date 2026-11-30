@@ -27,10 +27,12 @@ pub struct RecordedGlyph {
     pub position: [i32; 2],
     pub size: u32,
     pub colors: [u32; 2],
-    /// Descriptor word 2, mapped from text +132 (0..3; other values map to zero).
+    /// Glyph color gradient mode: `0` solid (`colors[0]`), `1` vertical (Y), `2` horizontal (X),
+    /// `3` diagonal (X + Y); out-of-range values map to `0`.
+    // Descriptor word 2, mapped from text +132.
     pub gradient: u32,
-    /// Descriptor words 8/9: outline mode (settings +1528 for window output, text +124
-    /// for direct output) and text +128.
+    /// Outline style and color `[mode, color]` (uses global outline mode for window output and text-object mode for direct output).
+    // Descriptor words 8/9: settings +1528 (window) or text +124 (direct), and text +128.
     pub outline: [u32; 2],
     pub delay_ms: u32,
     pub elapsed_ms: u32,
@@ -695,8 +697,8 @@ fn root_place(
     )
 }
 impl MessageHost {
-    /// 0x2159 / 0x140076cf0 -> 0x14005d870: explicit initialization/poll,
-    /// unlike the yielding 0x2152. SP-8 is unused; SP-16 == 0 appends once.
+    /// Handles a non-yielding message output poll command (`0x2159`) when output recording is enabled.
+    // 0x2159 / 0x140076cf0 -> 0x14005d870: SP-8 unused, SP-16 == 0 appends once.
     pub fn try_record_poll(
         &mut self,
         vm: &mut Machine,
@@ -825,9 +827,15 @@ impl MessageHost {
         self.texts[index] = Some(candidate);
         Ok(())
     }
-    /// 0x2152 / 0x14005d900 and 0x2157 / 0x14005d870: repeat=0 appends once;
-    /// waiting returns 0xa000 and completion 0xc00c. Only 0x2152 accepts input/bypass
-    /// to finish revealing early; both use the script skip flag to set new glyph timing.
+    /// Handles yielding message output commands (`0x2152` / `0x2157`) when output recording is enabled.
+    ///
+    /// Appends glyphs on the first call (`repeat == 0`, using `flags.skip()` for zero reveal
+    /// interval on both commands) and yields until the target window is not `hidden` (regardless
+    /// of `visible`) and all glyphs have finished revealing; a `hidden` window keeps yielding
+    /// even after glyphs finish or skip is active. Only `0x2152` accepts `flags.skip()`, held
+    /// skip input, `flags.bypass()`, or confirm release (`0`/`20`) to reveal active glyphs early
+    /// while the window is not `hidden`.
+    // 0x2152 / 0x14005d900 and 0x2157 / 0x14005d870: wait returns 0xa000, completion 0xc00c.
     pub fn try_record_output(
         &mut self,
         vm: &mut Machine,

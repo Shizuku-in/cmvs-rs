@@ -10,7 +10,9 @@ use std::{collections::BTreeMap, error::Error};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Fragment {
-    /// Native 36-byte record: active, index, delay, XY, direction, speed, drift, drift step.
+    /// Packed 9-word fragment record: integer active flag, index, delay, and XY (`0..=4`), plus
+    /// raw `f32` bit patterns for direction, speed, drift, and drift step (`5..=8`).
+    // Native 36-byte record.
     pub words: [u32; 9],
     pub object: SceneObject,
 }

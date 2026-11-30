@@ -784,11 +784,12 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<RgbaIma
     decode_inner(data, None, false, threads)
 }
 
-/// Decode a self-contained CMV8 `JBPE` frame (0x1400af100) to top-down RGBA with alpha.
-/// After the six colour blocks each MCU carries four alpha blocks laid out like luma and
-/// dequantized with a third table. The DC count is stored after the three tables; the
-/// optional reuse mask covers the MCU grid rounded up to 16 pixels. The original does not
-/// check the signature; only the observed `JBPE` is accepted here.
+/// Decodes a self-contained CMV8 `JBPE` frame to top-down RGBA with alpha.
+///
+/// Each MCU carries four alpha blocks after its six colour blocks, dequantized with a third
+/// quantization table; the optional reuse mask covers the 16-pixel-aligned MCU grid. Only
+/// payloads carrying the `JBPE` signature are accepted.
+// Original CMV8 JBPE decoder: 0x1400af100 (does not validate the magic signature).
 pub fn decode_alpha(data: &[u8]) -> Result<RgbaImage, FormatError> {
     decode_inner(data, None, true, DecodeThreads::default())
 }

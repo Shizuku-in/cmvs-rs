@@ -1,4 +1,4 @@
-//! Platform-independent display state set by verified scene commands.
+//! Platform-independent display state managed by scene commands.
 //! Renderers read it each frame; this module draws nothing and owns no device.
 use crate::{
     host::image::{self, ImageSource},
@@ -40,15 +40,19 @@ pub use scale_motion::{SCALE_KEYS, ScaleKey, ScaleMotion, ScalePlayback};
 pub use strip::{Strip, StripWipe};
 pub use world_motion::{MotionKey, MotionPlayback, WORLD_MOTION_KEYS, WorldMotion};
 
-/// Engine +1976 holds 256 object pointers (snapshot records 0x700).
+/// Number of top-level CMVS scene object slots (`256`).
+// Engine +1976 holds 256 object pointers (snapshot records 0x700).
 pub const OBJECT_SLOTS: usize = 256;
 
-/// CD3DDevice +84/+80; constructor 0x14001d5d0 and reset 0x140080700 both zero them.
+/// Target clear color and depth-clear flag applied at the start of each rendered frame.
+// CD3DDevice +84/+80; constructor 0x14001d5d0 and reset 0x140080700 both zero them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClearState {
-    /// 0x22cb keeps the raw u32; frames clear to opaque 0x00RRGGBB from its low 24 bits.
+    /// Raw clear color word (`0x00RRGGBB` in the low 24 bits, rendered opaque).
+    // Set by 0x22cb.
     pub color: u32,
-    /// 0x2250: also clear depth to 1.0, not only the target.
+    /// Whether the frame clear also resets the depth buffer to `1.0`.
+    // Set by 0x2250.
     pub depth: bool,
 }
 impl ClearState {
@@ -62,17 +66,23 @@ impl ClearState {
 /// Image pixels, source identity, and properties attached to a scene object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectImage {
-    /// Image +1200 enables the mode/color/extra words at +1204..+1212.
-    /// Replacement loads reuse these parameters (0x1400156ef..0x140015768).
+    /// Optional image filter `[mode, color, extra]` (color tint or horizontal row blur) applied to
+    /// the image and reused on replacement loads.
+    // Image +1200 enables +1204..+1212; reused on replacement (0x1400156ef..0x140015768).
     pub filter: Option<[u32; 3]>,
-    /// File name as given to 0x2030 (image +1044).
+    /// Resource file name (raw bytes) associated with this image.
+    // Image +1044 (0x2030).
     pub name: Vec<u8>,
     pub pixels: RgbaImage,
-    /// Image +1152: the source has 32 bits per pixel.
+    /// `true` when the source image format carries per-pixel alpha (such as 32-bpp RGBA or
+    /// alpha-bearing PB2 codecs) rather than an opaque format.
+    // Image +1152.
     pub alpha: bool,
-    /// Kind 3 (+1224, 0x140034f60): a blank surface the engine draws into, such as a scene
-    /// movie frame, rather than a loaded file. Saves record only its size and alpha flag;
-    /// Rust keeps the movie name in `name` to check the player's binding.
+    /// `true` for blank dynamic drawing surfaces (such as scene movie frames) rather than loaded files.
+    ///
+    /// Gameplay snapshots record only the surface dimensions and alpha flag; `name` retains the
+    /// bound movie name for runtime matching.
+    // Kind 3 (+1224, 0x140034f60).
     pub surface: bool,
 }
 
@@ -608,31 +618,41 @@ unsafe fn filter_mode17_neon(src: &[u8], out: *mut u8, r: u8, g: u8, b: u8) -> u
 /// advancing it does not draw or allocate a device texture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneObject {
-    /// Optional +6208 collision vertex buffer, in raw f32 words; triples form triangles.
+    /// Optional collision mesh vertex buffer; each `[x, y, z]` vertex is stored as raw `f32` bit
+    /// patterns, and every three consecutive vertices form a triangle.
+    // Object +6208.
     pub collision_vertices: Option<Vec<[u32; 3]>>,
-    /// None until 0x2030 loads an image; a quiet decode failure also leaves it empty.
+    /// Primary image attached to this object (`None` until loaded or after a silent decode miss).
     pub image: Option<ObjectImage>,
-    /// +6184: second texture loaded by 0x2035, separate from the main image.
+    /// Optional secondary texture bound alongside `image` (controlled by [`DrawState::texture_mode`],
+    /// such as screen-space alpha masking in mode `4`).
+    // Object +6184 (0x2035).
     pub secondary_image: Option<ObjectImage>,
-    /// Child pointers at +8, addressed by 0x2022/0x2038/0x2050. The host selects
-    /// the inspected build capacity (768 in the base layout, 1024 in REALIVE).
+    /// Child scene objects indexed by child slot (capacity depends on engine profile: `256`, `512`, `768`, or `1024`).
+    // Child pointers at +8 (0x2022/0x2038/0x2050).
     pub children: BTreeMap<u16, SceneObject>,
-    /// +6192, initialized by 0x14001ee40: the first 88 bytes and the modeled later fields.
+    /// Draw parameters and attached animation/motion tracks.
+    // Object +6192 (0x14001ee40).
     pub draw: Option<DrawState>,
-    /// +6248: inheritance flags; bit 31 records child creation.
+    /// Bitmask of parent-to-child inheritance flags (bit 31 marks child-object creation).
+    // Object +6248.
     pub flags: u32,
-    /// +6244 (constructor 1): 0x14003de80 skips the object when zero; 0x2215 sets it.
+    /// Visibility flag; hidden objects are skipped during draw queue preparation.
+    // Object +6244 (constructor 1; skipped by 0x14003de80 when 0; set by 0x2215).
     pub shown: bool,
-    /// +6256/+6260 (constructor 0): logical screen size; 0x14003b350 scales by the device
-    /// width over +6256, or over the screen width while it is zero. Set by 0x217c (windows)
-    /// and 0x202a (slot objects).
+    /// Logical reference canvas dimensions `[width, height]`; a zero width (`logical_size[0] == 0`)
+    /// uses the active screen width (scale `1.0`).
+    // Object +6256/+6260 (0x14003b350 scaling; set by 0x217c / 0x202a).
     pub logical_size: [u32; 2],
-    /// +14500 (constructor 0): set by 0x14003d0c0 when an effect ends with -2; parents then
-    /// destroy such children.
+    /// Disposal mark set when a terminating animation or track ends with `-2`.
+    // Object +14500 (set by 0x14003d0c0; parents then remove marked children).
     pub dispose: bool,
-    /// +14504/+14512/+14520: software image replacement and retained objects.
+    /// Active crossfade image-replacement state and retained previous/overlap objects.
+    // Object +14504/+14512/+14520.
     pub change: Option<Box<ImageChange>>,
-    /// +6264..+6304 and the independent +6152 list, separate from ordinary children.
+    /// Optional per-object special effect (row wave or afterimages) and its independent child list
+    /// (inactive when `words[0] == 0`).
+    // Object +6264..+6304 and independent +6152 list.
     pub special_effect: Option<Box<ObjectEffect>>,
 }
 impl SceneObject {
@@ -723,24 +743,32 @@ impl Default for SceneObject {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrawState {
     pub(crate) words: [u32; 22],
-    /// +88: second-texture mapping mode, set by 0x2321.
+    /// Secondary texture mapping mode.
+    // DrawState +88 (0x2321).
     pub texture_mode: u32,
-    /// +104: 0x2322 selects texture stage 0 COLOROP=SUBTRACT instead of MODULATE.
+    /// Nonzero selects subtractive texture color blending (`SUBTRACT`) instead of `MODULATE`.
+    // DrawState +104 (0x2322).
     pub texture_subtract: u32,
-    /// +108 (0x2075; constructor 0): raw float bits added to world Z for the projected
-    /// queue key only (0x14001f360). 0x22c4 copies it with +88..+104 (0x14001f520).
+    /// Raw `f32` depth bias added to world Z when computing the projected draw-queue key.
+    // DrawState +108 (0x2075; 0x14001f360; copied by 0x22c4 / 0x14001f520).
     pub depth_bias: u32,
-    /// +112: floating-point XY scale track, before opacity in the update order.
+    /// Optional floating-point XY scale interpolation track.
+    // DrawState +112.
     pub scale_motion: Option<Box<ScaleMotion>>,
-    /// +120: signed hundredth-degree rotation track, before opacity.
+    /// Optional signed hundredth-degree rotation track.
+    // DrawState +120.
     pub rotation_track: Option<Box<RotationTrack>>,
-    /// +128: opacity track; rebuilding the draw state drops it.
+    /// Optional opacity interpolation track.
+    // DrawState +128.
     pub opacity_track: Option<Box<OpacityTrack>>,
-    /// +136: frame animation; rebuilding the draw state drops it.
+    /// Optional sprite-sheet frame animation.
+    // DrawState +136.
     pub animation: Option<Box<Animation>>,
-    /// +144: signed 16-bit key positions, writing the 32-bit XY position words.
+    /// Optional 2D integer XY keyframe motion track.
+    // DrawState +144.
     pub position_motion: Option<Box<PositionMotion>>,
-    /// +152: floating-point world XYZ motion, managed by 0x21f9..0x21fd.
+    /// Optional 3D floating-point world XYZ keyframe motion track.
+    // DrawState +152 (0x21f9..0x21fd).
     pub world_motion: Option<Box<WorldMotion>>,
 }
 
@@ -1060,8 +1088,7 @@ pub struct SceneHost {
     pub(crate) modal_movie: Option<ObjectImage>,
 }
 impl SceneHost {
-    /// Construct runtime hosts for the independently inspected child-table layout
-    /// and engine family.
+    /// Creates a [`SceneHost`] configured for `profile`'s engine family and child-slot capacity.
     pub fn for_profile(profile: &crate::profile::EngineProfile) -> Self {
         Self {
             config: SceneConfig::for_profile(profile),
@@ -1095,10 +1122,11 @@ impl SceneHost {
     pub fn fade_mut(&mut self) -> &mut crate::render::fade::FadeHost {
         &mut self.fade
     }
-    /// The slot part of the frame update 0x140015900: each object runs 0x14003d0c0 and is
-    /// destroyed when it is marked for disposal (0x14003a780 reads +14500); then the fade,
-    /// the strip wipe and both mask transitions. The quake follows in the render pass
-    /// 0x140015da0.
+    /// Advances all scene object animations/tracks, removes disposed objects, and updates fade,
+    /// strip wipe, mask transitions, screen quake, and active CVNS scene state by `delta`
+    /// milliseconds.
+    // Slot part of main frame update 0x140015900: each object runs 0x14003d0c0, disposal reads +14500 (0x14003a780);
+    // quake also advances here (originally in render pass 0x140015da0).
     pub fn advance_frame(&mut self, delta: u32) {
         for object in self.objects.values_mut() {
             object.advance_effects(delta);

@@ -186,8 +186,11 @@ impl Cpz6Index {
             .find(name, "CPZ6 filename not found", "ambiguous CPZ6 basename")
     }
 
-    /// 0x140002090 with an empty directory: the first entry, in index order across all
-    /// directories, matching `lookup_key(name)` under Shift-JIS-aware ASCII folding.
+    /// Looks up the first entry across all directories whose stored name equals `lookup_key(name)`
+    /// (folding only the query under Shift-JIS-aware ASCII lowercase folding).
+    ///
+    /// Rejects embedded NUL bytes and names of 64 bytes or more.
+    // 0x140002090 with an empty directory.
     pub fn lookup(&self, name: &[u8]) -> Result<Option<usize>, FormatError> {
         if name.len() >= 64 || name.contains(&0) {
             return Err(FormatError(
@@ -207,8 +210,8 @@ impl Cpz6Index {
         Ok(bytes)
     }
 
-    /// PACK_DATA_CHECK path of 0x140002090: the stored checksum must match the encrypted
-    /// bytes before decryption; the original shows a MessageBox and exits otherwise.
+    /// Reads and decrypts entry `index`, verifying the stored pre-decryption checksum.
+    // PACK_DATA_CHECK path of 0x140002090 (original shows a MessageBox and exits on mismatch).
     pub fn read_entry_verified<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -262,8 +265,11 @@ impl Cpz6Index {
     }
 }
 
-/// Query folding of 0x140002090: ASCII A-Z become lowercase, Shift-JIS lead bytes
-/// (0x81..0x9f, 0xe0..0xfc) skip their trail byte. The original copies into 64 bytes.
+/// Normalizes a CPZ6 lookup name using Shift-JIS-aware ASCII lowercase folding.
+///
+/// Rejects embedded NUL bytes and names of 64 bytes or more.
+// Query folding of 0x140002090: ASCII A-Z become lowercase, Shift-JIS lead bytes
+// (0x81..0x9f, 0xe0..0xfc) skip their trail byte; original copies into a 64-byte buffer.
 pub fn lookup_key(name: &[u8]) -> Result<Vec<u8>, FormatError> {
     if name.len() >= 64 || name.contains(&0) {
         return Err(FormatError(

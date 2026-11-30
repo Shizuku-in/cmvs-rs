@@ -142,58 +142,72 @@ impl AuxiliaryGlyphAtlas {
     }
 }
 
-/// A +184 record of 0x14002f3e0: the 40-byte glyph descriptor at +12, and the atlas cell
-/// (+16) and layer that 0x14002eb10 gives it while it has an attached object.
+/// Laid-out glyph descriptor and atlas cell assignment inside an [`AuxiliaryText`] list.
+// +184 record of 0x14002f3e0: 40-byte glyph descriptor at +12, atlas cell (+16) and layer from 0x14002eb10.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuxiliaryGlyph {
-    /// The group's +4392 font face (game encoding) when the glyph was laid out.
+    /// Font face (in game encoding) active on the auxiliary group when this glyph was laid out.
+    // Group's +4392 font face.
     pub face: std::sync::Arc<[u8]>,
     pub revision_alpha: bool,
-    /// Descriptor word 0 high half: double-byte pair in the game encoding, lead byte high.
+    /// Glyph character code: in Shift-JIS/GBK, a double-byte pair with the lead byte high or a
+    /// sign-extended single byte (`first as i8 as i16 as u16`); in UTF-8, a Unicode BMP scalar.
+    // Descriptor word 0 high half.
     pub code: u16,
-    /// Descriptor words 3/4: truncated pen position relative to the group position.
+    /// Truncated pen position `[x, y]` relative to the auxiliary group origin.
+    // Descriptor words 3/4.
     pub position: [i32; 2],
-    /// Descriptor word 5: +48 when laid out.
+    /// Unpadded glyph size in pixels at layout time.
+    // Descriptor word 5 (+48).
     pub size: u32,
-    /// Descriptor words 6/7: +132 and +136.
+    /// Primary and secondary glyph colors (`[start/solid, end]` as `0x00RRGGBB`).
+    // Descriptor words 6/7 (+132 and +136).
     pub colors: [u32; 2],
-    /// Descriptor word 2: +148 values 1..3, other values map to zero.
+    /// Glyph color gradient mode: `0` solid (`colors[0]`), `1` vertical (Y), `2` horizontal (X),
+    /// `3` diagonal (X + Y); out-of-range values map to `0`.
+    // Descriptor word 2 (+148).
     pub gradient: u32,
-    /// Descriptor words 8/9: +140 (0x238b passes -1, selecting it) and +144.
+    /// Outline style and outline color `[mode, color]`.
+    // Descriptor words 8/9 (+140, 0x238b passes -1 selecting it; and +144).
     pub outline: [u32; 2],
-    /// Atlas cell 1..1023 while attached, 0 otherwise.
+    /// Assigned atlas cell index (`1..=1023`) while attached, or `0` when detached.
     pub cell: u16,
-    /// +172 when the attached object was created; later 0x238f calls do not change it.
+    /// Layer captured when the attached glyph object was created (not changed by subsequent layer updates).
+    // +172 at object creation; later 0x238f calls do not change it.
     pub layer: u32,
 }
 
-/// The auxiliary text list: constructor state, layout fields, glyph records and the
-/// glyphs currently attached to the atlas object. Glyph pixels belong to the backend.
+/// Auxiliary text group state, layout properties, glyph list, and owned glyph atlas.
+///
+/// Glyph pixel rasterization is supplied by the host renderer.
 #[derive(Debug, Clone)]
 pub struct AuxiliaryText {
     /// Current face of the slot's persistent font object; existing glyphs own their face.
     pub face: std::sync::Arc<[u8]>,
     pub revision_alpha: bool,
     pub(super) words: BTreeMap<u16, u32>,
-    /// +184: glyph records in layout order.
+    /// Glyph records in layout order.
+    // +184.
     pub glyphs: Vec<AuxiliaryGlyph>,
-    /// The atlas object's +6152 list: indexes of attached glyph records, oldest first.
+    // Atlas object's +6152 list: indexes of attached glyph records, oldest first.
     pub(super) attached: Vec<usize>,
-    /// +416: atlas cells in use. Only atlas creation (0x14002e2f0) clears the table;
-    /// 0x2386 drops the records without releasing their cells.
+    // +416: atlas cells in use. Only atlas creation (0x14002e2f0) clears the table;
+    // 0x2386 drops the records without releasing their cells.
     pub(super) cells: BTreeSet<u16>,
-    /// Live atlas writes by cell. Cleared records leak cell numbers, but no longer draw.
+    // Live atlas writes by cell. Cleared records leak cell numbers, but no longer draw.
     pub(super) atlas_regions: BTreeMap<u16, [u32; 4]>,
     pub atlas: AuxiliaryGlyphAtlas,
     /// Owned atlas scene object; backing texture metadata belongs to `atlas`.
     /// It is not a scene slot and must never be drawn using guessed texture pixels.
     pub object: SceneObject,
-    /// 0x2397 attaches this at object +6184 and selects draw mode +88 = 4.
-    /// It is a second texture, not a replacement for the glyph atlas.
+    /// Optional secondary texture sampled alongside the glyph atlas (does not replace the atlas).
+    // 0x2397 attaches this at object +6184 and selects draw mode +88 = 4.
     pub secondary_image: Option<ObjectImage>,
-    /// +1472: a non-owned scene object moved along with this text group.
+    /// Non-owned scene slot moved together with this auxiliary text group.
+    // +1472.
     pub associated_scene: Option<u8>,
-    /// Aoitori +404..+608, configured by 0x23b8; absent in the root build.
+    /// Optional kinsoku line-breaking rules on builds that support auxiliary line-break commands.
+    // Aoitori +404..+608, configured by 0x23b8; absent in the root build.
     pub line_break: Option<super::LineBreakRules>,
     pub(super) line_break_scratch: [u32; 2],
     motion: Option<PositionMotion>,

@@ -7,10 +7,12 @@ use crate::{
 };
 
 pub const SCALE_KEYS: usize = 8;
-/// 20-byte record at +24: next, target X/Y float bits, mode, unsigned duration.
+/// One keyframe in a [`ScaleMotion`] track.
+// 20-byte record at +24: next, target X/Y float bits, mode, unsigned duration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScaleKey {
     pub next: i32,
+    /// Target X and Y scale factors stored as raw `f32` bit patterns.
     pub xy: [u32; 2],
     pub mode: u32,
     pub duration: u32,
@@ -21,7 +23,10 @@ pub struct ScalePlayback {
     pub current: u32,
     pub elapsed: u32,
 }
-/// 0xb8-byte object: constructor initializes base and records, start initializes playback.
+/// Keyframed 2D scale animation track for a scene object.
+///
+/// `playback` stays `None` until playback starts.
+// 0xb8-byte object: constructor initializes base and records, start initializes playback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScaleMotion {
     pub base: [u32; 2],

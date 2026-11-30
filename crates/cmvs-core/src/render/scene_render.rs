@@ -78,7 +78,8 @@ pub enum Layer<'a> {
     Fade(&'a crate::render::fade::Fade),
 }
 
-/// Device blend state chosen by 0x140020340 through 0x14001bc20.
+/// Blend mode applied when compositing a draw command onto the render target.
+// Device blend state chosen by 0x140020340 through 0x14001bc20.
 #[derive(Clone, Copy)]
 pub enum Blend {
     /// Device mode 0: blending disabled, the texel color replaces the target.

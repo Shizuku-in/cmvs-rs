@@ -15,44 +15,63 @@ use crate::{
     vm::machine::{Machine, Step},
 };
 
-/// One +40 table record and its attached object.
+/// One solid-color strip rectangle owned by a [`StripWipe`].
+// One +40 table record and its attached object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Strip {
-    /// Record +0: attached object id from the owner's +6160 counter (constructor 0).
+    /// Attached object identifier allocated from the wipe owner's counter.
+    // Record +0: attached object id from the owner's +6160 counter (constructor 0).
     pub id: u32,
-    /// Record +4/+8: position at creation.
+    /// Initial `[x, y]` position of the strip in viewport pixels.
+    // Record +4/+8: position at creation.
     pub base: [u32; 2],
-    /// Record +12/+16: full strip width/height.
+    /// Full `[width, height]` size of the strip in viewport pixels.
+    // Record +12/+16: full strip width/height.
     pub full: [u32; 2],
-    /// +6248 flags 0 (0x14003a710); words 2..6 source 0, 0, width, height and word 14
-    /// color | 0xff000000 (0x14003b150); 8..10 position; 10 layer.
+    /// Scene object rendering this strip as an opaque solid-color rectangle.
+    // +6248 flags 0 (0x14003a710); words 2..6 source 0, 0, width, height and word 14
+    // color | 0xff000000 (0x14003b150); 8..10 position; 10 layer.
     pub object: SceneObject,
 }
 
+/// Full-screen strip-wipe transition state.
+// Engine +4640 strip wipe (0x40-byte object).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripWipe {
-    /// +4, SP-4: 0 grows columns and 2 rows to full size, covering the screen; 10 and 12
-    /// shrink full columns or rows towards their far edge, revealing it. Strip i starts once
-    /// the progress exceeds i, so the strips follow one another in screen order.
+    /// Wipe mode: `0` grows columns and `2` grows rows to cover the screen; `10` and `12` shrink
+    /// full columns or rows toward their far edge to reveal the screen.
+    ///
+    /// Strip `i` begins moving once scaled progress (`elapsed * (count + size) / duration`)
+    /// exceeds `i`, so strips follow one another in screen order.
+    // +4, SP-4.
     pub mode: u32,
-    /// +8, SP-8.
+    /// Strip RGB color (rendered opaque).
+    // +8, SP-8.
     pub color: u32,
-    /// +12, SP-12: strip width (modes 0/10) or height (2/12).
+    /// Strip width in pixels (modes `0`/`10`) or height in pixels (modes `2`/`12`).
+    // +12, SP-12.
     pub size: u32,
-    /// +16, SP-20: layer of the strips and of the final cover.
+    /// Render layer of the strips and of the final full-screen cover.
+    // +16, SP-20.
     pub layer: u32,
-    /// +20/+24: device width/height (0x140027000/0x140027010), the research viewport.
+    /// Viewport `[width, height]` in pixels captured when the wipe started.
+    // +20/+24: device width/height (0x140027000/0x140027010).
     pub screen: [u32; 2],
-    /// +28, SP-16.
+    /// Total transition duration in milliseconds.
+    // +28, SP-16.
     pub duration: u32,
-    /// +32: unclamped accumulated frame milliseconds.
+    /// Unclamped accumulated elapsed frame time in milliseconds.
+    // +32.
     pub elapsed: u32,
-    /// +0: set by 0x140052d70.
+    /// Whether the wipe has completed.
+    // +0: set by 0x140052d70.
     pub finished: bool,
-    /// +56 object. 0x140052d70 gives a finished covering wipe a full-screen draw state of
-    /// the color (0x14003c7a0, 0x14003b150, position 0, the layer).
+    /// Owner object that holds a full-screen solid cover once a covering wipe finishes.
+    // +56 object. 0x140052d70 gives a finished covering wipe a full-screen draw state of
+    // the color (0x14003c7a0, 0x14003b150, position 0, the layer).
     pub object: SceneObject,
-    /// +40/+48 table and the attached list, in creation order.
+    /// Individual strip records and attached objects in creation order.
+    // +40/+48 table and the attached list, in creation order.
     pub strips: Vec<Strip>,
 }
 
@@ -242,7 +261,9 @@ impl StripWipe {
         }))
     }
 
-    /// 0x140052e00: −1 once finished, else the time left (0 when overdue).
+    /// Returns the remaining duration in milliseconds (`0` when overdue), or `u32::MAX` (`-1`)
+    /// once finished.
+    // 0x140052e00.
     pub fn remaining(&self) -> u32 {
         if self.finished {
             u32::MAX
@@ -312,11 +333,18 @@ impl SceneHost {
         Ok(())
     }
 
-    /// 0x2233 / 0x14007aae0: system result 0 = 0; without a wipe, or once it is finished
-    /// (time left negative as i32), 0x4004. With SP-4 nonzero the wait ends at once when
-    /// effects are off, action 7 or 8 is held or the skip flag is set, or on a released
-    /// action 0, which is consumed: the wipe finishes as for 0x2230, result 0 = 1, 0xc004.
-    /// Otherwise 0xa000 (always for SP-4 zero) until the frame update finishes it.
+    /// Handles a pending strip-wipe wait system call (`0x2233`) on `vm`, returning `Ok(None)` if
+    /// another or no system call is pending.
+    ///
+    /// Completes immediately with system result `0 = 0` when no wipe is active or the wipe is
+    /// already finished (`(remaining() as i32) < 0`). When skippable and effects are disabled,
+    /// skip is held/flagged, or confirm action `0` was released (consuming that release only on a
+    /// release-triggered skip), finishes the wipe at once and sets system result `0 = 1`;
+    /// otherwise yields with system result `0 = 0` until frame updates finish the wipe.
+    // 0x2233 / 0x14007aae0: system result 0 = 0; without a wipe or once finished (remaining < 0 as
+    // i32), 0x4004. With SP-4 nonzero, ends at once on effects off, action 7/8 held, skip flag, or
+    // consumed released action 0 -> finish as 0x2230, result 0 = 1, 0xc004; else 0xa000 (always
+    // for SP-4 zero).
     pub fn try_wait_strip(
         &mut self,
         vm: &mut Machine,

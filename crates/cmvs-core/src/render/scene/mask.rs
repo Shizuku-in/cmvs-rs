@@ -21,18 +21,25 @@ use std::error::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaskTransition {
-    /// +0, SP-20: nonzero reveals the object (MaskEffectPut); zero hides it (MaskEffectCut)
-    /// and destroys the object when the transition ends.
+    /// `true` reveals the object (`MaskEffectPut`); `false` hides and destroys it when complete (`MaskEffectCut`).
+    // +0, SP-20.
     pub put: bool,
-    /// +4, SP-8: target object slot.
+    /// Target scene object slot (`0..=255`).
+    // +4, SP-8.
     pub slot: u8,
-    /// +8 = SP-12 − SP-16 and +12 = SP-16 as u32; their sum is the duration. The shader
-    /// path uses only the sum; the CPU path would use +12 as the edge width.
+    /// Base transition duration in milliseconds (`duration.wrapping_sub(width)`; the shader path
+    /// uses only `ramp.wrapping_add(width)` via [`Self::duration`]).
+    // +8 = SP-12 - SP-16.
     pub ramp: u32,
+    /// Edge-width component in milliseconds (used by the original CPU path; included in
+    /// `ramp.wrapping_add(width)` for [`Self::duration`]).
+    // +12 = SP-16 as u32.
     pub width: u32,
-    /// +1056: elapsed milliseconds, clamped to the duration.
+    /// Elapsed transition time in milliseconds, clamped to total duration.
+    // +1056.
     pub elapsed: u32,
-    /// +1064 name and the decoded mask texture; the shaders sample its green channel.
+    /// Decoded mask texture whose green channel drives per-pixel alpha coverage.
+    // +1064 name and decoded texture.
     pub mask: ObjectImage,
 }
 
@@ -124,9 +131,10 @@ impl MaskTransition {
             mask,
         })
     }
-    /// Shader constant `count` (0x1400517a0 at creation, 0x14005189e per frame): f32
-    /// elapsed / duration × 2.0 for Put and 2.0 minus that for Cut; the end value once the
-    /// elapsed time reaches the duration, so a zero duration never divides.
+    /// Shader transition progress in `0.0..=2.0` (`elapsed / duration * 2.0` for reveal, `2.0 - ...` for hide).
+    ///
+    /// Returns the end value directly once `elapsed >= duration`, avoiding division by zero.
+    // Shader constant `count` (0x1400517a0 at creation, 0x14005189e per frame).
     pub fn progress(&self) -> f32 {
         let duration = self.duration();
         if self.elapsed >= duration {
@@ -181,11 +189,13 @@ fn channel(command: u16) -> Option<(usize, u16)> {
 }
 
 impl SceneHost {
-    /// The +4632 transition (0x222a..0x222d).
+    /// Primary active mask transition channel, if any.
+    // Engine +4632 (0x222a..0x222d).
     pub fn mask(&self) -> Option<&MaskTransition> {
         self.masks[0].as_ref()
     }
-    /// The +4648 transition (0x2234..0x2237).
+    /// Secondary active mask transition channel, if any.
+    // Engine +4648 (0x2234..0x2237).
     pub fn second_mask(&self) -> Option<&MaskTransition> {
         self.masks[1].as_ref()
     }
@@ -275,12 +285,16 @@ impl SceneHost {
         Ok(())
     }
 
-    /// 0x222b / 0x140081170 and 0x2235 / 0x140081230 for their channel: system result 0 = 0;
-    /// without a transition returns 0x4004. With SP-4 nonzero the wait ends at once when
-    /// effects are off, action 7 or 8 is held or the skip flag is set, or on a released
-    /// action 0, which is consumed: the transition finishes as for 0x222d/0x2237, result 0 =
-    /// 1, 0xc004. Otherwise 0xa000 until the frame update frees the transition (always for
-    /// SP-4 zero).
+    /// Handles a pending mask-transition wait command (`0x222b` or `0x2235`) on `vm`, returning
+    /// `Ok(None)` if another or no system call is pending.
+    ///
+    /// Completes immediately with system result `0 = 0` when no transition is active on the
+    /// channel, or yields with system result `0 = 0` while active. When skippable and effects are
+    /// off, skip is active/held, or confirm action `0` was released (consuming that release only
+    /// on a release-triggered skip), finishes the transition immediately and sets system result
+    /// `0 = 1`.
+    // 0x222b / 0x140081170 and 0x2235 / 0x140081230: SP-4 skippable; inactive returns 0x4004,
+    // skipped finishes like 0x222d/0x2237 with result 0 = 1 and 0xc004, waiting returns 0xa000.
     pub fn try_wait_mask(
         &mut self,
         vm: &mut Machine,

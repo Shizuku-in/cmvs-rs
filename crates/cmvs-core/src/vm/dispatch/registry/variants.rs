@@ -255,7 +255,8 @@ pub static FALLING_BILLBOARDS: &[Entry] = &[Entry {
     handler: create_falling_billboards,
 }];
 
-/// MEMORIA 0x22a2 / 0x4539a0: the same type-2 effect with x87 arithmetic.
+/// Falling billboard effect variant using x87 floating-point arithmetic (`0x22a2`).
+// MEMORIA 0x22a2 / 0x4539a0: the same type-2 effect with x87 arithmetic.
 pub static FALLING_BILLBOARDS_X87: &[Entry] = &[Entry {
     command: 0x2a2,
     name: "create x87 falling billboard effect",
@@ -305,7 +306,8 @@ pub static COLLISION_PARTICLES: &[Entry] = &[
     },
 ];
 
-/// MEMORIA 0x22a7 / 0x453d20: type 7 takes the 0x22a6 arguments and pool, without collision.
+/// Fading particle effect variant (`0x22a7`, type 7) using the collision-particle pool without collision planes.
+// MEMORIA 0x22a7 / 0x453d20: type 7 takes the 0x22a6 arguments and pool, without collision.
 pub static FADING_PARTICLES: &[Entry] = &[Entry {
     command: 0x2a7,
     name: "create fading particle effect",
@@ -425,7 +427,9 @@ pub static ACTIVATION_PASS: &[Entry] = &[
     },
 ];
 
-/// cmvs-20070119 effect slots of types 0x50.. ; see render::scene::effects::legacy.
+/// Legacy scene effect commands (`0x50..=0x57` effects, legacy rain/flakes, and slot
+/// release/query/set) for early CMVS builds.
+// cmvs-20070119 effect slots of types 0x50..; see render::scene::effects::legacy.
 pub static LEGACY_EFFECTS: &[Entry] = &[
     Entry {
         command: 0x2a3,

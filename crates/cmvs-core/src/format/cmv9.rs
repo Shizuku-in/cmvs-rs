@@ -130,7 +130,10 @@ fn compute_patch_layout(
 }
 
 impl Cmv9Index {
-    /// Only the verified opaque, silent CMV9 branch. Other versions/audio stay explicit.
+    /// Parses a bounded opaque, silent CMV9 scene movie.
+    ///
+    /// Returns [`FormatError`] for unsupported bit depths, embedded audio, or out-of-bounds payloads.
+    // Only the verified opaque, silent CMV9 branch is supported; other versions/audio stay explicit.
     pub fn parse(data: &[u8]) -> Result<Self, FormatError> {
         if data.len() > MAX_PAYLOAD || data.get(..4) != Some(b"CMV9") {
             return Err(FormatError("expected bounded CMV9 scene movie"));

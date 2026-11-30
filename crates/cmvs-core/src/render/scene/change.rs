@@ -18,13 +18,17 @@ use std::error::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageChange {
-    /// +14512: prior object, including its children, after moving its effect tracks.
+    /// Prior scene object (including children) retained during the crossfade after moving effect tracks.
+    // Object +14512.
     pub previous: Box<SceneObject>,
-    /// +14520: centered overlap containing new RGB only where both alphas equal 255.
+    /// Centered overlap image containing new RGB pixels only where both old and new alpha equal `255`.
+    // Object +14520.
     pub common: Box<SceneObject>,
-    /// +14528, raw unsigned milliseconds from SP-12.
+    /// Total crossfade duration in milliseconds.
+    // Object +14528 (SP-12).
     pub duration: u32,
-    /// +14532, advanced with wrapping u32 addition.
+    /// Elapsed transition time in milliseconds (wrapping `u32` accumulation).
+    // Object +14532.
     pub elapsed: u32,
 }
 
@@ -163,9 +167,16 @@ impl SceneHost {
         Ok(())
     }
 
-    /// 0x22c7 / 0x14007d440: SP-4 slot, SP-8 skippable. While active return 0xa000,
-    /// preserving the command/arguments. No active replacement: result 0=0, 0x4008.
-    /// Skipping cancels, result 0=1, 0xc008; only a release-triggered skip consumes input.
+    /// Handles a pending image-change wait command (`0x22c7`) on `vm`, returning `Ok(None)` if
+    /// another or no system call is pending.
+    ///
+    /// Completes immediately with system result `0 = 0` when no replacement is active on the
+    /// target slot, or yields with system result `0 = 0` while active. When skippable and effects
+    /// are disabled, skip is active/held, or confirm action `0` was released (consuming that
+    /// release only on a release-triggered skip), cancels the transition immediately and sets
+    /// system result `0 = 1`.
+    // 0x22c7 / 0x14007d440: SP-4 slot, SP-8 skippable; active returns 0xa000, inactive result 0 = 0 (0x4008),
+    // skipped result 0 = 1 (0xc008, consuming action 0 only on release-triggered skip).
     pub fn try_wait_change(
         &mut self,
         vm: &mut Machine,
@@ -226,8 +237,10 @@ impl SceneHost {
         Ok(flow)
     }
 
-    /// SP-4 unsigned slot (unbounded in the original), SP-8 name, SP-12 duration,
-    /// SP-16 manager selector (0 = primary). Writes result 0, returns 0x4010, no yield.
+    /// Handles a pending timed image-replacement command (`0x22c4`) on `vm` without yielding,
+    /// returning `Ok(true)` if handled or `Ok(false)` if not pending.
+    // SP-4 unsigned slot, SP-8 name, SP-12 duration, SP-16 manager selector (0 = primary);
+    // writes result 0 and returns 0x4010.
     pub fn try_change_image(
         &mut self,
         vm: &mut Machine,

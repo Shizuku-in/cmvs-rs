@@ -10,41 +10,64 @@ use crate::{
 };
 use std::error::Error;
 
-/// A textured world-space quad of the old 3D queues (mesh FVF 0x142, triangle strip).
+/// A textured world-space quad emitted by a legacy 3D scene effect.
+// Old 3D queues (mesh FVF 0x142, triangle strip).
 pub struct WorldQuad<'a> {
     pub image: &'a ObjectImage,
-    /// Normalized texture rectangle (left, top, right, bottom).
+    /// Normalized texture rectangle `(left, top, right, bottom)`.
     pub uv: [f32; 4],
-    /// Strip order: top-left, top-right, bottom-left, bottom-right of the texture.
+    /// World-space corners in strip order: top-left, top-right, bottom-left, bottom-right.
     pub corners: [[f32; 3]; 4],
-    /// Object position; the queue key is its distance from the view (0x422f20).
+    /// Object origin used to compute distance-from-camera draw order.
+    // Queue key is distance from the view (0x422f20).
     pub position: [f32; 3],
+    /// Vertex opacity (`0..=255`).
     pub alpha: u32,
-    /// 0x411630: no blending while mesh +52 is clear and the alpha is 255.
+    /// Blending mode used when rasterizing this quad.
+    // 0x411630: no blending while mesh +52 is clear and the alpha is 255.
     pub blend: Blend,
-    /// Mesh +56 (0x409ba0) selects queue 5 instead of queue 1 (0x417350).
+    /// Whether this quad belongs to the late transparent pass rather than the primary pass.
+    // Mesh +56 (0x409ba0) selects queue 5 instead of queue 1 (0x417350).
     pub late: bool,
 }
 
-/// One 4-vertex mesh object of 0x416c10 (white diffuse, texture rectangle in strip
-/// order). The world matrix of 0x410c30 is scale, then Y, X and Z rotations (degrees,
-/// skipped while zero), then the translation.
+/// A 4-vertex textured mesh used by legacy 3D scene effects.
+///
+/// Local corners are transformed by uniform `scale`, then Y, X, and Z rotations in degrees, then
+/// `position` translation.
+// 4-vertex mesh object of 0x416c10 (white diffuse, texture rectangle in strip order).
+// World matrix of 0x410c30 skips zero rotation axes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LegacyMesh {
-    /// Index into the effect's images; the mesh child draws with its parent's image.
+    /// Index into the owning effect's image list.
+    // Mesh child draws with its parent's image.
     pub image: usize,
-    /// Normalized texture rectangle, defaulting to the full image.
+    /// Normalized texture rectangle `(left, top, right, bottom)`, defaulting to the full image.
     pub uv: [f32; 4],
+    /// Local-space corner coordinates in strip order.
     pub corners: [[f32; 3]; 4],
-    /// +12..+20 position and +24/+28/+32 X/Y/Z rotation.
+    /// World-space translation `[x, y, z]`.
+    // +12..+20 position.
     pub position: [f32; 3],
+    /// Euler rotation angles `[x, y, z]` in degrees.
+    // +24/+28/+32 X/Y/Z rotation.
     pub rotation: [f32; 3],
-    /// +36..+44 (uniform here) and +4 alpha 0..255.
+    /// Uniform scale factor applied before rotation and translation.
+    // +36..+44 (uniform here).
     pub scale: f32,
+    /// Vertex opacity (`0..=255`).
+    // +4 alpha.
     pub alpha: u32,
-    /// +52 forces blending, +56 selects queue 5; +8 selects additive blending.
+    /// Forces blending (`Blend::Alpha`, or `Blend::Additive` when `additive` is set) even when
+    /// `alpha >= 255`; otherwise opaque meshes emit `Blend::Replace`.
+    // +52 forces blending.
     pub blended: bool,
+    /// Routes the mesh to the late transparent pass.
+    // +56 selects queue 5.
     pub late: bool,
+    /// Selects `Blend::Additive` instead of `Blend::Alpha` when blending is enabled
+    /// (`blended || alpha < 255`).
+    // +8 selects additive blending.
     pub additive: bool,
 }
 impl Eq for LegacyMesh {}
@@ -142,14 +165,19 @@ fn upright(half: f32, height: f32) -> [[f32; 3]; 4] {
     ]
 }
 
-/// Type 0x50 (0x2290 -> 0x4184c0, 0x4205f0/0x4206b0, frame 0x420530): three 10x10 floor
-/// tiles textured by the first image follow the view along +Z; a 30x30 blended plane
-/// textured by the second image stays under the view.
+/// Scrolling snow-field 3D effect (type `0x50`).
+///
+/// Three `10x10` floor tiles textured by the first image leapfrog along `+Z` ahead of the view,
+/// while a `30x30` blended cover plane textured by the second image follows beneath the view.
+// 0x2290 -> 0x4184c0, 0x4205f0/0x4206b0, frame 0x420530.
 #[derive(Debug, PartialEq, Eq)]
 pub struct SnowField {
     pub scene: MeshScene,
-    /// +20: the tile moved next, and +24: the Z distance already covered.
+    /// Index of the floor tile to recycle next.
+    // +20.
     pub next: usize,
+    /// Z distance already covered, stored as a raw `f32` bit pattern.
+    // +24.
     pub covered: u32,
 }
 
@@ -183,7 +211,8 @@ impl SnowField {
     }
 }
 
-/// Type 0x56: 0x41e8e0 geometry and 0x41e740 frame update.
+/// Rotating floating-planes 3D effect (type `0x56`).
+// 0x41e8e0 geometry and 0x41e740 frame update.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FloatingPlanes {
     pub scene: MeshScene,
@@ -229,16 +258,28 @@ impl FloatingPlanes {
     }
 }
 
-/// Type 0x52 (0x2292 -> 0x418630, 0x41b3f0/0x41b5f0/0x41c5b0, frame 0x41c370): a wall, a
-/// stand and 24 rotating 6x6 rings over nine fixed images, with a rising pillar.
+/// Rotating magic-circle 3D effect (type `0x52`).
+///
+/// Renders a backdrop wall, a stand, 24 rotating `6x6` rings over nine fixed images, and a rising
+/// pillar.
+// 0x2292 -> 0x418630, 0x41b3f0/0x41b5f0/0x41c5b0, frame 0x41c370.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Circle {
     pub scene: MeshScene,
-    /// +144 state, +148 rotation clock, +152 state clock, +156 sound played, +160 request.
+    /// Current animation state.
+    // +144 state.
     pub state: u32,
+    /// Continuous ring-rotation clock in milliseconds.
+    // +148 rotation clock.
     pub clock: u32,
+    /// Elapsed milliseconds in the current state.
+    // +152 state clock.
     pub elapsed: u32,
+    /// Whether the current state's sound effect has already been played.
+    // +156 sound played.
     pub played: bool,
+    /// Pending requested next state (`-1` when none).
+    // +160 request.
     pub requested: i32,
 }
 
@@ -404,18 +445,27 @@ impl Circle {
     }
 }
 
-/// Type 0x51 (0x2291 -> 0x418580, 0x420aa0, frame 0x4211b0): a scripted walk that drives the
-/// device view and plays prepared sounds 16, 17 and 20.
+/// Scripted camera-walk effect (type `0x51`).
+///
+/// Drives the primary camera view and triggers preloaded sound slots `16`, `17`, and `20`.
+// 0x2291 -> 0x418580, 0x420aa0, frame 0x4211b0.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Walk {
-    /// +0: 0 idle, 1 slow step, 2 fast step, 3 final step, 90 pause after a slow step.
+    /// Current walk phase: `0` idle, `1` slow step, `2` fast step, `3` final step, `90` pause
+    /// after a slow step.
+    // +0.
     pub state: u32,
-    /// +4/+8/+12: base view X/Y/Z bits.
+    /// Base view `[x, y, z]` coordinates stored as raw `f32` bit patterns.
+    // +4/+8/+12.
     pub base: [u32; 3],
-    /// +16 elapsed milliseconds and +20 whether this step's sound already played.
+    /// Elapsed milliseconds in the current phase.
+    // +16.
     pub elapsed: u32,
+    /// Whether the current step's sound effect has already been played.
+    // +20.
     pub played: bool,
-    /// +24: requested next state, -1 for none.
+    /// Pending requested next state (`-1` when none).
+    // +24.
     pub requested: i32,
 }
 
@@ -998,7 +1048,8 @@ impl SceneHost {
         Ok(())
     }
 
-    /// The legacy part of 0x417e70, after the view motion of the same frame.
+    /// Advances active legacy 3D scene effects for the frame, after camera view motion.
+    // Legacy part of 0x417e70, after the view motion of the same frame.
     pub fn advance_legacy_effects(
         &mut self,
         delta: u32,

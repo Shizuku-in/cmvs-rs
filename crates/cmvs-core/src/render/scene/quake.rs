@@ -11,30 +11,46 @@ use crate::{
     vm::machine::{Machine, Step},
 };
 
+/// Active screen-shake effect.
+// Engine +4624 (0x28-byte object, constructor 0x1400522b0).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quake {
-    /// +0, SP-4. Low nibble: 0 shakes every queue item, 1 only slot objects, 2 only the
-    /// message windows and text objects. Bits 4..7: direction (0 horizontal, 0x10
-    /// vertical, 0x30 rotating corners). Bits 8..11: waveform (0 steps,
-    /// 0x100 triangle for the inspected old build, 0x200 damped cosine).
+    /// Packed target, direction, and waveform flags.
+    ///
+    /// - Low nibble: target scope (`0` every queue item, `1` slot objects only, `2` message
+    ///   windows and text only).
+    /// - Bits `4..=7`: direction (`0` horizontal, `0x10` vertical, `0x30` rotating corners).
+    /// - Bits `8..=11`: waveform (`0` stepped, `0x100` triangle, `0x200` damped cosine).
+    // +0, SP-4; waveform 0x100 is the triangle waveform from early builds.
     pub mode: u32,
-    /// +4, SP-8.
+    /// Peak shake amplitude in viewport pixels.
+    // +4, SP-8.
     pub amplitude: i32,
-    /// +8, SP-12: step period, or the whole duration of the damped cosine.
+    /// Step/half-cycle period in milliseconds (stepped and triangle modes), or total duration in
+    /// milliseconds for damped-cosine mode.
+    // +8, SP-12.
     pub period: u32,
-    /// +12, SP-16: steps or cosine cycles; u32::MAX never ends a step quake.
+    /// Number of steps or cosine cycles (`u32::MAX` repeats stepped and triangle quakes
+    /// indefinitely).
+    // +12, SP-16.
     pub count: u32,
-    /// +20, 0x2227.
+    /// Whether quake advancement and offset application are paused.
+    // +20, 0x2227.
     pub paused: bool,
-    /// +24: unclamped accumulated milliseconds (steps subtract whole periods).
+    /// Unclamped accumulated elapsed time in milliseconds (stepped and triangle modes reduce
+    /// modulo `period`).
+    // +24.
     pub elapsed: u32,
-    /// +28: completed steps or cycles.
+    /// Number of completed steps or cycles.
+    // +28.
     pub steps: u32,
-    /// +32/+36.
+    /// Current screen-space shake offset `[x, y]` in viewport pixels.
+    // +32/+36.
     pub offset: [i32; 2],
 }
 
-/// Record 0x600 length (writer 0x1400522e0).
+/// Encoded byte length of snapshot record `0x600` for [`Quake`].
+// Writer 0x1400522e0.
 pub const SAVED_QUAKE: usize = 56;
 
 impl Quake {
@@ -93,8 +109,11 @@ impl Quake {
 }
 
 impl Quake {
-    /// 0x1400526b0: the offset for queue items enqueued as message windows/text (`ui`) or
-    /// as slot objects; zero while paused or for the layer the low nibble excludes.
+    /// Returns the active shake offset `[x, y]` for message windows/text (`ui == true`) or scene
+    /// slot objects (`ui == false`).
+    ///
+    /// Returns `[0, 0]` while paused or when `mode` excludes the requested layer.
+    // 0x1400526b0.
     pub fn offset(&self, ui: bool) -> [i32; 2] {
         let excluded = if ui { 1 } else { 2 };
         if self.paused || self.mode & 0xf == excluded {
@@ -314,9 +333,16 @@ impl SceneHost {
         Ok(())
     }
 
-    /// 0x2228 / 0x14007ad50: without a quake system result 0 = 1 and 0x4004. With one, SP-4
-    /// nonzero waits (result 0, 0xa000) until the render pass frees it; SP-4 zero frees it
-    /// at once (result 1, 0xc004). No input skips this wait.
+    /// Handles a pending quake-wait system call (`0x2228`) on `vm`, returning `Ok(None)` if
+    /// another or no system call is pending.
+    ///
+    /// When no quake is active, sets system result `0` to `1` and completes immediately. When a
+    /// quake is active, a nonzero wait argument yields with system result `0` set to `0` until
+    /// frame updates end the quake (no input skips this wait), while a zero argument cancels the
+    /// quake immediately and sets system result `0` to `1`.
+    // 0x2228 / 0x14007ad50: without a quake -> result 0 = 1 and 0x4004; with one, SP-4 nonzero
+    // waits (result 0, 0xa000) until the render pass frees it, and SP-4 zero frees it at once
+    // (result 1, 0xc004).
     pub fn try_wait_quake(&mut self, vm: &mut Machine) -> Result<Option<Step>, DecodeError> {
         let Some((pc, 0x228)) = vm.pending_system() else {
             return Ok(None);

@@ -31,7 +31,8 @@ pub enum SavedEffect {
         words: [u32; 4],
         name: [u8; 32],
     },
-    /// Type 7 (MEMORIA 0x425740 / 0x425850): the type-6 layout at object +32.
+    /// Type-7 fading particle effect sharing the type-6 parameter layout.
+    // MEMORIA 0x425740 / 0x425850: type-6 layout at object +32.
     FadingParticles {
         words: [u32; 4],
         name: [u8; 32],

@@ -2,25 +2,33 @@
 use super::{ANIMATION_FRAMES, SceneHost};
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call, vm::evaluate::error};
 
-/// Keys in the 0x94-byte rotation track (0x1400263d0 zeroes them all).
+/// Maximum number of keyframes in a [`RotationTrack`].
+// 0x94-byte rotation track (0x1400263d0 zeroes them all).
 pub const ROTATION_KEYS: usize = 8;
 
-/// One 16-byte key at track +20 + 16 * index, written by 0x140026450.
+/// One keyframe in a [`RotationTrack`].
+// 16-byte key at track +20 + 16 * index, written by 0x140026450.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RotationKey {
-    /// +0: the key 0x1400264a0 moves to next; negative ends the track (-2 also marks the
-    /// object for disposal).
+    /// Next keyframe index after this key completes; negative values end the track (`-2` also
+    /// marks the object for disposal).
+    // +0, advanced by 0x1400264a0.
     pub next: i32,
-    /// +4: signed target angle in hundredths, 100 * (degrees % 360).
+    /// Signed target angle in hundredths of a degree (`100 * (degrees % 360)`).
+    // +4.
     pub value: i32,
-    /// +8: low byte 0 linear, 1 eased, 0x80 periodic sine; bit 15 reverses direction.
+    /// Interpolation mode: low byte `0` linear, `1` eased, `0x80` periodic sine, `0xff` hold
+    /// (legacy builds); bit 15 (`0x8000`) reverses direction for modes `0` and `1`.
+    // +8.
     pub mode: u32,
-    /// +12: milliseconds to reach `value`, compared unsigned with the elapsed time.
+    /// Duration in milliseconds to reach `value`, compared unsigned with elapsed time.
+    // +12.
     pub duration: u32,
 }
 
-/// The draw state +120 rotation track (0x21e5). Header words: +0 playing, +4 base value,
-/// +8 start key, +12 current key, +16 elapsed milliseconds.
+/// Keyframed rotation animation track for a scene object.
+// Draw state +120 rotation track (0x21e5). Header words: +0 playing, +4 base value,
+// +8 start key, +12 current key, +16 elapsed milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotationTrack {
     pub playing: bool,

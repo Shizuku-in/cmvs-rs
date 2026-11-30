@@ -53,9 +53,10 @@ impl IntoSharedScript for &Arc<Script> {
     }
 }
 
-/// Frame table +82548 has 64 entries indexed by depth +82804; entry 0 is the base.
+// Frame table +82548 has 64 entries indexed by depth +82804; entry 0 is the base.
 const MAX_CALL_DEPTH: usize = 63;
-/// The +82864 accumulator and each string slot are 1024 bytes including the NUL.
+/// Maximum byte length of a VM string slot or string accumulator, excluding the trailing NUL.
+// Engine +82864 accumulator and each string slot are 1024 bytes including the NUL.
 pub const STRING_CAPACITY: usize = 1023;
 
 const PC_CACHE_LEN: usize = 512;
@@ -377,10 +378,13 @@ impl Machine {
             .filter_map(|(slot, i)| i.as_ref().map(|i| (slot as u8, i.name.as_slice())))
             .collect()
     }
-    /// VM domain of the engine snapshot 0x140069270: records 0x102..0x108, 0x112..0x115,
-    /// 0x240..0x248, 0x900 and CSV2 section 2. Unknown stack bytes are written as zero;
-    /// stale frame entries above the depth are not kept. Cross-script return frames are
-    /// ordinary stack words and are saved with the stack.
+    /// Captures the VM portion of an engine snapshot.
+    ///
+    /// Unknown stack bytes and unknown system results are zero-filled, and frame entries
+    /// above the active call depth are zeroed rather than retaining stale values.
+    /// Cross-script return frames reside on the parameter stack and are saved with it.
+    // Engine snapshot 0x140069270: records 0x102..0x108, 0x112..0x115, 0x240..0x248, 0x900
+    // and CSV2 section 2.
     pub fn capture_vm(&self) -> Result<VmImage, &'static str> {
         if self.frames.len() > MAX_CALL_DEPTH {
             return Err("call depth exceeds the frame table");
@@ -430,10 +434,13 @@ impl Machine {
         })
     }
 
-    /// Loader 0x140081960 / 0x140080650 / 0x140069fd0 for the VM domain: the saved main
-    /// image replaces slot 0 with its data segment; common scripts stay loaded and must carry
-    /// the saved names. Registers outside the snapshot (expression result, condition, string
-    /// accumulator) keep their current values, as in the original.
+    /// Restores the VM portion of an engine snapshot.
+    ///
+    /// Replaces script slot 0 and its data segment from `image`. Loaded common
+    /// scripts remain resident and must match the names recorded in `image`.
+    /// Registers outside the snapshot (expression result, condition, and string
+    /// accumulator) retain their current values.
+    // Original loader: 0x140081960 / 0x140080650 / 0x140069fd0.
     pub fn restore_vm(&mut self, image: &VmImage) -> Result<(), &'static str> {
         let restored = self.prepare_restore(image, None)?;
         self.install_restore(restored);
@@ -1380,7 +1387,10 @@ impl Machine {
         })
     }
 
-    /// Verified 0xa000 return: yield and increment repeat count without advancing PC or SP.
+    /// Yields the currently pending system command (`0xa000` wait semantics), wrapping-incrementing
+    /// the repeat count without advancing PC or SP and leaving the command pending.
+    ///
+    /// Returns an error if no system command is pending.
     pub fn yield_pending_system(&mut self) -> Result<Step, DecodeError> {
         if self.pending.is_none() {
             return Err(error(self.pc, 0, "no pending system command"));

@@ -29,12 +29,17 @@ const AC_COL_MASK: [u8; 64] = {
 /// The only flags met in this game: 4:2:0 (bits 28-29 = 1), explicit quantizers (bit 27).
 const FLAGS: u32 = 0x58c0_0002;
 
-/// Decoded JBP1 samples before the PB3 layer adds alpha. Decoding covers both dimensions
-/// rounded up to 16, as 0x1400a0ad0 does for mode 1; the padding is decoded but not stored.
+/// Decoded opaque JBP1 image samples before any PB3 alpha plane is applied.
+///
+/// Decoding covers MCU-aligned dimensions rounded up to multiples of 16, discarding padding pixels.
+// Mode 1 MCU alignment matches 0x1400a0ad0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Jbp1 {
-    /// Header +16/+18.
+    /// Image width in pixels.
+    // Header +16.
     pub width: u16,
+    /// Image height in pixels.
+    // Header +18.
     pub height: u16,
     /// Opaque RGBA, top-down, `width` x `height`.
     pub rgba: Vec<u8>,

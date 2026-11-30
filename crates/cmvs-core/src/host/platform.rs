@@ -120,10 +120,14 @@ pub enum PlatformRequest {
     /// Fullscreen display preference: 0 primary, 1..4 explicit, 5 follows window.
     FullscreenMonitor(u32),
     AspectMode(u32),
-    /// Active display's scaling enable (+172). In fullscreen, refresh presentation
-    /// resources before acknowledging; keep the saved windowed client size intact.
+    /// Active display aspect-scaling enable flag.
+    ///
+    /// In fullscreen, refresh presentation resources before acknowledging while keeping the
+    /// saved windowed client size intact.
+    // Device +172.
     AspectScaling(bool),
-    /// Device +112 presentation filter: point, linear, Keys, or Lanczos4 (0 through 3).
+    /// Presentation scaling filter: `0` point, `1` linear, `2` Keys bicubic, or `3` Lanczos4.
+    // Device +112.
     RenderMode(u32),
     /// Windowed client size. In fullscreen, record it for the next windowed mode.
     WindowSize([u32; 2]),
@@ -342,7 +346,8 @@ pub trait PlatformBackend {
     ) -> Result<MessageDialogResult, Box<dyn Error + Send + Sync>> {
         Err("platform backend does not implement message dialogs".into())
     }
-    /// 0=unscaled when it fits, 1=contain, 2=cover, 3=stretch (0x14001a360).
+    /// Presentation aspect mode: `0` unscaled when it fits, `1` contain, `2` cover, `3` stretch.
+    // Original query: 0x14001a360.
     fn aspect_mode(&self) -> Result<u32, Box<dyn Error + Send + Sync>> {
         Err("platform backend does not implement aspect mode queries".into())
     }
@@ -353,9 +358,15 @@ pub trait PlatformBackend {
     /// This is not a queued acknowledgement. Native event-loop implementations must honor this contract.
     fn apply(&mut self, request: &PlatformRequest) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
-/// 0x14001cfd0: a request the device cannot honor leaves render mode 0 (point).
-/// For a legacy backend reporting only a D3D shader version, modes 2/3 also
-/// require the unmodeled device flag at +124.
+/// Resolves `requested` render mode against `backend` capabilities.
+///
+/// Returns `Ok(1)` for mode `1` when [`PlatformBackend::linear_stretch_supported`] is `true`, and
+/// `Ok(requested)` for modes `2`/`3` when [`PlatformBackend::high_quality_scaling_supported`] is
+/// `true`. Otherwise, for modes `2`/`3`, queries [`PlatformBackend::pixel_shader_major`]: an
+/// insufficient shader version (`< requested`) falls back to `Ok(0)` (point), whereas a sufficient
+/// shader version without [`PlatformBackend::high_quality_scaling_supported`] returns `Err`.
+/// Unsupported modes and unsupported mode `1` fall back to `Ok(0)`.
+// Original fallback: 0x14001cfd0 (legacy shader path also requires device flag +124).
 pub fn supported_render_mode(
     backend: &(impl PlatformBackend + ?Sized),
     requested: u32,
@@ -653,11 +664,12 @@ impl PlatformHost {
     pub fn cvns_keep_aspect(&self) -> bool {
         self.cvns_keep_aspect
     }
-    /// Legacy device +56: omit the centered origin in unscaled fullscreen mode.
+    /// Whether unscaled fullscreen omits centering (`WINDOW_FULL_MOVE_USE` on early CMVS builds).
+    // Legacy device +56.
     pub fn window_full_move(&self) -> bool {
         self.window_full_move
     }
-    /// Called only for builds whose legacy display setting has been inspected.
+    /// Loads the legacy `WINDOW_FULL_MOVE_USE` display option from startup INI bytes.
     pub fn configure_window_full_move(&mut self, ini: &[u8]) {
         self.window_full_move =
             crate::runtime::save_menu::profile_int(ini, "SYSTEM_INFO", "WINDOW_FULL_MOVE_USE", 0)

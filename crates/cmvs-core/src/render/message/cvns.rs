@@ -1,7 +1,6 @@
-//! CVNS (`cvns-20090203`) message windows, text layout/reveal, local sprites, and inline choices.
-//!
-//! Models `*(this + 3460..3468)` (8 window surfaces, `0x14c` bytes each) and `*(this + 3456..3460)`
-//! (4 message box controllers, `0x738` bytes each), mirroring `sub_45E390..0x464B17`.
+//! CVNS message windows, text layout/reveal, local sprites, and inline choices.
+// Models cvns-20090203 *(this + 3460..3468) (8 window surfaces, 0x14c bytes each) and
+// *(this + 3456..3460) (4 message box controllers, 0x738 bytes each), mirroring sub_45E390..0x464B17.
 use crate::{
     host::image::{self, ImageSource},
     host::input::ActionInput,
@@ -18,15 +17,20 @@ use crate::{
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
-/// Eight independently configurable CVNS text window surfaces (`*(this + 3460..3468)`).
+/// Eight independently configurable CVNS text window surfaces.
+// *(this + 3460..3468).
 pub const CVNS_WINDOWS: usize = 8;
-/// Four CVNS message controllers (`*(this + 3456..3460)`).
+/// Four CVNS message controllers.
+// *(this + 3456..3460).
 pub const CVNS_MESSAGES: usize = 4;
-/// Six local image slots owned per CVNS message controller (`*(msg + 84..108)`).
+/// Six local image slots owned per CVNS message controller.
+// *(msg + 84..108).
 pub const CVNS_LOCAL_IMAGES: usize = 6;
-/// Twenty local sprites owned per CVNS message controller (`*(msg + 4..84)`).
+/// Twenty local sprites owned per CVNS message controller.
+// *(msg + 4..84).
 pub const CVNS_LOCAL_SPRITES: usize = 20;
-/// Twelve inline click buttons owned per CVNS message controller (`*(msg + 148..1684)`).
+/// Twelve inline click buttons owned per CVNS message controller.
+// *(msg + 148..1684).
 pub const CVNS_INLINE_BUTTONS: usize = 12;
 /// Six visual states stored per CVNS inline button (`0x2150`).
 pub const CVNS_BUTTON_STATES: usize = 6;

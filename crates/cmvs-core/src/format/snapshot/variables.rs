@@ -117,10 +117,10 @@ impl LocalVariables {
         })
     }
 
-    /// The engine capture: the banks are zero-initialized statics (0x140109ef0, 0x14012df00,
-    /// 0x14012ff00, 0x14010df00 lie in the unloaded part of .data), and every script write
-    /// the original performs on a path Rust runs is also a Rust write, so a local Rust never
-    /// wrote holds zero (an empty string) in the original.
+    /// Captures all local integer, float, bit, and string banks from `state`.
+    ///
+    /// Unwritten variables are encoded as zero (or empty strings), matching zero-initialized engine banks.
+    // Original zero-initialized statics in .data: 0x140109ef0, 0x14012df00, 0x14012ff00, 0x14010df00.
     pub fn capture(state: &State) -> Self {
         let mut bits = vec![0; BIT_BYTES];
         for i in 0..BIT_BYTES * 8 {
@@ -154,7 +154,8 @@ impl LocalVariables {
         &self.strings
     }
 
-    /// The snapshot writer sets bit 0 for the captured copy (0x140085ce0(0, 1)).
+    /// Sets local bit `0` in this captured variable block (used to mark a loaded snapshot).
+    // Snapshot writer calls 0x140085ce0(0, 1) on the captured copy.
     pub fn set_bit0(&mut self) {
         if let Some(first) = self.bits.first_mut() {
             *first |= 1;

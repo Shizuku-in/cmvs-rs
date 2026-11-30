@@ -68,22 +68,31 @@ fn unit(random: &mut CrtRandom) -> f32 {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct CollisionParticle {
-    /// Native 44-byte record. Words 6/7/8 are XYZ, 9 speed, 10 cached contact Y.
+    /// Packed 11-word particle record (words `0`/`1` active flag and index; raw `f32` bit
+    /// patterns in `6..=8` for XYZ, `9` for speed, and `10` for cached contact Y).
+    // Native 44-byte record.
     pub words: [u32; 11],
     pub object: SceneObject,
 }
 
-/// MEMORIA type 7 (0x432500 / 0x4322c0): one opacity for the whole pool.
+/// Pool-wide opacity fade applied to a particle effect.
+// MEMORIA type 7 (0x432500 / 0x4322c0): one opacity for the whole pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParticleFade {
-    /// +12: mode byte 2 % 3; 0 stays opaque, 1 fades in, 2 fades out.
+    /// Fade phase: `0` stays opaque, `1` fades in, `2` fades out.
+    // +12: mode byte 2 % 3.
     pub phase: u32,
-    /// +20 / +24: mode bytes 1 and 0, in 100 ms units.
+    /// Delay before fading begins, in milliseconds (configured in 100 ms steps from the mode word).
+    // +20: mode byte 1 * 100.
     pub delay: u32,
+    /// Fade duration in milliseconds (configured in 100 ms steps from the mode word).
+    // +24: mode byte 0 * 100.
     pub duration: u32,
-    /// Unclamped milliseconds since creation (the clock minus +28).
+    /// Unclamped milliseconds elapsed since pool creation.
+    // Clock minus +28.
     pub elapsed: u32,
-    /// +16, written to every particle each update.
+    /// Current opacity (`0..=255`) written to every particle on each update.
+    // +16.
     pub alpha: u32,
 }
 

@@ -114,12 +114,15 @@ impl Fade {
     }
 }
 
-/// Engine settings 0x2224's skippable branch (0x14007a6c0) reads besides input.
+/// Engine flags consulted alongside input when deciding whether a skippable wait finishes immediately.
+// Consulted by 0x2224's skippable branch (0x14007a6c0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkipGate {
-    /// +1508, EFFECT_USE (constructor 1); when false a skippable wait ends at once.
+    /// Whether visual transition effects are enabled (`EFFECT_USE`); when `false`, skippable waits finish immediately.
+    // Engine +1508 (constructor 1).
     pub effects: bool,
-    /// +1520, the script skip flag of 0x22eb.
+    /// Whether script fast-skip mode is active.
+    // Engine +1520 (0x22eb).
     pub skip: bool,
 }
 impl Default for SkipGate {
@@ -156,11 +159,13 @@ pub struct FadeHost {
     current: Option<Fade>,
 }
 impl FadeHost {
-    /// 0x2224 / 0x14007a6c0: SP-4 nonzero makes an active wait skippable. It ends at once
-    /// when effects are off, input action 7 or 8 is held (0x140054e20/0x140054e30) or the
-    /// skip flag is set; otherwise a released action 0 (0x140054d60) is consumed
-    /// (0x140054d90) and ends it. Ending forces the fade like 0x2222 (0x14007a610), sets
-    /// system result 0 to 1 and returns 0xc004; waiting returns 0xa000 with result 0.
+    /// Handles a pending fade-wait command (`0x2224`) on `vm`.
+    ///
+    /// When the wait is skippable, it finishes immediately if effects are disabled, skip is
+    /// active/held, or confirm action `0` was released (consuming that release).
+    // 0x2224 / 0x14007a6c0: SP-4 nonzero makes wait skippable; actions 7/8 (0x140054e20/54e30),
+    // action 0 release (0x140054d60/54d90); skip forces completion like 0x2222 (0x14007a610),
+    // sets result 0 = 1 and returns 0xc004; waiting returns 0xa000 with result 0.
     pub fn try_wait(
         &mut self,
         vm: &mut Machine,

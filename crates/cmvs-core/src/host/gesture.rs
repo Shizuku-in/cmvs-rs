@@ -22,9 +22,10 @@ pub struct PointerGesture {
 }
 
 impl Default for PointerGesture {
-    /// Constructor values for every field the modeled commands and mode 0 touch: +32 = 64
-    /// (distance threshold), +36 = 90, +96 = 700 (hold time), +112 = 1500 (rest time);
-    /// the memset leaves the anchors +56..+68 and +100/+104 zero.
+    /// Initializes gesture recognizer parameters to the engine's default thresholds
+    /// (distance `64`, hold time `700` ms, rest time `1500` ms) with zeroed anchors.
+    // Constructor defaults for modeled fields: +32 = 64 (distance threshold), +36 = 90,
+    // +96 = 700 (hold time), +112 = 1500 (rest time); anchors +56..+68 and +100/+104 are zero.
     fn default() -> Self {
         let mut fields = BTreeMap::from([
             (32, 64),

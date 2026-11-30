@@ -553,7 +553,8 @@ fn read_directory_script(
 pub struct Callback {
     pub script_slot: u8,
     pub target: u32,
-    /// Fields +14812, +14808, +14804 in original argument-push order.
+    /// Three callback arguments stored in script argument-push order.
+    // Engine fields +14812, +14808, +14804.
     pub parameters: [u32; 3],
     pub registered_tick: u32,
     pub enabled: bool,
@@ -581,7 +582,7 @@ pub struct ScriptControl {
 }
 
 impl ScriptControl {
-    /// An explicit virtual time domain for deterministic research, not wall-clock emulation.
+    /// Creates a [`ScriptControl`] initialized with the starting virtual clock `virtual_tick`.
     pub fn new(virtual_tick: u32) -> Self {
         Self {
             callbacks: BTreeMap::new(),
@@ -593,7 +594,8 @@ impl ScriptControl {
         }
     }
 
-    /// Configures script control rules for `profile` (`cvns` uses `0x446660` callback rules).
+    /// Creates a [`ScriptControl`] configured for `profile` (selecting CMVS or CVNS callback rules).
+    // CVNS uses 0x446660 callback dispatch rules.
     pub fn for_profile(profile: &crate::profile::EngineProfile, virtual_tick: u32) -> Self {
         Self {
             cvns: profile.family == crate::profile::Family::Cvns,
@@ -611,13 +613,14 @@ impl ScriptControl {
         self.close_requested = true;
         true
     }
-    /// The automatic dispatch 0x140064f50 runs at every VM run entry: nothing while the
-    /// 0x208c flag (+12240) is set. With the 0x2089 setting (+14788) the registered entries
-    /// 3..6 and 28 are due every time, 10..17 while message window 0..7 is shown (+4) and
-    /// 26 when its dispatch word is set; without it only 26 (word set) or else 28. Entry 26's
-    /// word is set by the host window-close path. Requests survive blocking and are
-    /// consumed once dispatched. Returned in push order: the last one runs
-    /// first.
+    /// Returns due automatic callbacks at VM run entry as `(script_slot, target_pc)` pairs in push order (last runs first).
+    ///
+    /// Under CMVS rules, returns empty while callback dispatch is blocked, and pending close
+    /// requests (slot `26`) survive temporary blocking until the next unblocked call consumes them.
+    /// Under CVNS rules, callback blocking and close-request dispatch do not apply, and armed
+    /// one-shot callbacks (slots `32..=63`) are consumed on each call.
+    // Automatic dispatch 0x140064f50: gated by 0x208c (+12240) and 0x2089 (+14788);
+    // entries 3..=6 and 28, window callbacks 10..=17 while window 0..=7 is shown (+4), and 26 on close.
     pub fn due_callbacks(&mut self, windows_shown: [bool; 8]) -> Vec<(u8, usize)> {
         if !self.cvns && self.settings.get(&0x208c).copied().unwrap_or(0) != 0 {
             return Vec::new();
@@ -822,14 +825,14 @@ fn argument_names(command: u16) -> &'static [&'static str] {
     }
 }
 
-/// Record 0x10b: +14788 (the 0x2089 setting) and 64 callback entries of 28 bytes:
-/// +0 dispatch word (zeroed on registration), +4 script slot, +8 target (-1 = none),
-/// +12/+16/+20 the SP-12/SP-16/SP-20 parameters, +24 registration clock (0x140071ed0).
+/// Byte length of snapshot record `0x10b` (4-byte enable flag plus 64 28-byte callback entries).
+// Record 0x10b: +14788 (0x2089 setting) + 64 entries of 28 bytes:
+// +0 dispatch word, +4 script slot, +8 target (-1 = none), +12/+16/+20 params, +24 clock (0x140071ed0).
 pub const CALLBACK_RECORD: usize = 4 + 64 * 28;
 
 impl ScriptControl {
-    /// Writer 0x140069270 copies +14788..+16584 verbatim. Rust never runs the automatic
-    /// dispatcher, so every dispatch word is the zero that registration leaves.
+    /// Serializes the callback table into snapshot record `0x10b` format.
+    // Writer 0x140069270 copies +14788..+16584 verbatim (dispatch words remain 0).
     pub fn saved_callbacks(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(CALLBACK_RECORD);
         let setting = self.settings.get(&0x2089).copied().unwrap_or(0);
@@ -855,9 +858,15 @@ impl ScriptControl {
         out
     }
 
-    /// Loader 0x140081960 after 0x140069fd0: callbacks registered by common scripts survive
-    /// the load, saved ones of common scripts are disabled, and main-script callbacks come
-    /// from the save. The 0x2089 setting is restored from +14788.
+    /// Restores callback state from snapshot record `0x10b`.
+    ///
+    /// Live callbacks owned by common scripts are preserved. When a slot has no live common-script
+    /// callback, a saved common-script entry is retained in disabled form (`enabled = false`,
+    /// `target = u32::MAX`) while keeping its `script_slot`, `parameters`, and `registered_tick`
+    /// observable via [`Self::callbacks`] and preserved by [`Self::saved_callbacks`]. Main-script
+    /// callbacks (in slots without a live common-script entry) and the global callback-dispatch
+    /// setting are restored from `record`.
+    // Original restore order: 0x140081960 after 0x140069fd0; 0x2089 restored from +14788.
     pub fn restore_callbacks(&mut self, record: &[u8]) -> Result<(), &'static str> {
         if record.len() != CALLBACK_RECORD {
             return Err("callback record has unexpected length");

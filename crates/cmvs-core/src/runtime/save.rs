@@ -76,10 +76,12 @@ fn label_time(time: SaveTime) -> String {
     )
 }
 
-/// 0x14006b4a0: a 24-bit bottom-up BMP of `width` x `height`. Each pixel averages the
-/// integer box `(source << 10) / target >> 10` from the 10-bit fixed-point source position,
-/// skipping samples past the source edge; channels divide as integers. An enlarged axis
-/// uses nearest-neighbor sampling. Disabled or unsupported sizes produce no BMP.
+/// Encodes `frame` as a 24-bit bottom-up BMP thumbnail of `width` x `height` pixels.
+///
+/// Downscaled axes average an integer box from a 10-bit fixed-point source position;
+/// enlarged axes use nearest-neighbor sampling. Returns an empty `Vec` if either
+/// dimension is zero or exceeds the thumbnail limit.
+// Original thumbnail builder: 0x14006b4a0.
 pub fn thumbnail_bmp(frame: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
     if !(1..=MAX_THUMBNAIL_DIMENSION).contains(&width)
         || !(1..=MAX_THUMBNAIL_DIMENSION).contains(&height)
@@ -176,16 +178,20 @@ fn decode_bmp(bytes: &[u8]) -> Result<RgbaImage, &'static str> {
     RgbaImage::new(width, height, rgba).map_err(|e| e.0)
 }
 
-/// Command inheritance does not establish the wire format of gameplay snapshots.
-/// The independently inspected 20101211/20110525/20120309/20130131/20140217/20150405 subsets use text v2;
-/// 20171114 uses v3, and 20190305/20190405/20211006/20221105 use text v3 with scene v4
-/// (docs/games/{aoitori,realive,seishunf,kunado,hapymaher_re}). Effect configurations have an independent
-/// build binding; unknown image, collision-mesh and effect records remain rejected.
+/// Returns `true` if `profile` has a supported gameplay snapshot wire layout.
+///
+/// Command inheritance alone does not imply snapshot compatibility; unknown image,
+/// collision-mesh, and effect records remain rejected even on supported layouts.
+// Verified layout bindings:
+// - 20101211/20110525/20120309/20130131/20140217/20150405: text v2
+// - 20171114: text v3
+// - 20190305/20190405/20211006/20221105: text v3 + scene v4
+// See docs/games/{aoitori,realive,seishunf,kunado,hapymaher_re}.
 pub fn snapshot_layout_supported(profile: &crate::profile::EngineProfile) -> bool {
     snapshot_layout(profile).is_some()
 }
 
-/// The gameplay snapshot layout of an inspected build, for decoding its saves offline.
+/// Returns the gameplay [`SnapshotLayout`] for `profile`, or `None` if unsupported.
 pub fn snapshot_layout_for(profile: &crate::profile::EngineProfile) -> Option<SnapshotLayout> {
     snapshot_layout(profile)
 }
@@ -410,8 +416,7 @@ impl Runtime {
             .as_mut()
             .map_or([2000, 1, 1, 0, 0, 0], |clock| clock())
     }
-    /// Research inspection: the snapshot the writer would build from the current hosts,
-    /// without the live bit-0 change or replacing the held image.
+    /// Builds a read-only [`EngineSnapshot`] from the current live state without modifying bit `0` or replacing the held snapshot.
     pub fn inspect_snapshot(&self) -> Result<EngineSnapshot, Box<dyn Error + Send + Sync>> {
         Ok(self.engine_snapshot_with(self.machine.capture_vm()?)?.0)
     }
@@ -419,7 +424,8 @@ impl Runtime {
     pub fn held_snapshot(&self) -> &SaveImage {
         &self.save_image
     }
-    /// Engine +11192: the last 0x22b8 thumbnail or the one a loaded slot carried.
+    /// Last captured BMP save thumbnail, or the thumbnail carried by the most recently loaded save slot.
+    // Engine +11192 (0x22b8).
     pub fn thumbnail(&self) -> Option<&[u8]> {
         self.thumbnail.as_deref()
     }
@@ -824,10 +830,11 @@ impl Runtime {
         self.load_slot_inner(slot as u16, backend, true)
     }
 
-    /// The load 0x22b5 performs, from any point between VM steps: the slot replaces the VM
-    /// and every saved host, so where the script stood before does not matter. Slots below
-    /// 950 back up the current snapshot to slot 998 if both exist and the profile is writable
-    /// (0x1400818e0).
+    /// Loads gameplay save `slot` between VM steps, replacing the VM and all snapshotted host state.
+    ///
+    /// Loading a slot below `950` backs up the current snapshot to slot `998` if both exist and
+    /// the save profile is writable.
+    // Original slot load (0x22b5) and slot-998 backup (0x1400818e0).
     pub fn load_slot(
         &mut self,
         slot: u16,

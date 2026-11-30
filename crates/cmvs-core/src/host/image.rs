@@ -21,7 +21,8 @@ mod cache;
 mod pool;
 use cache::Cache;
 pub(crate) use pool::Scope as DecodeScope;
-/// 0x2011 / 0x1400717c0: image manager has ten registration slots.
+/// Number of image archive/directory registration slots (`10`).
+// 0x2011 / 0x1400717c0: image manager has ten registration slots.
 pub const IMAGE_ENTRIES: u32 = ResourceKind::Image.slot_count();
 /// Maximum number of files in one contextual image load, including its root.
 pub const MAX_REFERENCE_DEPTH: usize = 16;
@@ -136,10 +137,13 @@ pub trait ImageSource {
             origin: None,
         }))
     }
-    /// Complete even a failed decode: the original inserts raw bytes after decoding.
+    /// Finalize an image read started by [`Self::read_image`].
+    ///
+    /// Called even if decoding fails so sources that cache raw bytes can still commit the read.
+    // The original inserts raw bytes after decoding.
     fn finish_image(&mut self, _read: ImageRead) {}
-    /// Host-side decoded-image cache, not part of the original: a decode of exactly
-    /// these bytes (and reference chain) seen before. `identity` comes from [`load`].
+    /// Whether this source implements the host-side decoded-image cache keyed by [`load`] /
+    /// [`load_part`] / [`load_frame`] identity.
     fn caches_decodes(&self) -> bool {
         false
     }
@@ -149,9 +153,9 @@ pub trait ImageSource {
     fn store_decode(&mut self, _identity: u128, _image: &DecodedImage) {}
     /// Single-pass pre-decryption lookup in the decoded-image cache by resource name.
     ///
-    /// Returns [`EntryLookup::Hit`] only when `0x203f` raw caching is not armed and both the
+    /// Returns [`EntryLookup::Hit`] only when raw-read caching is not armed and both the
     /// entry and any PB3 reference chain still resolve to the exact same immutable archive
-    /// entries (accounting for any `0x203f`-cached reference payloads). On a miss for an
+    /// entries (accounting for any raw-cached reference payloads). On a miss for an
     /// immutable archive entry, returns [`EntryLookup::Miss`] so the caller does not have to
     /// locate the entry a second time.
     fn lookup_entry(&mut self, _name: &[u8]) -> Result<EntryLookup, Box<dyn Error + Send + Sync>> {
@@ -165,7 +169,7 @@ pub trait ImageSource {
         _refs: Vec<(Vec<u8>, ArchiveEntryKey)>,
     ) {
     }
-    /// Host setting, not part of the original; results do not depend on it.
+    /// Optional worker-thread configuration for parallel decoding; output pixels are identical.
     fn decode_threads(&self) -> DecodeThreads {
         DecodeThreads::default()
     }
@@ -380,14 +384,19 @@ impl ImageSource for Registered<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     pub pixels: RgbaImage,
-    /// Image info +24 (object image +1152): the source has 32 bits per pixel.
+    /// `true` when the source image format carries per-pixel alpha (such as 32-bpp RGBA or
+    /// alpha-bearing PB2 codecs) rather than an opaque format.
+    // Image info +24 (object image +1152): set for 32-bpp sources and PB2 types 5/6.
     pub alpha: bool,
 }
 
-/// 0x140036700 picks the codec by magic; PB3B types 1, 2, 3 and 5 decode here. Types 2/3
-/// share 0x1400a0700 (Aoitori 0x1400a76f0); other known codecs
-/// are explicit errors. Ok(None) is the original quiet failure for an unknown magic or a
-/// PB3 type outside 1..8: the load returns 0 without a MessageBox.
+/// Decodes a standalone image payload by container magic (`PB3B` types 1, 2, 3, 5, 7, `PB2A`, `MSK0`).
+///
+/// Returns `Ok(None)` for unrecognized magic headers or PB3 types outside `1..=8`,
+/// matching the engine's silent load miss. Known but unimplemented or reference-dependent
+/// codecs (such as PB3 types 6 and 8) return `Err`.
+// 0x140036700 picks the codec by magic; PB3B types 2/3 share 0x1400a0700 (Aoitori 0x1400a76f0).
+// Unknown magic or PB3 type outside 1..8 returns 0 without a MessageBox.
 pub fn decode(bytes: &[u8]) -> Result<Option<DecodedImage>, FormatError> {
     decode_with(bytes, DecodeThreads::default())
 }
@@ -434,9 +443,12 @@ pub fn decode_with(
     }
 }
 
-/// Contextual loading through the same registered source for all reference images.
-/// Bounds are research limits: 16 active files and 128 MiB total raw/decoded bytes.
-/// Each individual file and RGBA plane still has the 64 MiB payload limit.
+/// Loads an image by name from `source`, resolving PB3 reference chains through the same source.
+///
+/// For PB2 multipart images or multi-frame animations, use [`load_part`] or [`load_frame`] to
+/// select an entry within the payload. Enforces bounded allocation limits of
+/// [`MAX_REFERENCE_DEPTH`] files and [`MAX_REFERENCE_BYTES`] total raw/decoded bytes, in addition
+/// to the per-payload [`crate::MAX_PAYLOAD`] limit.
 pub fn load(
     source: &mut dyn ImageSource,
     name: &[u8],

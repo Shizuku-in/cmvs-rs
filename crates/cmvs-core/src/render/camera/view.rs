@@ -1,31 +1,46 @@
-//! Device +32/+40: independent 3D view pose, distinct from the mode 2/3 screen cameras.
+//! Independent 3D device view pose, distinct from the mode-2/3 screen cameras.
+// Device +32/+40.
 use super::*;
 
+/// Independent 3D device view pose, distinct from the mode-2/3 screen cameras.
+// Device +32/+40.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceView {
-    /// +0..+24: XYZ, three angular words and field of view, preserved as raw float bits.
+    /// Position `[x, y, z]`, three Euler angle words, and vertical FOV in degrees, stored as raw `f32` bits.
+    // +0..+24.
     pub words: [u32; 7],
-    /// +92, writer 0x1400501d0 version 2; reset leaves it unchanged.
+    /// Opaque mode word stored in v2 view snapshots and preserved across resets.
+    // +92, writer 0x1400501d0 version 2.
     pub snapshot_mode: u32,
-    /// +28..+88 transient motion; only the hash-bound cmvs-20070119 commands start it.
+    /// Active transient view interpolation (used by early CMVS builds).
+    // +28..+88; started by hash-bound cmvs-20070119 commands.
     pub motion: Option<ViewMotion>,
 }
 
-/// cmvs-20070119 view motion (0x423240 / 0x4232a0, frame update 0x4233b0). Either the
-/// position (words 0..2) or the X/Y angles (words 3/4) move from the words current at the
-/// start toward `target`; words outside the moving group are left alone.
+/// Active interpolation over a [`DeviceView`]'s position (`words[0..3]`) or pitch/yaw (`words[3..5]`).
+// cmvs-20070119 view motion: 0x423240 / 0x4232a0, frame update 0x4233b0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewMotion {
-    /// +32: 0 linear, 1 sine ease-out, 2 cosine ease-in; other values hold until the end.
+    /// Interpolation curve: `0` linear, `1` sine ease-out, `2` cosine ease-in; other values hold until finished.
+    // +32.
     pub mode: u32,
-    /// +56 duration and +88 elapsed milliseconds.
+    /// Total duration in milliseconds.
+    // +56.
     pub duration: u32,
+    /// Elapsed milliseconds since motion start.
+    // +88.
     pub elapsed: u32,
-    /// +60 moves the position, +64 the angles.
+    /// Whether this motion interpolates the XYZ position words.
+    // +60.
     pub position: bool,
+    /// Whether this motion interpolates the X/Y angle words.
+    // +64.
     pub angles: bool,
-    /// +68..+84 start words 0..4 and +36..+52 targets.
+    /// Starting values for words `0..5` as raw `f32` bits.
+    // +68..+84.
     pub start: [u32; 5],
+    /// Target values for words `0..5` as raw `f32` bits.
+    // +36..+52.
     pub target: [u32; 5],
 }
 
@@ -89,8 +104,8 @@ impl ViewMotion {
     }
 }
 
-/// The device view and projection of one frame: LookAtLH from the quantized view direction
-/// (0x1400546c0 / cmvs-20070119 0x422cb0) and PerspectiveFovLH with near 0.1 and far 100.
+/// Left-handed view and perspective projection matrix for one frame (`near = 0.1`, `far = 100.0`).
+// LookAtLH from quantized view direction (0x1400546c0 / cmvs-20070119 0x422cb0) + PerspectiveFovLH.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewProjection {
     eye: [f32; 3],
@@ -177,8 +192,12 @@ impl DeviceView {
         })
     }
 
-    /// Type-2 effects use inverse-view billboards (0x14002a530), so all four
-    /// corners have the same view depth. Device viewport pixel centers are integers.
+    /// Projects a camera-facing (inverse-view) billboard at world `position` with `size` into
+    /// viewport coordinates `[left, top, right, bottom]`.
+    ///
+    /// Returns `Ok(None)` when view depth lies outside `[0.1, 100.0)`, or `Err` for invalid view
+    /// or billboard parameters.
+    // Type-2 effects use inverse-view billboards (0x14002a530); all four corners share view depth.
     pub fn billboard(
         &self,
         position: [f32; 3],

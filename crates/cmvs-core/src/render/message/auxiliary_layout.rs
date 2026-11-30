@@ -388,10 +388,11 @@ impl AuxiliaryText {
         Ok([x, y, extent, extent])
     }
 
-    /// Placement of the atlas object for the backend: its mode-5 draw state takes the float
-    /// position (0x140020d3d) and attached glyphs inherit it, together with the second
-    /// texture while +88 is 4 (0x14003b420). Only integral positions at unit scale are
-    /// supported.
+    /// Returns the integer screen-space origin `[x, y]` of the auxiliary glyph atlas at unit scale.
+    ///
+    /// Returns `Err` if the atlas has a non-integral or out-of-`i32`-range position, non-unit
+    /// scale, nonzero rotation, or opacity other than `255`.
+    // Mode-5 draw state position (0x140020d3d) inherited by attached glyphs (with +88 == 4, 0x14003b420).
     pub fn glyph_origin(&self) -> Result<[i32; 2], FormatError> {
         let draw = self.object.draw.as_ref().expect("owned atlas draw state");
         if draw.words[18..21] != [1.0f32.to_bits(), 1.0f32.to_bits(), 0] || draw.words[17] != 255 {

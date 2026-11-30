@@ -26,55 +26,79 @@ const EFFECTS: [u16; 4] = [0x600, 0x610, 0x620, 0x630];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineSnapshot {
-    /// 0x100: +11840 save title (0x2162).
+    /// Record `0x100`: save title string.
+    // +11840 (0x2162).
     pub save_title: Vec<u8>,
-    /// 0x101: +14336 scene title (0x2161).
+    /// Record `0x101`: scene title string.
+    // +14336 (0x2161).
     pub scene_title: Vec<u8>,
-    /// 0x102..0x105: main and common script names.
+    /// Records `0x102..=0x105`: main and common script names.
     pub script_names: [Vec<u8>; 4],
-    /// 0x112..0x115: memory image sizes; the loader keeps only 0x112.
+    /// Records `0x112..=0x115`: memory image sizes (the loader retains only slot 0).
     pub script_sizes: [u32; 4],
-    /// 0x106..0x108: active slot, PC and repeat count.
+    /// Record `0x106`: active script slot.
     pub active_slot: u32,
+    /// Record `0x107`: script program counter.
     pub pc: u32,
+    /// Record `0x108`: command repeat count.
     pub repeat_count: u32,
-    /// 0x109: +14748, ten words.
+    /// Record `0x109`: ten VM timer words.
+    // +14748.
     pub timers: [u32; 10],
-    /// 0x10a: +16584.
+    /// Record `0x10a`: captured save-menu second-group enabled flag (`0` or `1`; snapshot restore
+    /// subsequently forces the second group enabled).
+    // +16584; supplied by SaveMenuHost::saved_flags().
     pub word_16584: u32,
-    /// 0x10b: +14788, 1796 bytes.
+    /// Record `0x10b`: serialized callback table (1796 bytes).
+    // +14788.
     pub callbacks: Vec<u8>,
-    /// 0x200..0x203.
+    /// Record `0x200`: clear color.
     pub clear_color: u32,
+    /// Record `0x201`: engine state word (captured as `1`; runtime restore rejects non-`1` values).
     pub word_11144: u32,
+    /// Record `0x202`: save-menu popup enabled flag.
     pub word_12092: u32,
+    /// Record `0x203`: depth-clear flag.
     pub depth_clear: u32,
-    /// 0x240..0x243 and 0x248.
+    /// Record `0x240`: parameter stack pointer.
     pub stack_pointer: u32,
+    /// Record `0x241`: active call-frame depth.
     pub frame_depth: u32,
+    /// Record `0x242`: call-frame base offsets.
     pub frames: [u32; 64],
+    /// Record `0x243`: serialized parameter stack (`0x10000` bytes).
     pub stack: Vec<u8>,
+    /// Record `0x248`: system result registers (`0..=6` integers, `7..=10` raw `f32` bits).
     pub system_results: [u32; 11],
-    /// 0x280..0x283.
+    /// Records `0x280..=0x283`: local variable banks.
     pub variables: LocalVariables,
     pub texts: [Option<TextObject>; 12],
     pub windows: [Option<SavedWindow>; 8],
     pub objects: BTreeMap<u8, SavedScene>,
-    /// Other object records (0x6a0, 0x800, 0x8c0, 0x8c8, 0x540, 0x8e8) by (tag, index).
+    /// Other object records (`0x6a0`, `0x800`, `0x8c0`, `0x8c8`, `0x540`, `0x8e8`) keyed by `(tag, index)`.
     pub raw_objects: BTreeMap<(u16, u16), Vec<u8>>,
-    /// 0x600, 0x610, 0x620, 0x630 when present.
+    /// Records `0x600`, `0x610`, `0x620`, `0x630`: raw effect-slot payloads when present.
     pub effects: [Option<Vec<u8>>; 4],
-    /// 0x6e0: +4736.
+    /// Record `0x6e0`: serialized action-sequence state (omitted in narrow layouts, where this
+    /// field must be empty on encode).
+    // +4736.
     pub record_6e0: Vec<u8>,
-    /// 0x880..0x883.
+    /// Records `0x880..=0x883`: serialized screen cameras (`0`, `1`) and device views (`0`, `1`).
+    ///
+    /// [`SnapshotLayout::TextV1SceneLegacy`] omits `0x881` and `0x883` (slots `1` and `3` must be empty).
     pub cameras: [Vec<u8>; 4],
-    /// 0x900: the main image's saved data segment.
+    /// Record `0x900`: main script's saved mutable data segment.
     pub script_data: Vec<u8>,
-    /// 0x304: BGM names at +4464 and +4464+64.
+    /// Record `0x304` (or `0x300` in [`SnapshotLayout::TextV1SceneLegacy`] and
+    /// [`SnapshotLayout::TextV1SceneV1`]): primary and secondary BGM track names (`bgm[1]` must be
+    /// empty for single-BGM layouts).
+    // BGM names at +4464 and +4464+64.
     pub bgm: [Vec<u8>; 2],
-    /// 0x310: +1656, 312 bytes.
+    /// Record `0x310`: serialized sound-effect channel table (312 bytes).
+    // +1656.
     pub sound_channels: Vec<u8>,
-    /// 0x318: +4456.
+    /// Record `0x318`: serialized sound-device state.
+    // +4456.
     pub sound_device: Vec<u8>,
 }
 

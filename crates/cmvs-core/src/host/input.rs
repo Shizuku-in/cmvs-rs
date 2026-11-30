@@ -9,12 +9,14 @@
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call};
 
 pub const ACTIONS: usize = 24;
-/// Input codes behind the mouse flags at +1184 + 12 * i (0x140055260): left button, right
-/// button, wheel up and wheel down.
+/// Input codes corresponding to the four tracked mouse inputs: left button, right button, wheel up, and wheel down.
+// Input codes behind the mouse flags at +1184 + 12 * i (0x140055260).
 pub const MOUSE_CODES: [usize; 4] = [1, 3, 4, 5];
 
-/// The first 24 KEY_FUNCTION sections of key.cfg (0x140057740).
-/// Registry overrides and the second bank (51..) are deliberately not read.
+/// Action-to-input-code bindings loaded from the first 24 `KEY_FUNCTION` sections of `key.cfg`.
+///
+/// Registry overrides and the secondary bank (`51..`) are not read.
+// Original reader: 0x140057740.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyBindings([[u8; 5]; ACTIONS]);
 
@@ -22,8 +24,11 @@ impl KeyBindings {
     pub fn codes(&self) -> &[[u8; 5]; ACTIONS] {
         &self.0
     }
-    /// Bounded ASCII INI subset. Missing entries and out-of-range input codes are zero,
-    /// as in the original profile reader. Malformed relevant values are errors.
+    /// Parses a bounded ASCII `key.cfg` INI payload (up to 64 KiB).
+    ///
+    /// Missing entries and input codes outside `0..128` default to `0`; malformed values in
+    /// recognized `KEY_FUNCTION_1..=24` / `KEY_DATA_1..=5` entries (or non-ASCII / oversized
+    /// payloads) return an error.
     pub fn parse(text: &str) -> Result<Self, &'static str> {
         if text.len() > 65536 || !text.is_ascii() {
             return Err("key.cfg must be ASCII and at most 64 KiB");
@@ -146,8 +151,10 @@ const CVNS_EDGE_BITS: [(usize, u32); 17] = [
     (63, 1 << 23), // F12
 ];
 
-/// Per-code history, independent of consumed action flags. One update per VM frame,
-/// never per instruction or cooperative execution slice (0x140055260/0x140056780).
+/// Per-code edge-detection history, independent of consumed action flags.
+///
+/// Sampled once per VM frame rather than per instruction or cooperative execution slice.
+// Original frame input samplers: 0x140055260 / 0x140056780.
 #[derive(Debug, Clone)]
 pub struct CodeInput {
     previous: [bool; 128],
@@ -312,8 +319,8 @@ impl ActionInput {
     pub fn released(&self, action: usize) -> bool {
         self.released.get(action).copied().unwrap_or(false)
     }
-    /// 0x140054e20 / 0x140054e30 read +1320 / +1332: action 7 or 8 held. 0x2224 and 0x22ef
-    /// treat it like the script skip flag.
+    /// Returns `true` when either fast-skip action (`7` or `8`) is currently held.
+    // 0x140054e20 / 0x140054e30 read +1320 / +1332; 0x2224 and 0x22ef treat it like the script skip flag.
     pub fn skip_held(&self) -> bool {
         self.held(7) || self.held(8)
     }
@@ -330,8 +337,12 @@ impl ActionInput {
     pub fn set_pointer(&mut self, x: i32, y: i32) {
         self.pointer = [x, y];
     }
-    /// Host update per frame (0x140056780): the function keys F1..F12 that went down on this
-    /// frame, by bit (bit 0 = F1). Ignored until a script enables reporting with 0x234d.
+    /// Updates the recorded function key from a bitmask of `F1..=F12` keys pressed on this frame
+    /// (bit `0` = `F1` .. bit `11` = `F12`).
+    ///
+    /// Records only the lowest pressed key as a one-based key number (`1..=12`), or `0` when none
+    /// is pressed. Ignored until a script enables function-key reporting.
+    // Original per-frame update: 0x140056780; enabled by 0x234d.
     pub fn press_function_keys(&mut self, pressed: u16) {
         if self.function_keys {
             self.function_key = (0..12)
@@ -348,8 +359,10 @@ impl ActionInput {
         self.warp = Some([x, y]);
         self.latch_pointer();
     }
-    /// 0x140056530 once per frame before the VM run (and on navigation warps): +936 = the
-    /// pointer differs from the previous update, which it then replaces.
+    /// Latches whether the pointer moved since the previous frame and updates the previous coordinate.
+    ///
+    /// Call once per frame before running the VM.
+    // 0x140056530: updates +936 (pointer_moved) and +876/+880 (last_pointer).
     pub fn latch_pointer(&mut self) {
         self.pointer_moved = self.pointer != self.last_pointer;
         self.last_pointer = self.pointer;
@@ -358,8 +371,8 @@ impl ActionInput {
     pub fn mouse(&self, index: usize) -> [bool; 3] {
         self.mouse.get(index).copied().unwrap_or_default()
     }
-    /// 0x140054bf0: clears every pressed flag (mouse and actions) and every action release,
-    /// keeping held flags and the mouse releases.
+    // 0x140054bf0: clears every pressed flag (mouse and actions) and every action release,
+    // keeping held flags and the mouse releases.
     pub(crate) fn clear_edges(&mut self) {
         for flags in &mut self.mouse {
             flags[2] = false;
@@ -369,15 +382,15 @@ impl ActionInput {
         self.cvns_middle_pressed = false;
         self.cvns_edges = 0;
     }
-    /// 0x140059560: also clears the four mouse releases before 0x140054bf0.
+    // 0x140059560: also clears the four mouse releases before 0x140054bf0.
     pub(crate) fn clear_all_edges(&mut self) {
         for flags in &mut self.mouse {
             flags[0] = false;
         }
         self.clear_edges();
     }
-    /// 0x140054d90 for action 0 (siblings such as 0x140054dd0 for later actions): clears the
-    /// release and press flags and keeps the held flag.
+    /// Consumes the pressed and released edge flags for `action` while keeping its held state.
+    // 0x140054d90 for action 0 (siblings such as 0x140054dd0 for later actions).
     pub fn consume(&mut self, action: usize) {
         if action < ACTIONS {
             self.released[action] = false;

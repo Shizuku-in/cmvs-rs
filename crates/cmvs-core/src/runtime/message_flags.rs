@@ -30,8 +30,16 @@ impl MessageFlags {
             ..Self::default()
         }
     }
-    /// 0x140076700/76880: READ_SKIP clears script skip upon reaching an unread ID.
-    /// Return a candidate so a failed message command does not change global flags.
+    /// Evaluates read-skip state for message `id` and returns `(candidate_flags, read_eligible)`
+    /// without mutating `self`.
+    ///
+    /// When `read_skip` is `true` and `id >= 0`, reads bit `id` from `state` (returning an error if
+    /// unknown or out of range) and clears [`Self::skip`] on `candidate_flags` if that bit is
+    /// `false`. When `read_skip` is `false` or `id < 0`, `state` is not consulted and
+    /// `read_eligible` is `true`. If [`Self::bypass`] is active, `read_eligible` is forced to
+    /// `true` (after any bit lookup and `skip` clearing above). Returning a candidate ensures a
+    /// failing message command does not mutate global flags.
+    // Original read-skip check: 0x140076700 / 0x140076880.
     pub fn prepare_read(
         self,
         state: &crate::vm::evaluate::State,
@@ -53,32 +61,33 @@ impl MessageFlags {
         }
         Ok((candidate, read))
     }
-    /// Loader 0x140081960 clears +1520 (skip) and +1552 (auto advance).
+    // Loader 0x140081960 clears +1520 (skip) and +1552 (auto advance).
     pub(crate) fn clear_for_load(&mut self) {
         self.skip = false;
         self.auto_advance = false;
         self.cvns_read_skipping = false;
     }
-    /// Engine +12244: zeroed by the CMainFrameWnd constructor (qword store at 0x140016ff5)
-    /// and written only by 0x2340. 0x2152/0x2153/0x215c treat it as read and finish like
-    /// the skip flag without consuming input (0x14005d900 a7, 0x14005e220 a8).
+    /// Whether script-controlled message bypass is active (treats lines as read and finishes waits without consuming input).
+    // Engine +12244: zeroed by CMainFrameWnd constructor (0x140016ff5), written by 0x2340;
+    // consumed by 0x2152/0x2153/0x215c (0x14005d900 a7, 0x14005e220 a8).
     pub fn bypass(&self) -> bool {
         self.bypass
     }
-    /// +1548: raw setting read/written by 0x22d0. Normally 0..2, but the original
-    /// wrapping abs of i32::MIN produces -2 after signed remainder. VOICE_CUT_MODE;
-    /// the game scripts query it to choose text-send, next-voice or fade-out behavior.
+    /// Raw `VOICE_CUT_MODE` setting word (normally `0..=2`), queried by scripts to select voice-cut behavior.
+    // Engine +1548: read/written by 0x22d0 (wrapping abs of i32::MIN produces -2 after signed remainder).
     pub fn mode_1548(&self) -> u32 {
         self.mode_1548
     }
     pub(crate) fn set_mode_1548(&mut self, value: u32) {
         self.mode_1548 = value;
     }
-    /// +1520, 0x22eb. Also read by 0x2224's input-skip branch and 0x22ef, which need input.
+    /// Whether script text-skip mode is currently enabled.
+    // Engine +1520 (0x22eb); also read by 0x2224 and 0x22ef.
     pub fn skip(&self) -> bool {
         self.skip
     }
-    /// +1552, 0x22e5; the 自動送りを実行 checkbox (control 1018) of dialog 138 also edits it.
+    /// Whether automatic message advance (auto mode) is currently enabled.
+    // Engine +1552 (0x22e5; dialog 138 control 1018).
     pub fn auto_advance(&self) -> bool {
         self.auto_advance
     }

@@ -53,7 +53,8 @@ pub enum SequenceEntry {
     },
 }
 
-/// Header words as 0x140014b10 reads them; the constructor zeroes the whole buffer.
+/// Control header for a queued action sequence.
+// Header words as 0x140014b10 reads them; constructor zeroes the whole buffer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SequenceHeader {
     /// Word 0: the frame update returns at once while it is zero.
@@ -69,8 +70,10 @@ pub struct SequenceHeader {
 }
 
 impl SequenceHeader {
-    /// 0x1400143d0: any nonzero active word exposes the raw index, otherwise -1.
-    /// Does not compare the index to count or modify the sequence.
+    /// Returns [`Self::index`] while [`Self::active`] is nonzero, otherwise `u32::MAX` (`-1`).
+    ///
+    /// Does not compare `index` against `count` or mutate the header.
+    // Original query: 0x1400143d0.
     pub fn current_index(self) -> u32 {
         if self.active != 0 {
             self.index
@@ -119,9 +122,15 @@ impl SequenceHost {
         self.clock
     }
 
-    /// 0x140015900 calls 0x140014b10 before updating scene objects. Waits use absolute
-    /// clock - start - already-waited (u32 wrapping), allowing consecutive waits to
-    /// consume leftover time within the same update. No 200 ms frame clamp.
+    /// Advances the sequence clock by `delta` milliseconds (unclamped) and processes ready wait entries.
+    ///
+    /// Waits measure wrapping `clock - start - waited`, allowing consecutive wait entries to
+    /// consume leftover time within the same tick. Returns an error if a ready non-wait entry
+    /// (image replacement, world motion, or camera motion) is reached without a scene/camera host,
+    /// leaving the advanced clock and any earlier wait progress committed; use
+    /// [`Self::advance_frame_with_images`] or [`Self::advance_frame_with_hosts`] for sequences
+    /// containing those actions.
+    // Main loop 0x140015900 calls 0x140014b10 before updating scene objects; no 200 ms clamp.
     pub fn advance_frame(&mut self, delta: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.clock = self.clock.wrapping_add(delta);
         self.run(false, missing_scene)
@@ -461,7 +470,8 @@ fn missing_scene(entry: &SequenceEntry, finish: bool) -> Result<(), Box<dyn Erro
     }
 }
 
-/// Record 0x6e0 body length: u16 version 1 and the 0x614-byte buffer (0x1400142b0).
+/// Byte length of snapshot record `0x6e0` (2-byte version prefix plus header and entry table).
+// Record 0x6e0 body length: u16 version 1 and the 0x614-byte buffer (0x1400142b0).
 pub const SAVED_SEQUENCE: usize = 2 + 20 + SEQUENCE_ENTRIES * 96;
 
 impl SequenceHost {

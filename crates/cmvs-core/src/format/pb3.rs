@@ -756,8 +756,10 @@ fn decode_interleaved(raw: &[u8], h: &Header) -> Result<RgbaImage, FormatError> 
     RgbaImage::new(u32::from(h.width), u32::from(h.height), pixels)
 }
 
-/// 0x140036ae0 case 6: encrypted, NUL-terminated 32-byte stem plus `.pb3`.
-/// Unlike the reference extractor, the original recursively decodes any supported base.
+/// Extracts the referenced `.pb3` base image name from a PB3 type-6 or type-8 delta image.
+///
+/// Returns `Ok(None)` for PB3 types other than `6` and `8` (does not validate standalone codec support).
+// 0x140036ae0 case 6: encrypted, NUL-terminated 32-byte stem plus `.pb3`.
 pub fn reference_name(raw: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     let h = Header::parse(raw)?;
     if !matches!(h.kind, 6 | 8) {
@@ -784,8 +786,11 @@ pub fn reference_name(raw: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     Ok(Some(name))
 }
 
-/// 0x14009f820: copy BGRA replacements into 8x8 tiles with a zero mask bit.
-/// A one bit preserves the base, including its alpha; there is no alpha blending.
+/// Decodes a 32-bit PB3 type-6 or type-8 delta image on top of `base`.
+///
+/// Replaces 8x8 tiles whose mask bit is `0` with decoded BGRA pixels; mask bits of `1`
+/// preserve `base` verbatim (including its alpha channel, with no alpha blending).
+// Original delta composite: 0x14009f820.
 pub fn decode_with_base(raw: &[u8], base: RgbaImage) -> Result<RgbaImage, FormatError> {
     let h = Header::parse(raw)?;
     if !matches!(h.kind, 6 | 8) || h.bpp != 32 {

@@ -1,10 +1,12 @@
-//! Runtime configuration commands, researched against cmvs-20160201 x64.
+//! Runtime display, font, text-output, and auto-advance configuration state.
+// Researched against cmvs-20160201 x64.
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call, vm::evaluate::error};
 mod profile;
 pub(crate) use profile::render_mode_to_ini;
 pub use profile::{Configuration, DisplayPreferences, MAX_CONFIGURATION};
 
-/// Shift-JIS `ＭＳ ゴシック`, the initialized global at 0x1400fc150.
+/// Built-in default font face name (`ＭＳ ゴシック` in Shift-JIS bytes).
+// Initialized global at 0x1400fc150.
 pub const DEFAULT_FONT_FACE: &[u8] = b"\x82l\x82r \x83S\x83V\x83b\x83N";
 
 /// Present the built-in face name to script text in the selected game encoding.
@@ -54,7 +56,10 @@ impl Default for TextOutputSettings {
     }
 }
 
-/// +1556..+1572. Timer fields retain raw words, including negative INI/script values.
+/// Auto-advance timing parameters.
+///
+/// Timer fields retain raw 32-bit words, including negative INI or script values.
+// Engine +1556..+1572.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoAdvanceSettings {
     pub base: u32,
@@ -75,7 +80,10 @@ impl Default for AutoAdvanceSettings {
     }
 }
 impl AutoAdvanceSettings {
-    /// 0x14005e220: text record count includes ruby glyphs, not source byte count.
+    /// Computes the auto-advance wait duration in milliseconds for `glyphs` displayed characters.
+    ///
+    /// `glyphs` is the rendered glyph count (including ruby glyphs), not the source byte length.
+    // Original formula: 0x14005e220.
     pub fn text_delay_ms(self, glyphs: usize) -> Result<u32, &'static str> {
         if glyphs > 4096 {
             return Err("auto advance glyph count exceeds research limit");
@@ -195,10 +203,8 @@ impl SettingsHost {
     pub fn font_face(&self) -> &[u8] {
         &self.font_face
     }
-    /// Global face 0x1400fc150. Faces are LOGFONT names, so 31 bytes at most; longer or
-    /// empty names would overflow or select GDI's own default and are not modeled.
-    /// A configured FONT longer than a LOGFONT name would overflow the original's
-    /// existence check (0x140007f80 copies it into lfFaceName).
+    /// Validates the active font face name against Windows `LOGFONT` bounds (`1..=31` bytes, no embedded NUL).
+    // Global face 0x1400fc150; 0x140007f80 copies it into lfFaceName.
     pub fn check_font_face(&self) -> Result<(), &'static str> {
         validate_face(&self.font_face)
     }

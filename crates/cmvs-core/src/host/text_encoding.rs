@@ -140,7 +140,8 @@ impl TextEncoding {
         }
     }
 
-    /// Full-width space between the base and scene titles (0x1400de070 in Shift-JIS).
+    /// Full-width ideographic space inserted between the base and scene window titles.
+    // 0x1400de070 in Shift-JIS.
     pub const fn title_separator(self) -> &'static [u8] {
         match self {
             Self::ShiftJis => &[0x81, 0x40],

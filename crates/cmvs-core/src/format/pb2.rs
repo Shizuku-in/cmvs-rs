@@ -72,8 +72,9 @@ pub fn decode_with(raw: &[u8], threads: DecodeThreads) -> Result<RgbaImage, Form
 
 /// Decodes a named sub-image inside a PB2A type-6 archive, or the main image for other types.
 ///
-/// For type 6, passing `None` returns chunk 0 (the base pose/image); passing `Some(name)`
-/// searches chunks using Shift-JIS ASCII casefolding as in `sub_479180` / `sub_472CD0`.
+/// For type 6, passing `None` returns chunk `0` (the base image); passing `Some(name)`
+/// searches chunks using Shift-JIS-aware ASCII case folding.
+// Chunk lookup matches sub_479180 / sub_472CD0.
 pub fn decode_part_with(
     raw: &[u8],
     part: Option<&[u8]>,
@@ -377,8 +378,10 @@ fn decode_frame_with(
     RgbaImage::new(u32::from(h.width), u32::from(h.height), rgba)
 }
 
-/// 0x479180: named chunk 0 base image plus optional named 8x8 BGRA replacement chunks.
-/// Decode a part in file order, including shadowed or empty names.
+/// Decodes a PB2A type-6 sub-image by chunk index in file order (including shadowed or empty names).
+///
+/// Chunk `0` is the base image; subsequent chunks apply 8x8 BGRA tile replacements on top of it.
+// Original multipart decoder: 0x479180.
 pub fn decode_part_index(raw: &[u8], index: usize) -> Result<RgbaImage, FormatError> {
     let h = Header::parse(raw)?;
     if h.kind != 6 || index >= h.count as usize {

@@ -22,7 +22,7 @@ pub struct Header {
 }
 
 impl Header {
-    /// Parses and validates an MV2X header against research bounds.
+    /// Parses and bounds-checks an `MV2X` audio header.
     pub fn parse(raw: &[u8]) -> Result<Self, FormatError> {
         if raw.len() < HEADER_SIZE || raw.len() > MAX_PAYLOAD || raw.get(..4) != Some(b"MV2X") {
             return Err(FormatError("expected bounded MV2X audio header"));

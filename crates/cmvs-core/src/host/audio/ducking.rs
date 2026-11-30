@@ -1,4 +1,5 @@
-//! Voice-triggered BGM gain state machine (0x140087df0), independent of devices.
+//! Device-independent voice-triggered BGM gain ducking state machine.
+// Original mixer state machine: 0x140087df0.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceDuckingSettings {
@@ -59,7 +60,12 @@ impl Default for VoiceDucking {
 }
 
 impl VoiceDucking {
-    /// 0x140087d60: pending values replace earlier pending values, not active ones.
+    /// Queues new ducking settings (clamping `percent` to `100`) to take effect on the next
+    /// [`Self::update`] tick in the idle state (after that tick's voice-activity check).
+    ///
+    /// Newer pending settings replace earlier pending values without interrupting an active
+    /// ducking cycle.
+    // 0x140087d60.
     pub fn configure(&mut self, mut settings: VoiceDuckingSettings) {
         settings.percent = settings.percent.min(100);
         self.pending = Some(settings);
@@ -69,8 +75,9 @@ impl VoiceDucking {
         self.gain
     }
 
-    /// One mixer iteration, with a wrapping millisecond clock. Like the original,
-    /// transitions do not consume leftover time in another state within this tick.
+    /// Advances the ducking state machine by one mixer tick using a wrapping millisecond clock.
+    ///
+    /// State transitions do not carry remaining elapsed time into the next state within the same tick.
     pub fn update(&mut self, now: u32, voices: &[VoiceActivity]) -> u32 {
         // Detection precedes committing pending parameters in the idle branch.
         let voice = voices

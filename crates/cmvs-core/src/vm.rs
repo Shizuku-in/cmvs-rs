@@ -45,7 +45,9 @@ impl SystemResult {
     pub fn increments_repeat_counter(self) -> bool {
         self.0 & 0x2000 != 0
     }
-    /// The original VM consumes this byte count only when bit 14 is set.
+    /// Number of parameter stack bytes to pop when this result advances the PC.
+    ///
+    /// Returns `0` when bit 14 is clear.
     pub fn cleanup_bytes(self) -> usize {
         if self.advances_pc() {
             usize::from(self.0 as u8)
@@ -55,20 +57,23 @@ impl SystemResult {
     }
 }
 
-/// Frame operand address: the original adds or subtracts `(int)raw` to `(int)frame[depth]`
-/// (0x1400652e0/0x1400657b0), so raw values with bit 31 set reach the other side of the base.
+// Frame operand address: the original adds or subtracts `(int)raw` to `(int)frame[depth]`
+// (0x1400652e0/0x1400657b0), so raw values with bit 31 set reach the other side of the base.
 pub(crate) fn frame_offset(base: usize, raw: u32, below_base: bool) -> Option<usize> {
     let (base, raw) = (i64::try_from(base).ok()?, i64::from(raw as i32));
     let offset = if below_base { base - raw } else { base + raw };
     usize::try_from(offset).ok()
 }
 
-/// Previous contents of a stack word; None marks a byte that was never written.
+/// Previous contents of a stack word; `None` marks a byte that was never written.
 pub type StackWord = [Option<u8>; 4];
 
-/// Explicit byte stack: return flags encode byte counts, not counts of values.
-/// 0x0440/0x442 reserve bytes without writing them; the original leaves stale buffer
-/// contents there, which this model keeps unknown instead of guessing.
+/// Explicit byte-addressed VM parameter stack.
+///
+/// Reserved bytes that were never written remain unknown (`None`) rather than
+/// exposing uninitialized buffer contents.
+// Return flags encode byte counts, not counts of values.
+// 0x0440/0x0442 reserve bytes without writing them; the original leaves stale buffer contents.
 #[derive(Debug, Clone)]
 pub struct ParameterStack {
     bytes: Vec<Option<u8>>,
@@ -76,7 +81,7 @@ pub struct ParameterStack {
 }
 
 impl ParameterStack {
-    /// Caller chooses a bounded research policy; this does not infer original capacity.
+    /// Creates an empty parameter stack bounded to `limit` bytes.
     pub fn new(limit: usize) -> Self {
         Self {
             bytes: Vec::new(),
@@ -89,8 +94,11 @@ impl ParameterStack {
     pub fn push_u32(&mut self, value: u32) -> Result<(), FormatError> {
         self.reserve(value, 4)
     }
-    /// 0x0440/0x442 (0x140067930): write `value` at SP, then advance SP by `count` bytes.
-    /// Only the bytes below the new SP are kept; bytes past the first word stay unknown.
+    /// Writes `value` at the current stack pointer and advances it by `count` bytes.
+    ///
+    /// Only the bytes below the new stack pointer are retained; bytes beyond the
+    /// initial 4-byte word remain unknown.
+    // 0x0440/0x0442 (0x140067930).
     pub fn reserve(&mut self, value: u32, count: usize) -> Result<(), FormatError> {
         if self.limit.saturating_sub(self.bytes.len()) < count {
             return Err(FormatError("parameter stack limit"));

@@ -15,9 +15,12 @@ mod write;
 
 pub const CPZ7_HEADER_SIZE: usize = 72;
 
-/// Per-archive parameters in engine argument order (reverse of startup pushes).
-/// AOITORI uses zeros. REALIVE, SEISHUNF and KUNADO obtain these four values
-/// from their respective startup archive registrations; the decoder is identical.
+/// Per-archive key derivation parameters in archive-registration order.
+///
+/// Archives without custom startup parameters use all zeroes; the decoder itself is identical
+/// across titles.
+// Engine argument order (reverse of startup pushes). AOITORI uses zeros; REALIVE, SEISHUNF and
+// KUNADO obtain these four values from their respective startup archive registrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cpz7Parameters {
     pub directory_step_xor: u32,
@@ -293,7 +296,8 @@ impl Cpz7Index {
         Ok(bytes)
     }
 
-    /// The stored checksum covers encrypted bytes, as confirmed against AOITORI assets.
+    /// Reads entry `index` (decrypting when encrypted), verifying the stored checksum over the on-disk bytes.
+    // Confirmed against AOITORI assets that the stored checksum covers encrypted bytes.
     pub fn read_entry_verified<R: Read + Seek>(
         &self,
         reader: &mut R,

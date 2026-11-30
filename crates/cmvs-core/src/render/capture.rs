@@ -28,10 +28,12 @@ pub struct ScreenCapture {
 }
 
 impl ScreenCapture {
-    /// 0x14006c6e0 -> 0x14003c180 -> 0x1400330a0. SP-4 existing parent slot,
-    /// SP-8 negative; reads the device immediately, result 0 = success, returns 0x4008.
-    /// Validate/read first so an unsupported readback can be retried with the old
-    /// image intact, rather than reproducing the original's empty partial image.
+    /// Handles a pending immediate screen-capture command (`0x203d`/`0x203e`), copying the device frame into the target object.
+    ///
+    /// Validates arguments and polls `backend` before mutating the scene so an unavailable
+    /// readback can be retried without disturbing the existing object image.
+    // 0x14006c6e0 -> 0x14003c180 -> 0x1400330a0: SP-4 existing parent slot, SP-8 negative,
+    // result 0 = success, returns 0x4008.
     pub fn try_immediate(
         &self,
         vm: &mut Machine,
@@ -83,8 +85,8 @@ impl ScreenCapture {
     pub fn image(&self) -> Option<&RgbaImage> {
         self.image.as_ref()
     }
-    /// 0x1400157b0 with SAM_IMAGE_MODE = 0 (+11104): frees an earlier capture, reads the
-    /// device-sized frame (0x14001ca00 forces alpha 0xff) and clears the request.
+    /// Stores a rendered device frame as the deferred capture (forcing alpha to `0xff`) and clears the capture request flag.
+    // 0x1400157b0 with SAM_IMAGE_MODE = 0 (+11104); 0x14001ca00 forces alpha 0xff.
     pub fn take(&mut self, frame: RgbaImage) -> Result<(), crate::FormatError> {
         self.image = Some(opaque(frame)?);
         self.requested = false;

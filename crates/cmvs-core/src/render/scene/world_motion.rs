@@ -10,18 +10,22 @@ use crate::{
 
 pub const WORLD_MOTION_KEYS: usize = 8;
 
-/// 24-byte entry at +28 + 24 * index, written by 0x1400254e0.
+/// One keyframe in a [`WorldMotion`] 3D track.
+// 24-byte entry at +28 + 24 * index, written by 0x1400254e0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MotionKey {
     pub next: i32,
-    /// Target XYZ as original f32 bits. Relative mode still snaps to these on completion.
+    /// Target XYZ coordinates stored as raw `f32` bit patterns. Relative mode still snaps to these
+    /// coordinates on completion.
     pub xyz: [u32; 3],
-    /// Low byte selects interpolation; bit 0x8000 selects relative linear interpolation.
+    /// Low byte selects interpolation (upper 16 bits carry amplitude/cycles for sine modes); bit
+    /// `0x8000` selects relative interpolation for linear mode (and legacy sine-ease mode).
     pub mode: u32,
     pub duration: u32,
 }
 
-/// Header +4..+24, initialized only by 0x140025530; absent after construction.
+/// Active playback state for a [`WorldMotion`] track.
+// Header +4..+24, initialized only by 0x140025530; absent after construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MotionPlayback {
     pub base: [u32; 3],
@@ -30,10 +34,14 @@ pub struct MotionPlayback {
     pub elapsed: u32,
 }
 
-/// 0xdc-byte track, constructor 0x1400253e0 clears playing and eight entries only.
+/// Keyframed 3D world-space motion track for a scene object.
+///
+/// `playback` stays `None` until playback starts.
+// 0xdc-byte track, constructor 0x1400253e0 clears playing and eight entries only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldMotion {
-    /// cmvs-20070119 0x40f710: sine ease and linear motion with X sway.
+    /// Enables legacy early-engine sine-ease and linear-with-X-sway interpolation modes.
+    // cmvs-20070119 0x40f710: sine ease and linear motion with X sway.
     pub legacy_20070119: bool,
     pub playback: Option<MotionPlayback>,
     pub keys: [MotionKey; WORLD_MOTION_KEYS],

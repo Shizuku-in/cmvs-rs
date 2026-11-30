@@ -1,31 +1,38 @@
-//! Pitch-preserving voice time compression for 0x20af, from cmvs-20160201 x64:
-//! setup 0x14008a3e0, input request 0x14008a5d0 and chunk processing 0x14008a630.
-//! Positions keep the original's unsigned 32-bit arithmetic; reads past the valid
-//! input and never-written output samples are zero where the original reuses stale
-//! buffer contents.
+//! Pitch-preserving voice time compression for variable-rate voice playback.
+//!
+//! Reads past the end of valid input and unwritten output samples are zero-filled.
+// CMVS 0x20af (cmvs-20160201 x64): setup 0x14008a3e0, input request 0x14008a5d0,
+// chunk processing 0x14008a630. Positions keep unsigned 32-bit arithmetic; unwritten
+// samples are zeroed where the original reused stale buffer contents.
 use crate::FormatError;
 
-/// 0x40000-byte float buffers for input (+0) and output (+16).
+// 0x40000-byte float buffers for input (+0) and output (+16).
 const BUFFER_SAMPLES: usize = 0x40000 / 4;
-/// 0x20000-byte 16-bit result buffer (+32).
+// 0x20000-byte 16-bit result buffer (+32).
 const RESULT_SAMPLES: usize = 0x20000 / 2;
 
-/// Device mixer format (0x140089640): rate +2280 and stereo 16-bit chunk +2284.
+/// Audio device mixer sample rate and stereo 16-bit chunk size.
+// Device mixer format (0x140089640): rate +2280 and stereo 16-bit chunk +2284.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceMixer {
     pub device_rate: u32,
-    /// None when SOUND_BUFFER is outside 0..3 and the device leaves +2284 unset.
+    /// Stereo 16-bit mixer chunk size in bytes, or `None` when `SOUND_BUFFER` is outside `0..=3`.
+    // None when SOUND_BUFFER is outside 0..3 and the device leaves +2284 unset.
     pub chunk_bytes: Option<u32>,
 }
-/// Both keys default to 0 in 0x140011320's GetPrivateProfileIntA reads.
+/// Defaults to `SOUND_QUALITY = 0` (`22050` Hz) and `SOUND_BUFFER = 0`.
+// Both keys default to 0 in 0x140011320's GetPrivateProfileIntA reads.
 impl Default for VoiceMixer {
     fn default() -> Self {
         Self::from_ini(0, 0)
     }
 }
 impl VoiceMixer {
-    /// 0x14000aa0b: SOUND_QUALITY 0 selects 22050 Hz, otherwise 44100. 0x140089870:
-    /// SOUND_BUFFER 0..3 selects 0x1800/0x2000/0x3000/0x4000 bytes, halved at 22050 Hz.
+    /// Selects device sample rate and chunk size from `[SOUND_INFO]` `SOUND_QUALITY` and `SOUND_BUFFER`.
+    ///
+    /// `quality == 0` selects `22050` Hz, otherwise `44100` Hz. `buffer` values `0..=3`
+    /// select `0x1800`, `0x2000`, `0x3000`, or `0x4000` bytes (halved at `22050` Hz).
+    // 0x14000aa0b (SOUND_QUALITY) and 0x140089870 (SOUND_BUFFER).
     pub fn from_ini(quality: i32, buffer: i32) -> Self {
         let device_rate = if quality == 0 { 22050 } else { 44100 };
         let chunk = match buffer {
@@ -46,8 +53,10 @@ impl VoiceMixer {
             }),
         }
     }
-    /// 0x1400892f0: mono byte count asked of a voice per chunk, after the 22050/44100
-    /// adjustment; other file rates are left unadjusted, as in the original.
+    /// Mono byte count requested from a voice decoder per mixer chunk for `file_rate`.
+    ///
+    /// Adjusts between `22050` Hz and `44100` Hz; other file sample rates are left unadjusted.
+    // 0x1400892f0.
     pub fn mono_request(self, file_rate: u32) -> Option<u32> {
         let mut bytes = self.chunk_bytes? >> 1;
         if self.device_rate == 22050 {
@@ -73,17 +82,20 @@ pub struct VoiceCompressor {
     output: Vec<f32>,
     out_pos: u32,
     out_end: u32,
-    /// +40: bytes asked of the decoder for this chunk.
+    // +40: bytes asked of the decoder for this chunk.
     requested: u32,
-    /// +44: the decoder has not yet returned short.
+    // +44: the decoder has not yet returned short.
     flowing: bool,
-    /// +48: polled by the mixer, which then frees the compressor.
+    // +48: polled by the mixer, which then frees the compressor.
     ended: bool,
 }
 
 impl VoiceCompressor {
-    /// 0x140088730..0x14008875b attaches it to mono sounds with 1.1 <= rate <= 3.0
-    /// (single precision, so NaN never attaches).
+    /// Creates a compressor for mono streams with playback `rate` in `1.1..=3.0`.
+    ///
+    /// Returns `Ok(None)` for non-mono audio (`channels != 1`), rates outside `1.1..=3.0`, or
+    /// `NaN`, and `Err` if `sample_rate` falls outside supported lag bounds.
+    // 0x140088730..0x14008875b attaches it to mono sounds with 1.1 <= rate <= 3.0.
     pub fn new(rate: f32, sample_rate: u32, channels: u16) -> Result<Option<Self>, FormatError> {
         if channels != 1 || !(1.1..=3.0).contains(&rate) {
             return Ok(None);
@@ -115,7 +127,9 @@ impl VoiceCompressor {
     pub fn ended(&self) -> bool {
         self.ended
     }
-    /// 0x14008a5d0: decoder bytes to read before processing `need` output bytes.
+    /// Records and returns how many decoded PCM bytes should be read before calling
+    /// [`Self::process`] for `need` output bytes (used by `process` to detect short reads / EOF).
+    // 0x14008a5d0.
     pub fn request(&mut self, need: u32) -> u32 {
         let buffered = 2 * self.out_end.wrapping_sub(self.out_pos);
         self.requested =
@@ -140,8 +154,11 @@ impl VoiceCompressor {
         ))? = value;
         Ok(())
     }
-    /// 0x14008a630: `need` output bytes from the `decoded` 16-bit samples the decoder
-    /// returned for the last request. Samples the original leaves stale are zero.
+    /// Produces `need / 2` `i16` output samples (`need & !1` bytes) from the `decoded` samples
+    /// returned for the last [`Self::request`].
+    ///
+    /// Unwritten trailing samples are zero-filled.
+    // 0x14008a630; samples the original leaves stale are zeroed.
     pub fn process(&mut self, need: u32, decoded: &[i16]) -> Result<Vec<i16>, FormatError> {
         let decoded_bytes = u32::try_from(decoded.len() * 2)
             .map_err(|_| FormatError("decoded voice chunk exceeds research limit"))?;

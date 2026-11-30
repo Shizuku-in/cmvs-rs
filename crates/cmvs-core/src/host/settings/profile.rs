@@ -13,7 +13,8 @@ pub struct DisplayPreferences {
     pub fullscreen: bool,
     pub aspect_mode: u32,
     pub aspect_scaling: bool,
-    /// Requested device +112 mode before the backend capability fallback.
+    /// Requested presentation filter mode before backend capability fallback.
+    // Device +112.
     pub render_mode: u32,
 }
 impl Default for DisplayPreferences {

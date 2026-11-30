@@ -2,8 +2,10 @@
 //! Preserve AND/XOR semantics; not every legacy cursor can be represented by RGBA.
 use crate::FormatError;
 
-/// 0x140019430 / 0x140056530: inactivity uses logical pointer changes and a u32
-/// millisecond clock. Mode zero suspends automatic changes, retaining visibility.
+/// Automatic cursor hide/show tracker driven by logical pointer movement and a `u32` millisecond clock.
+///
+/// Mode `0` suspends automatic visibility changes while preserving current visibility.
+// Original inactivity tracker: 0x140019430 / 0x140056530.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorVisibility {
     position: [i32; 2],

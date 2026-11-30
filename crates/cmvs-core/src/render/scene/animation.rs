@@ -1,25 +1,28 @@
-//! Draw-state frame animation, shared by window and scene commands; addresses are hash-bound.
+//! Draw-state sprite-sheet frame animation shared by scene and window objects.
+// Hash-bound addresses refer to the documented base binary.
 use super::SceneHost;
 use crate::{vm::bytecode::DecodeError, vm::dispatch::Call, vm::evaluate::error};
-/// Frame entries in the 0x510-byte animation object (0x140026060 zeroes them all).
+/// Number of frame entries in an [`Animation`] table (`64`).
+// 0x510-byte animation object (0x140026060 zeroes all entries).
 pub const ANIMATION_FRAMES: usize = 64;
 
-/// One 20-byte entry at animation +16 + 20 * index, written by 0x1400261b0.
+/// One frame entry in an [`Animation`] sequence.
+// 20-byte entry at animation +16 + 20 * index, written by 0x1400261b0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnimationFrame {
-    /// Entry +0: the frame 0x1400262b0 moves to next; negative ends the animation and -2
-    /// also marks the object for disposal (0x14003d0c0 sets +14500).
+    /// Next frame index; negative ends the animation, and `-2` also marks the owning object for disposal.
+    // Entry +0 (0x1400262b0; -2 triggers disposal +14500 in 0x14003d0c0).
     pub next: i32,
-    /// Entry +4..+14: source x, y, width, height and origin x, y copied into draw words 2..8
-    /// (origin only when non-negative).
+    /// Source rectangle `[x, y, width, height]` and draw origin `[ox, oy]` (origin applied only when non-negative).
+    // Entry +4..+14, copied into draw words 2..8.
     pub words: [i16; 6],
-    /// Entry +16: milliseconds before moving on, compared unsigned with the elapsed time.
+    /// Frame display duration in milliseconds (compared unsigned against elapsed time).
+    // Entry +16.
     pub duration: u32,
 }
 
-/// The draw state +136 frame animation (0x21cf/0x21ef). Header words: +0 playing, +4 start frame,
-/// +8 current frame, +12 elapsed milliseconds. Only playing/entries are initialized by
-/// the original constructor. Inactive header placeholders are never read before start().
+/// Frame-by-frame sprite animation attached to a [`DrawState`](super::DrawState).
+// DrawState +136 (0x21cf/0x21ef): +0 playing, +4 start, +8 current, +12 elapsed ms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Animation {
     pub playing: bool,

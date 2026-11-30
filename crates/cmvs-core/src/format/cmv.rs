@@ -23,7 +23,8 @@ pub struct CmvHeader {
     pub resource_offset: u32,
     pub file_size: u32,
     pub unused: u32,
-    /// The player decodes frames whose index is below this value (0x140037900).
+    /// Exclusive upper bound on frame sequence indices decoded by the movie player.
+    // Original frame limit check: 0x140037900.
     pub max_sequence: u32,
     /// Frame rate as `rate / rate_time` frames per second.
     pub rate: u32,
@@ -47,11 +48,12 @@ pub struct CmvEntry {
 pub struct CmvIndex {
     pub header: CmvHeader,
     pub entries: Vec<CmvEntry>,
-    /// CMV8 (0x1400390b0 type 4) frames are 32-bit JBPE images with alpha; CMV6 frames are
-    /// opaque 24-bit JBPD images.
+    /// `true` for CMV8 containers carrying 32-bit `JBPE` frames with alpha; `false` for opaque
+    /// containers (24-bit `JBPD` in CMV6, or `JBP1` when [`Self::jbp1`] is `true`).
+    // CMV8 = 0x1400390b0 type 4.
     pub alpha: bool,
-    /// CMV3 (cvns-20090203 op.cmv) and CMV4 (cmvs-20070119 op.cmv) keep the 44-byte CMV6
-    /// container with opaque JBP1 frames; those players check no container signature.
+    /// `true` for CMV3/CMV4 containers carrying opaque `JBP1` frames inside the 44-byte CMV header layout.
+    // CMV3 (cvns-20090203 op.cmv) and CMV4 (cmvs-20070119 op.cmv); those players check no container signature.
     pub jbp1: bool,
 }
 

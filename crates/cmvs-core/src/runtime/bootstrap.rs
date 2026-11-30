@@ -27,7 +27,9 @@ impl Bootstrap {
     pub fn archive_parameters(&self) -> &BTreeMap<(u16, u32), Cpz7Parameters> {
         &self.archive_parameters
     }
-    /// CVNS 0x210b..0x210d as recorded so far, over the constructor defaults.
+    /// Returns CVNS persistent variable start indices (`0x210b..=0x210d`) recorded so far,
+    /// overlaid on default starts.
+    // Overlays constructor defaults.
     pub fn cvns_persistent_starts(&self) -> crate::format::system_save::PersistentStarts {
         use crate::vm::cvns::cmd;
         let mut starts = crate::format::system_save::PersistentStarts::default();

@@ -465,7 +465,10 @@ pub(crate) fn truncate(value: f32) -> i32 {
     }
 }
 
-/// Bounded research state. Missing variables are unknown, not implicitly zero.
+/// Bounded VM variable and expression-result state.
+///
+/// Variables that have not been written remain unknown (`None`) rather than
+/// defaulting implicitly to zero.
 #[derive(Clone)]
 pub struct State {
     integers: WordBank<i32>,
@@ -473,11 +476,11 @@ pub struct State {
     floats: WordBank<u32>,
     strings: Vec<Option<Vec<u8>>>,
     system_integers: [Option<u32>; 7],
-    /// Float system result slots 7..10 (+82844..+82856) as raw f32 bits.
+    // Float system result slots 7..10 (+82844..+82856) as raw f32 bits.
     system_float_bits: [Option<u32>; 4],
     integer_limit: u32,
     bit_limit: u32,
-    /// String variable slots: 128 in CMVS, 256 in CVNS (cvns-20090203 0x469cd0/0x469d00).
+    // String variable slots: 128 in CMVS, 256 in CVNS (cvns-20090203 0x469cd0/0x469d00).
     string_slots: u32,
     string_buffer: Vec<u8>,
     pub result: Option<u32>,
@@ -524,7 +527,7 @@ impl Default for State {
 }
 
 impl State {
-    /// Limits are research policy, not assertions about all CMVS versions.
+    /// Creates an empty VM state with caller-chosen integer and bit bank bounds.
     pub fn new(integer_limit: u32, bit_limit: u32) -> Self {
         Self {
             integers: WordBank::default(),
@@ -544,7 +547,8 @@ impl State {
     pub fn integer(&self, index: u32) -> Option<i32> {
         self.integers.get(index)
     }
-    /// Integer system result slots +82816..+82840, distinct from expression result +82812.
+    /// Reads integer system result slot `0..=6`, distinct from [`Self::result`].
+    // Engine integer system result slots +82816..+82840, distinct from expression result +82812.
     pub fn system_integer(&self, index: u32) -> Option<u32> {
         self.system_integers.get(index as usize).copied().flatten()
     }
@@ -556,7 +560,7 @@ impl State {
         *slot = Some(value);
         Ok(())
     }
-    /// Float system result slot 7..10 as raw f32 bits.
+    /// Reads float system result slot `7..=10` as raw `f32` bits.
     pub fn system_float_bits(&self, index: u32) -> Option<u32> {
         self.system_float_bits
             .get((index as usize).wrapping_sub(7))
@@ -609,7 +613,9 @@ impl State {
     pub fn string(&self, index: u32) -> Option<&[u8]> {
         self.strings.get(index as usize).and_then(Option::as_deref)
     }
-    /// The 1024-byte accumulator at +82864, cleared by every 0x0201 evaluation.
+    /// String expression accumulator payload bytes (up to 1023 bytes, excluding any trailing NUL),
+    /// cleared on each string evaluation.
+    // Engine 1024-byte NUL-terminated accumulator at +82864, cleared by every 0x0201 evaluation.
     pub fn string_buffer(&self) -> &[u8] {
         &self.string_buffer
     }

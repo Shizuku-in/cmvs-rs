@@ -26,29 +26,66 @@ pub(crate) use visual::RESTORE_PIXELS;
 pub use visual::{SavedImage, SavedScene, SavedWindow, VisualPreview, VisualSnapshot};
 pub use vm_state::VmSnapshot;
 
-/// Supported snapshot text and scene layouts. Special image/effect records remain
-/// bounded by their own decoders; a layout does not grant support for unknown records.
+/// Snapshot wire layout selecting record versions and object-table bounds.
+///
+/// Special image and effect records remain bounded by their own decoders; selecting a
+/// layout does not grant support for unknown record tags or payloads.
+///
+/// # CMVS Layout Matrix
+///
+/// | Variant | Text | Window | Scene / Image / Draw | Child slots | Table tier | Notable differences |
+/// | --- | --- | --- | --- | ---: | --- | --- |
+/// | [`Self::TextV1SceneLegacy`] | v1 | v1 (16 btns) | legacy / v1 / v1 | 256 | narrow | 2 camera records, single BGM (`0x300`), button v1 |
+/// | [`Self::TextV1SceneV1`] | v1 | v1 (16 btns) | v1 / v2 / v3 | 256 | narrow | movie v2, single BGM (`0x300`), button v1 |
+/// | [`Self::TextV1SceneV2`] | v1 | v1 (16 btns) | v2 / v3 / v4 | 256 | narrow | movie v4, paired BGM (`0x304`), button v1 |
+/// | [`Self::TextV1SceneV2Collision`] | v1 | v1 (16 btns) | v2 / v3 / v4 | 256 | narrow | adds `0x749` collision chunks, paired BGM, button v1 |
+/// | [`Self::TextV2WindowV2`] | v2 | v2 (16 btns) | v3 / v3 / v4 | 256 | narrow | window logical size, `0x749`, button v2 |
+/// | [`Self::TextV2`] | v2 | v3 (32 btns) | v3 / v3 / v4 | 768 | wide | full v3 windows, `0x749`, button v2 |
+/// | [`Self::TextV3`] | v3 | v3 (32 btns) | v3 / v3 / v4 | 768 | wide | adds 208-byte text line-break block |
+/// | [`Self::TextV3SceneV4`] | v3 | v3 (32 btns) | v4 / v3 / v4 | 1024 | wide | compact 5-word scene header |
+///
+/// *Narrow* tables allow 8 text objects, 4 windows, 32-frame v1 draw animations, and omit
+/// `0x6e0`/`0x8c8` records; *wide* tables allow 12 text objects, 8 windows, 64-frame v2 draw
+/// animations, include `0x6e0`, and allow optional `0x8c8` records.
+///
+/// [`Self::CvnsCsp1`] uses the separate CVNS `CSP1` record schema (`0xa00..=0xa09`) decoded
+/// through [`CvnsSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotLayout {
-    /// Inspected 20070119: unversioned scene header, image/draw/text v1.
+    /// Legacy CMVS layout: text v1, window v1, unversioned scene (image v1, draw v1),
+    /// single BGM (`0x300`), and narrow tables (256 child slots).
+    // Inspected cmvs-20070119.
     TextV1SceneLegacy,
-    /// Inspected 20071117: text/window/scene v1, draw v3 and a single BGM name.
+    /// Early CMVS layout: text v1, window v1, scene v1 (image v2, draw v3, movie v2),
+    /// single BGM (`0x300`), and narrow tables (256 child slots).
+    // Inspected cmvs-20071117.
     TextV1SceneV1,
-    /// Inspected 20080719: text/window v1, scene v2, draw/movie v4, paired BGM.
+    /// CMVS layout: text v1, window v1, scene v2 (image v3, draw v4, movie v4),
+    /// paired BGM (`0x304`), and narrow tables (256 child slots).
+    // Inspected cmvs-20080719.
     TextV1SceneV2,
-    /// MEMORIA: scene v2 additionally carries the 0x749 collision mesh chunk.
+    /// CMVS layout: text v1, window v1, scene v2 with `0x749` collision chunks
+    /// (image v3, draw v4), paired BGM (`0x304`), and narrow tables (256 child slots).
+    // MEMORIA.
     TextV1SceneV2Collision,
-    /// NATSUUTA: text v2, window v2 (logical size, sixteen buttons), scene v3 with the
-    /// 0x749 collision chunk and button v2, within MEMORIA's object tables (eight texts,
-    /// four windows, no 0x6e0 or 0x8c8), 256 child slots and v1 draw animations.
+    /// Transitional CMVS layout: text v2, window v2 (logical size, 16 buttons), scene v3
+    /// with `0x749` collision chunks, button v2, and narrow tables (256 child slots).
+    // NATSUUTA (within MEMORIA's object tables, no 0x6e0 or 0x8c8).
     TextV2WindowV2,
+    /// Standard CMVS v2 layout: text v2, window v3 (32 buttons), scene v3 with `0x749`
+    /// collision chunks, button v2, and wide tables (768 child slots).
     TextV2,
+    /// Standard CMVS v3 layout: text v3 (with 208-byte line-break block), window v3 (32 buttons),
+    /// scene v3, button v2, and wide tables (768 child slots).
     TextV3,
-    /// Text v3, scene v4 with 1024 child slots (REALIVE and verified later builds).
+    /// Late CMVS layout: text v3, window v3 (32 buttons), scene v4 (compact 5-word header),
+    /// button v2, and wide tables (1024 child slots).
+    // REALIVE and verified later builds.
     TextV3SceneV4,
-    /// Inspected `cvns-20040515` / `cvns-20040730` / `cvns-20050216` / `cvns-20050727` / `cvns-20090203`:
-    /// CSP1 snapshots with dynamic local variable bounds (`PersistentStarts`) and CVNS 2D
-    /// scene/message/audio state (`0xa00..=0xa09`).
+    /// CVNS `CSP1` layout: text v3 (allowing 4096-glyph capacity), dynamic local-variable
+    /// bounds ([`PersistentStarts`](crate::format::system_save::PersistentStarts)), and CVNS 2D
+    /// scene, message, and audio records (`0xa00..=0xa09`).
+    // Inspected cvns-20040515 / cvns-20040730 / cvns-20050216 / cvns-20050727 / cvns-20090203.
     CvnsCsp1,
 }
 impl SnapshotLayout {
@@ -93,7 +130,8 @@ fn unique_body<'a>(
     Ok(&bytes[record.body.clone()])
 }
 
-/// The original fixed buffer at engine +11176; larger streams would overflow it on load.
+/// Maximum decoded snapshot stream length (3 MiB), matching the engine's fixed snapshot buffer.
+// Original fixed buffer at engine +11176; larger streams would overflow it on load.
 pub const MAX_SNAPSHOT: usize = 0x30_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +146,8 @@ pub enum Framing {
     StringPair,
 }
 
-/// Framing of every tag emitted by the writer; the loader 0x140069fd0 reads the same layout.
+/// Returns the record framing used for snapshot `tag`, or `None` for unknown tags.
+// Loader 0x140069fd0 reads the same layout emitted by the writer.
 pub fn framing(tag: u16) -> Option<Framing> {
     Some(match tag {
         0x100..=0x10b | 0x112..=0x115 | 0x200..=0x203 | 0x240 | 0x241 | 0x248 | 0x300 => {
@@ -211,8 +250,11 @@ pub fn parse_records(bytes: &[u8]) -> Result<Vec<SnapshotRecord>, FormatError> {
     Ok(records)
 }
 
-/// The engine snapshot buffer +11176 with the CSV2 header it prepared at +11204 and the
-/// main script memory image (+16592) the slot writer packs as section 2.
+/// Captured gameplay snapshot payload ready to be written into a save slot.
+///
+/// Holds the prepared 600-byte save header, the encoded snapshot record stream (section 0),
+/// and the main script memory image (section 2).
+// Engine snapshot buffer +11176, prepared CSV2 header +11204, main script memory image +16592.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedSave {
     pub header: [u8; crate::format::save::HEADER_SIZE],
@@ -222,13 +264,16 @@ pub struct CapturedSave {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SaveImage {
-    /// Original buffer is still null; its save writer returns without writing.
+    /// No snapshot has been captured; save slot writes return without writing.
+    // Original buffer pointer is null.
     #[default]
     Absent,
-    /// The original captured an image here; this research host did not build it.
-    /// Save writers must fail explicitly rather than write a fabricated snapshot.
+    /// A snapshot capture point occurred while snapshot building was disabled by policy.
+    ///
+    /// Save writers fail explicitly rather than emitting a fabricated snapshot.
     Unavailable { script: Vec<u8>, pc: usize },
-    /// A complete snapshot, built at 0x2080/0x22b2 or loaded from a slot.
+    /// A complete snapshot captured during execution or loaded from a save slot.
+    // Built at 0x2080/0x22b2 or loaded from a slot.
     Captured(Box<CapturedSave>),
 }
 
@@ -249,9 +294,10 @@ impl SaveImage {
         Ok(())
     }
 
-    /// Applies 0x140069270's only VM-visible effect without building the image:
-    /// bit 0 is set for the captured copy, then cleared in live state.
-    /// The variable change-tracking flag it may raise is not modeled.
+    /// Applies the snapshot command's live VM side effect (clearing bit `0`) without building a snapshot image.
+    ///
+    /// Marks the capture slot as [`SaveImage::Unavailable`].
+    // Applies 0x140069270's only VM-visible effect: bit 0 is set in the captured copy then cleared live.
     pub fn capture_unavailable(&mut self, vm: &mut Machine) -> Result<(), &'static str> {
         vm.state_mut().set_bit(0, false)?;
         *self = Self::Unavailable {
@@ -262,8 +308,8 @@ impl SaveImage {
     }
 }
 
-/// +11840: appended to save labels by the snapshot writer and stored as record 0x100.
-/// Constructor 0x140016e20 starts it empty; 0x2162 replaces it.
+/// Script-defined save title appended to save labels and stored in snapshot record `0x100`.
+// Engine +11840; constructor 0x140016e20 starts it empty, 0x2162 replaces it.
 #[derive(Debug, Default)]
 pub struct SaveTitle(Vec<u8>);
 
@@ -271,7 +317,7 @@ impl SaveTitle {
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
-    /// Record 0x100.
+    // Record 0x100.
     pub(crate) fn restore(&mut self, title: Vec<u8>) {
         self.0 = title;
     }
@@ -294,11 +340,12 @@ impl SaveTitle {
     }
 }
 
-/// +11828/+11832/+11836: three words the snapshot writer copies into CSV2 header offsets
-/// 528/532/536, save loading (0x140081960) restores, and the save slot query 0x22bd
-/// (0x14007cf10) returns as system results 4..6 for menu scripts. No constructor or reset
-/// write was found, so they stay unknown until set. 0x22ba (+11832/+11836) is verified but
-/// not yet met on the real path.
+/// Three optional metadata words stored at save header offsets `528`, `532`, and `536`.
+///
+/// Returned to save-menu queries and populated on save load (CMVS clears the word at offset `532`
+/// to `0` on load; CVNS restores all three); values remain `None` until set by scripts or restored
+/// from a save.
+// Engine +11828/+11832/+11836; load 0x140081960, query 0x22bd (0x14007cf10), setters 0x22b9/0x22ba.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SaveInfo([Option<u32>; 3]);
 

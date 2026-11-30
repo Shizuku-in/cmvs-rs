@@ -1,5 +1,4 @@
-//! Bounded top-down straight-alpha image, explicit resource-preview compositor and an
-//! uncompressed PNG writer for research frame exports.
+//! Bounded top-down straight-alpha RGBA image, software compositor, and uncompressed PNG writer.
 use crate::{FormatError, MAX_PAYLOAD};
 use std::sync::{Arc, OnceLock};
 
@@ -367,9 +366,13 @@ impl RgbaImage {
     ) -> Result<(), FormatError> {
         self.draw_scaled(target, width, height, mode, false)
     }
-    /// `linear` selects the render mode 1 counterpart of StretchRect D3DTEXF_LINEAR
-    /// (0x140029320): texel centers, clamped edges and 8-bit weights over
-    /// premultiplied texels. It is a software filter, not a GPU-exact match.
+    /// Scales and composites this image into the visible viewport of a `width` x `height`
+    /// `0x00RRGGBB` pixel buffer using `mode` (leaving pixels outside the viewport untouched).
+    ///
+    /// When `linear` is `true`, uses software bilinear filtering with texel centers, clamped
+    /// edges, and 8-bit weights over premultiplied texels (a software approximation of GPU
+    /// linear stretch, not bit-identical to hardware filtering).
+    // Render mode 1 counterpart of StretchRect D3DTEXF_LINEAR (0x140029320).
     pub fn draw_scaled(
         &self,
         target: &mut [u32],
@@ -564,8 +567,7 @@ impl RgbaImage {
             }
         }
     }
-    /// RGBA8 PNG with filter 0 rows and stored (uncompressed) deflate blocks, so no
-    /// compression library is needed. Intended for exporting rendered research frames.
+    /// Encodes the image as an uncompressed RGBA8 PNG (filter `0` rows, stored DEFLATE blocks) with no external compression dependencies.
     pub fn to_png(&self) -> Vec<u8> {
         let row = self.width as usize * 4;
         let mut raw = Vec::with_capacity((row + 1) * self.height as usize);

@@ -327,8 +327,13 @@ impl MovieHost {
         }
         Ok(())
     }
-    /// Main loop 0x14000e400 updates slots before VM/scene effects. Decode the final
-    /// target only; each player's failed update retains its time/frame/image for retry.
+    /// Advances the scene clock and all active scene movie slots by `delta` milliseconds, decoding
+    /// each slot's final target frame when its frame index changes.
+    ///
+    /// Updates are applied in slot order after advancing the shared scene clock. On error, the
+    /// failing slot retains its prior timing, frame index, and bound scene image, while the scene
+    /// clock and any earlier slots have already advanced (retry the same tick with `delta = 0`).
+    // Main loop 0x14000e400 updates slots before VM/scene effects.
     pub fn advance_scene(
         &mut self,
         delta: u32,

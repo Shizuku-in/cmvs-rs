@@ -33,9 +33,11 @@ pub fn presentation_mode(fullscreen: bool, scaling: bool, aspect_mode: u32) -> u
     }
 }
 
-/// Host presentation policy only; script aspect modes remain restricted to 0..=3.
-/// cmvs-20070119 0x409b50 places the unscaled fullscreen canvas at (0, 0)
-/// when WINDOW_FULL_MOVE_USE is enabled, instead of centering it.
+/// Host-only presentation mode placing an unscaled fullscreen canvas at `(0, 0)` instead of centering it.
+///
+/// Script-visible aspect modes remain restricted to `0..=3`; this mode is selected by hosts
+/// when the legacy `WINDOW_FULL_MOVE_USE` option is active.
+// cmvs-20070119 0x409b50.
 pub const UNSCALED_ORIGIN: u32 = 4;
 
 pub fn presentation_mode_with_full_move(
@@ -61,9 +63,11 @@ pub struct Viewport {
     target: [u32; 2],
 }
 impl Viewport {
-    /// 0x14001a360 fullscreen branch: 13-bit scale, unsigned contain and signed
-    /// cover centering. Mode zero keeps native size when it fits; invalid modes
-    /// must be normalized by the command/backend before constructing a viewport.
+    /// Computes the destination presentation rectangle mapping `source` into `target` for presentation `mode`.
+    ///
+    /// Uses 13-bit fixed-point scaling with unsigned contain centering and signed cover centering.
+    /// Mode `0` preserves native size when it fits; invalid modes must be normalized beforehand.
+    // Original fullscreen branch: 0x14001a360.
     pub fn new(source: [u32; 2], target: [u32; 2], mode: u32) -> Result<Self, FormatError> {
         if source.contains(&0)
             || target.contains(&0)

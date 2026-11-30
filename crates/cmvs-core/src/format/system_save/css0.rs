@@ -10,8 +10,10 @@ const BIT_BYTES: u32 = 0x8000;
 const INTEGERS: u32 = 4096;
 const STRINGS: u32 = 256;
 
-/// First persistent bit, integer and string. Constructor 0x41f320 defaults them to
-/// 0x1000, 0x400 and 0x20 until CVNS 0x210b..0x210d run.
+/// Starting indices of the persistent bit, integer, and string variable ranges in CVNS `CSS0`.
+///
+/// Defaults to bit `0x1000`, integer `0x400`, and string `0x20` until configured by script commands.
+// Constructor 0x41f320; updated by CVNS 0x210b..0x210d.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PersistentStarts {
     pub bit: u32,
@@ -118,8 +120,8 @@ pub struct Css0Parameters {
 }
 
 impl Css0Parameters {
-    /// Two CRT draws matching cvns-20090203 0x420460: `[546] = (u8)rand()`,
-    /// `[548] = (rand() & 0x7f) + 128`.
+    /// Draws obfuscation parameters from `random` using two consecutive CRT PRNG draws.
+    // Matches cvns-20090203 0x420460: [546] = (u8)rand(), [548] = (rand() & 0x7f) + 128.
     pub fn draw(random: &mut CrtRandom) -> Self {
         let key_add = random.next_value() as u8;
         let byte_add = (random.next_value() as u8 & 127) + 128;
@@ -251,7 +253,8 @@ impl Css0Save {
         Ok(candidate)
     }
 
-    /// Encodes a CSS0 `save000.dat` payload (cvns-20090203 0x420460).
+    /// Encodes a CVNS `CSS0` (`save000.dat`) system save payload.
+    // Original writer: cvns-20090203 0x420460.
     pub fn encode_state(
         state: &State,
         starts: PersistentStarts,

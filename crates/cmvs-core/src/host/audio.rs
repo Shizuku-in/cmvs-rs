@@ -7,38 +7,58 @@ pub use compress::{VoiceCompressor, VoiceMixer};
 pub use ducking::{VoiceActivity, VoiceDucking, VoiceDuckingSettings};
 use std::error::Error;
 
-/// Six SE channels at +1656, 52 bytes each (snapshot record 0x310); device channels 9..14.
+/// Number of CMVS sound-effect channels (mapped to device channels `9..=14`).
+// Six SE channels at +1656, 52 bytes each (snapshot record 0x310); device channels 9..14.
 pub const SE_CHANNELS: usize = 6;
-/// Four voice channels map to device channels 5..8 (0x140070650).
+/// Number of voice channels (mapped to device channels `5..=8`).
+// Four voice channels map to device channels 5..8 (0x140070650).
 pub const VOICE_CHANNELS: usize = 4;
-/// Independent prepared-sound pool in the inspected 2007 device.
+/// Number of independent preloaded sound slots supported by legacy builds.
+// Independent prepared-sound pool in the inspected 2007 device.
 pub const PRELOADED_SOUNDS: usize = 24;
-/// The file name occupies +1656..+1688 of each channel record.
+// The file name occupies +1656..+1688 of each channel record.
 const NAME_CAPACITY: usize = 31;
 
-/// Settings the original reads at startup (0x14000a3c0) from the registry `param` key or
-/// INI `[SOUND_INFO]`; defaults here are the constructor 0x140014e60 values.
+/// Startup audio switches and mixer volumes (nominal unity gain is `256`, though startup INI
+/// loading preserves raw unclamped `u32` words).
+///
+/// [`Default`] enables all categories at volume `256`; by contrast, [`AudioHost::from_ini`]
+/// falls back to `100` for missing `[SOUND_INFO]` volume keys.
+// Original startup loader: 0x14000a3c0 (registry `param` key or INI `[SOUND_INFO]`);
+// defaults match constructor 0x140014e60.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioSettings {
-    /// +1608, `SE_USE`; when false 0x20b0 records the channel without playing.
+    /// Whether sound-effect playback is enabled (`SE_USE`); when `false`, SE play/start commands
+    /// record channel state without playing (stop, fade-out, pause, gain, pan, and position
+    /// commands still reach the backend).
+    // +1608, `SE_USE`; when false 0x20b0 records the channel without playing.
     pub se_enabled: bool,
-    /// +1612 master volume on the 256 scale.
+    /// Master volume on the `256` scale.
+    // +1612.
     pub master: u32,
-    /// +1620 SE volume on the 256 scale.
+    /// Sound-effect volume on the `256` scale.
+    // +1620.
     pub se: u32,
-    /// +1600, copied into the BGM object +148 at startup (0x14000aa6e); when false,
-    /// 0x20a0/0x20a4 only update the object state.
+    /// Whether BGM playback is enabled; when `false`, BGM play, stop, and fade-out commands only
+    /// update [`BgmState`].
+    // +1600, copied into the BGM object +148 at startup (0x14000aa6e); when false,
+    // 0x20a0/0x20a4 only update the object state.
     pub bgm_enabled: bool,
-    /// +1616 BGM volume on the 256 scale.
+    /// BGM volume on the `256` scale.
+    // +1616.
     pub bgm: u32,
-    /// +1576 (menu item 0x807C). 0x140088b00 consults it only when the first BGM stream
-    /// is missing, to allow a second lookup root; the meaning is not verified further.
+    /// Secondary BGM fallback-root flag consulted only when the primary BGM stream is missing.
+    // +1576 (menu item 0x807C). 0x140088b00 consults it only when the first BGM stream
+    // is missing, to allow a second lookup root; the meaning is not verified further.
     pub bgm_flag_1576: u32,
-    /// +1628 movie volume on the 256 scale (0x20c0 uses (+1612 * +1628) >> 8).
+    /// Movie soundtrack volume on the `256` scale (combined with `master` via `(master * movie) >> 8`).
+    // +1628 (0x20c0 uses (+1612 * +1628) >> 8).
     pub movie: u32,
-    /// +1604; when false 0x20a6 only reports failure.
+    /// Whether voice playback is enabled; when `false`, voice play commands report failure.
+    // +1604; when false 0x20a6 only reports failure.
     pub voice_enabled: bool,
-    /// +1624 voice volume on the 256 scale.
+    /// Voice volume on the `256` scale.
+    // +1624.
     pub voice: u32,
 }
 impl Default for AudioSettings {
@@ -57,28 +77,45 @@ impl Default for AudioSettings {
     }
 }
 
-/// BGM object at engine +4464 (0xa8 bytes, constructor 0x140089fc0).
+/// Active BGM track state tracked by [`AudioHost`].
+// BGM object at engine +4464 (0xa8 bytes, constructor 0x140089fc0).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BgmState {
-    /// +0: first file; for 0x20a4 the decoder opens it together with `secondary`.
+    /// Primary BGM track resource name.
+    // +0: first file; for 0x20a4 the decoder opens it together with `secondary`.
     pub primary: Vec<u8>,
-    /// +64: second file (empty for 0x20a0); how the decoder combines the two is unverified.
+    /// Optional secondary BGM track resource name (empty for single-track playback).
+    // +64: second file (empty for 0x20a0); how the decoder combines the two is unverified.
     pub secondary: Vec<u8>,
-    /// +152: device channel 0 or 1 of the newest track.
+    /// Device channel (`0` or `1`) assigned to the most recent BGM track.
+    // +152.
     pub channel: u8,
-    /// +156.
+    /// Logical active-BGM flag tracked by [`AudioHost`] (not a live audio-device playback query).
+    ///
+    /// Set when a BGM play request is issued with BGM enabled, and cleared on stop or fade-out
+    /// even if the backend is still fading out; does not automatically become `false` when a
+    /// non-looping track finishes on the device.
+    // +156.
     pub playing: bool,
 }
 
-/// Channel record kept even while SE is disabled, so re-enabling can restart it (0x140017580).
+/// Retained state for a sound-effect channel.
+///
+/// Channel metadata is preserved even while SE output is disabled so re-enabling SE can restart it.
+// Original restart behavior: 0x140017580.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SeChannel {
     pub name: Vec<u8>,
-    /// +1688.
+    /// Whether the sound loops continuously.
+    // +1688.
     pub looped: bool,
-    /// +1692 raw script volume; positive values scale the effective volume by /256.
+    /// Raw script channel volume; positive values scale effective volume by `/ 256` in CMVS or
+    /// `/ 100` in CVNS (non-positive values leave base volume unscaled for regular SE, or mute
+    /// CVNS auxiliary SE).
+    // +1692.
     pub volume: i32,
-    /// +1704: 0x20b0's immediate-start flag; 0x20b1 sets this to true, 0x20b3 clears it.
+    /// Immediate-start / active flag updated by SE play, start, and stop commands.
+    // +1704: 0x20b0's immediate-start flag; 0x20b1 sets this to true, 0x20b3 clears it.
     pub flag: bool,
 }
 
@@ -93,7 +130,8 @@ pub struct SePlayback {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioRequest {
-    /// Device-wide software mixer gain on the 256 scale (cmvs-20070119 0x20a5).
+    /// Device-wide software mixer gain on the `256` scale.
+    // cmvs-20070119 0x20a5.
     SetMixerGain {
         gain: u32,
     },
@@ -135,7 +173,9 @@ pub enum AudioRequest {
     SetVolumes {
         channels: [Option<u32>; 15],
     },
-    /// 0x140088390 on device channel `channel + 9`.
+    /// Load (and optionally start) a sound effect on SE `channel` (`0..=5` on CMVS, device
+    /// channels `9..=14`; `0..=47` on CVNS, device channels `12..=59`).
+    // 0x140088390 on device channel `channel + 9` (CMVS) or `channel + 12` (CVNS).
     PlaySe {
         channel: u8,
         name: Vec<u8>,
@@ -143,58 +183,70 @@ pub enum AudioRequest {
         looped: bool,
         /// Prepare the sound and start it immediately when true.
         flag: bool,
-        /// 0x20ba SP-16 (0x20b0 passes 0): when starting immediately and nonzero,
-        /// 0x140088240 fades the sound in over this many milliseconds first.
+        /// Fade-in duration in milliseconds when starting immediately and nonzero.
+        // 0x20ba SP-16 (0x20b0 passes 0): 0x140088240 fades the sound in first.
         fade_in_ms: u32,
     },
-    /// 0x140088030: start a prepared device channel; an already active channel is unchanged.
+    /// Start a prepared SE channel; an already active channel is left unchanged.
+    // 0x140088030.
     StartSe {
         channel: u8,
         looped: bool,
     },
-    /// Hash-bound cmvs-20071117 0x20b4: restart even an active sound from its beginning.
+    /// Restart an SE channel from the beginning, even if it is already playing.
+    // Hash-bound cmvs-20071117 0x20b4.
     RestartSe {
         channel: u8,
         looped: bool,
     },
-    /// 0x140087910: stop and release the device channel's sound, prepared or active.
+    /// Stop and release a prepared or active SE channel immediately.
+    // 0x140087910.
     StopSe {
         channel: u8,
     },
-    /// 0x2241: stop and release device channel 15, separate from SE, voice and BGM.
+    /// Stop and release device channel 15, separate from SE, voice, and BGM channels.
+    // 0x2241.
     StopChannel15,
-    /// 0x20b6: 0x1400882d0 on device channel `channel + 9` fades the sound out over
-    /// `fade_ms` and releases it at the end; a no-op for an empty or already fading slot.
+    /// Fade an SE channel out over `fade_ms` milliseconds and release it when finished.
+    ///
+    /// A no-op for an empty or already fading channel.
+    // 0x20b6: 0x1400882d0 on device channel `channel + 9`.
     FadeOutSe {
         channel: u8,
         fade_ms: u32,
     },
-    /// 0x20a8: stop and release voice channel 0..3 (device channel +5).
+    /// Stop and release voice channel `0..=3` (device channel `channel + 5`).
+    // 0x20a8.
     StopVoice {
         channel: u8,
     },
-    /// 0x20a9: fade device channel +5 out, releasing it at the end.
+    /// Fade voice channel `0..=3` out over `fade_ms` milliseconds and release it when finished.
+    // 0x20a9 on device channel `channel + 5`.
     FadeOutVoice {
         channel: u8,
         fade_ms: u32,
     },
-    /// 0x20a6/0x20af: 0x140088390 on device channel `channel + 5` from the 0x2014 roots,
-    /// without loop, fade-in or fallback root; it releases the channel first and starts
-    /// the sound when `start` is set.
+    /// Load (and optionally start) a voice clip on voice channel `0..=3` (device channel `channel + 5`).
+    ///
+    /// Releases any previous sound on the channel first and starts playback immediately when `start` is set.
+    // 0x20a6/0x20af: 0x140088390 on device channel `channel + 5` from the 0x2014 roots,
+    // without loop, fade-in or fallback root.
     PlayVoice {
         channel: u8,
         name: Vec<u8>,
         volume: u32,
         start: bool,
-        /// f32 bits of the playback rate (1.0 for 0x20a6). Mono sounds at 1.1..=3.0 run
-        /// through `VoiceCompressor` in chunks of `mixer`.
+        /// `f32` bits of the playback rate (`1.0` for normal speed). Mono sounds at `1.1..=3.0`
+        /// run through [`VoiceCompressor`] in chunks of `mixer`.
         rate_bits: u32,
         mixer: VoiceMixer,
     },
-    /// 0x14008a240 with BGM enabled. With `fade_ms` 0 both BGM device channels 0 and 1
-    /// stop at once first; otherwise `previous` fades out over `fade_ms`. The track then
-    /// loads and starts on `channel` (fading in over `fade_ms`), and both channels get
-    /// `volume`. Load failures are not reported to the VM.
+    /// Start BGM playback on `channel`, crossfading from `previous` when `fade_ms > 0`.
+    ///
+    /// When `fade_ms == 0`, both BGM device channels (`0` and `1`) stop immediately before
+    /// loading the new track. Both channels receive `volume`, and load failures are not
+    /// reported to the VM.
+    // 0x14008a240 with BGM enabled.
     PlayBgm {
         channel: u8,
         previous: u8,
@@ -205,26 +257,34 @@ pub enum AudioRequest {
         looped: bool,
         flag_1576: u32,
     },
-    /// 0x14008a1c0 with BGM enabled: `channel` fades out over `fade_ms` (0x1400882d0, a no-op
-    /// when the slot is empty or already fading) and is released when the fade ends.
+    /// Fade BGM `channel` out over `fade_ms` milliseconds and release it when finished.
+    ///
+    /// A no-op when the slot is empty or already fading.
+    // 0x14008a1c0 -> 0x1400882d0 with BGM enabled.
     FadeOutBgm {
         channel: u8,
         fade_ms: u32,
     },
-    /// 0x14008a0a0 with BGM enabled: stop and release BGM device channels 0 and 1 at once
-    /// (0x140087910 each), the same as a 0x20a0/0x20a4 request without fade does first.
+    /// Stop and release both BGM device channels (`0` and `1`) immediately.
+    // 0x14008a0a0 -> 0x140087910 on channels 0 and 1 (same pre-stop as 0x20a0/0x20a4 without fade).
     StopBgm,
-    /// 0x140088870 on device channel 2: the movie player starts the Ogg resource stored at
-    /// `offset` (absolute) with `size` bytes in the CMV file at `path`, replacing the channel.
+    /// Start movie soundtrack playback on device channel `2` from a byte range inside a CMV or MGV container.
+    ///
+    /// Replaces any existing sound on channel `2` with the Ogg stream at absolute `offset` and
+    /// `size` bytes within `path`.
+    // 0x140088870 on device channel 2.
     PlayMovieAudio {
         path: Vec<u8>,
         offset: u64,
         size: u32,
         volume: u32,
     },
-    /// 0x140087910 on device channel 2, from the player destructor 0x140037890.
+    /// Stop and release movie soundtrack playback on device channel `2`.
+    // 0x140087910 on device channel 2, from the player destructor 0x140037890.
     StopMovieAudio,
-    /// CVNS 0x20a7 (0x459540): BGM playback looping from PCM sample frame `loop_sample`.
+    /// Recorded CVNS BGM playback request looping back to PCM sample frame `loop_sample`
+    /// (emitted by [`RecordingAudio`]; [`AudioBackend::play_bgm_loop_from`] receives [`Self::PlayBgm`]).
+    // CVNS 0x20a7 (0x459540).
     PlayBgmLoopFrom {
         channel: u8,
         previous: u8,
@@ -236,31 +296,39 @@ pub enum AudioRequest {
         flag_1576: u32,
         loop_sample: u32,
     },
-    /// CVNS 0x20b2 (0x45a690): pause an SE channel without releasing or clearing its name.
+    /// Pause a CVNS SE channel without releasing or clearing its track name.
+    // CVNS 0x20b2 (0x45a690).
     PauseSe {
         channel: u8,
     },
-    /// CVNS 0x20af (0x45aa80): per-channel SE stereo pan (-100..=100).
+    /// Set per-channel CVNS SE stereo pan (nominal `-100..=100`; raw script values are forwarded
+    /// unclamped and backends should clamp them).
+    // CVNS 0x20af (0x45aa80).
     SetSePan {
         channel: u8,
         pan: i32,
     },
-    /// CVNS 0x20bd (0x45b4a0): voice channel gain multiplier (/256 scale).
+    /// Set CVNS voice channel gain multiplier on the `256` scale.
+    // CVNS 0x20bd (0x45b4a0).
     SetVoiceGain {
         channel: u8,
         multiplier: u32,
     },
-    /// CVNS 0x20be (0x45b550): voice channel stereo pan (-100..=100).
+    /// Set CVNS voice channel stereo pan (nominal `-100..=100`; raw script values are forwarded
+    /// unclamped and backends should clamp them).
+    // CVNS 0x20be (0x45b550).
     SetVoicePan {
         channel: u8,
         pan: i32,
     },
-    /// CVNS 0x20b9 (0x45b180): start or resume a prepared voice channel.
+    /// Start or resume a prepared CVNS voice channel.
+    // CVNS 0x20b9 (0x45b180).
     StartVoice {
         channel: u8,
         looped: bool,
     },
-    /// CVNS 0x20c5 (0x45ab50): auxiliary SE playback (device slots 60..63 -> 0..3).
+    /// Load (and optionally start) a CVNS auxiliary SE channel (`0..=3`, device slots `60..=63`).
+    // CVNS 0x20c5 (0x45ab50).
     PlayAuxSe {
         channel: u8,
         name: Vec<u8>,
@@ -269,16 +337,19 @@ pub enum AudioRequest {
         looped: bool,
         start: bool,
     },
-    /// CVNS 0x20c7 (0x45ad20): stop auxiliary SE channel (0..3).
+    /// Stop a CVNS auxiliary SE channel (`0..=3`).
+    // CVNS 0x20c7 (0x45ad20).
     StopAuxSe {
         channel: u8,
     },
-    /// CVNS 0x20ef (cvns-20050216 0x42d4f0): auxiliary SE gain multiplier (/256 scale).
+    /// Set a CVNS auxiliary SE channel gain multiplier on the `256` scale.
+    // CVNS 0x20ef (cvns-20050216 0x42d4f0).
     SetAuxSeGain {
         channel: u8,
         multiplier: u32,
     },
-    /// CVNS `sub_41FCC0` live volume update across all CVNS SE (0..48), BGM, voice, and aux slots.
+    /// Live volume update across CVNS SE (`0..=47`), BGM, voice, and auxiliary SE channels.
+    // CVNS sub_41FCC0.
     UpdateCvnsVolumes {
         bgm: Option<u32>,
         se: Vec<(u8, u32)>,
@@ -287,9 +358,11 @@ pub enum AudioRequest {
     },
 }
 
-/// CVNS allocates 48 script SE slots (device channels 12..60, `v4 < 0x30`).
+/// Number of CVNS script sound-effect channels (device channels `12..=59`).
+// CVNS allocates 48 script SE slots (device channels 12..60, `v4 < 0x30`).
 pub const CVNS_SE_CHANNELS: usize = 48;
-/// CVNS auxiliary master-scaled SE slots (`0x20c5..=0x20c7`, device channels 60..63).
+/// Number of CVNS auxiliary master-scaled sound-effect channels (device channels `60..=63`).
+// CVNS 0x20c5..=0x20c7.
 pub const AUX_SE_CHANNELS: usize = 4;
 
 pub trait AudioBackend: Send {
@@ -384,17 +457,21 @@ pub trait AudioBackend: Send {
     fn movie_clock(&self) -> Result<Option<MovieAudioClock>, Box<dyn Error + Send + Sync>> {
         Ok(None)
     }
-    /// Prepare a PlaySe request, optionally starting it according to its flag.
-    /// Ok(true) means loading succeeded (the original's return), Ok(false) means it failed;
-    /// Err leaves VM and channel state unchanged for retry.
+    /// Prepare a `PlaySe` request, optionally starting it according to its `flag`.
+    ///
+    /// Returns `Ok(true)` if loading succeeded, `Ok(false)` if loading failed, or `Err`
+    /// while leaving VM and channel state unchanged for retry.
     fn play(&mut self, request: &AudioRequest) -> Result<bool, Box<dyn Error + Send + Sync>>;
-    /// Apply start-if-not-playing on channel + 9, including no-op for a missing sound.
-    /// Err must leave the device unchanged, so the VM request can be retried.
+    /// Apply start-if-not-playing on SE `channel` (`0..=5` on CMVS / `0..=47` on CVNS), treating a
+    /// missing sound as a no-op.
+    ///
+    /// `Err` must leave the device unchanged so the VM request can be retried.
     fn start(&mut self, _channel: u8, _looped: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement starting a prepared SE channel".into())
     }
     /// Restart an existing sound, including an active sound; missing sounds are unchanged.
-    /// Err preserves the device for retry. This is distinct from start-if-not-playing.
+    ///
+    /// `Err` preserves the device for retry. This is distinct from start-if-not-playing.
     fn restart_se(
         &mut self,
         _channel: u8,
@@ -402,18 +479,22 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement restarting an SE channel".into())
     }
-    /// Stop channel + 9 at once (no fade) and release its sound; an empty channel is a no-op.
-    /// The original waits until its mixer thread has freed the slot, so Ok means released.
+    /// Stop SE `channel` immediately without fading and release its sound; an empty channel is a no-op.
+    ///
+    /// Returning `Ok(())` guarantees the slot has been released.
+    // Device channel `channel + 9`; original waits until its mixer thread frees the slot.
     fn stop(&mut self, _channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping an SE channel".into())
     }
-    /// 0x1400713a0 calls 0x140087910 on device channel 15. Ok means released;
-    /// an empty slot is a no-op, and Err leaves the device unchanged for retry.
+    /// Stop and release device channel `15`; an empty slot is a no-op.
+    ///
+    /// Returning `Ok(())` guarantees the slot has been released; `Err` leaves the device unchanged for retry.
+    // 0x1400713a0 calls 0x140087910 on device channel 15.
     fn stop_channel15(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping device channel 15".into())
     }
-    /// Start the fade-out of channel + 9 (released when it ends); an empty or already
-    /// fading channel is unchanged. Err leaves the device unchanged for retry.
+    /// Start the fade-out of SE `channel` (released when it ends); an empty or already
+    /// fading channel is unchanged. `Err` leaves the device unchanged for retry.
     fn fade_out_se(
         &mut self,
         _channel: u8,
@@ -421,12 +502,13 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement SE fade-out".into())
     }
-    /// Stop and release a voice channel (0..3, device +5), including an empty slot.
-    /// Err leaves the device unchanged so the VM can retry the pending command.
+    /// Stop and release a voice channel (`0..=3`, device channel `channel + 5`), including an empty slot.
+    ///
+    /// `Err` leaves the device unchanged so the VM can retry the pending command.
     fn stop_voice(&mut self, _channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping a voice channel".into())
     }
-    /// An empty or already fading voice is unchanged. Err preserves the device.
+    /// An empty or already fading voice is unchanged. `Err` preserves the device.
     fn fade_out_voice(
         &mut self,
         _channel: u8,
@@ -434,19 +516,19 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement voice fade-out".into())
     }
-    /// Apply a PlayVoice request: Ok(true) when the sound loaded, Ok(false) when it did not
-    /// (the channel is released either way). Err leaves the device unchanged for retry.
+    /// Apply a `PlayVoice` request: `Ok(true)` when the sound loaded, `Ok(false)` when it did not
+    /// (the channel is released either way). `Err` leaves the device unchanged for retry.
     fn play_voice(
         &mut self,
         _request: &AudioRequest,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement voice playback".into())
     }
-    /// Apply a PlayBgm request in full before returning Ok; Err leaves the device unchanged.
+    /// Apply a `PlayBgm` request in full before returning `Ok`; `Err` leaves the device unchanged.
     fn play_bgm(&mut self, _request: &AudioRequest) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement BGM playback".into())
     }
-    /// Start the fade-out of a BGM device channel; Err leaves the device unchanged.
+    /// Start the fade-out of a BGM device channel; `Err` leaves the device unchanged.
     fn fade_out_bgm(
         &mut self,
         _channel: u8,
@@ -454,36 +536,44 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement BGM fade-out".into())
     }
-    /// Stop and release both BGM device channels before returning Ok.
+    /// Stop and release both BGM device channels before returning `Ok`.
     fn stop_bgm(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping BGM".into())
     }
-    /// Apply a PlayMovieAudio request before returning Ok; Err leaves the device unchanged.
+    /// Apply a `PlayMovieAudio` request before returning `Ok`; `Err` leaves the device unchanged.
     fn play_movie_audio(
         &mut self,
         _request: &AudioRequest,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement movie audio".into())
     }
-    /// Stop and release device channel 2 before returning Ok.
+    /// Stop and release device channel `2` before returning `Ok`.
     fn stop_movie_audio(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping movie audio".into())
     }
-    /// 0x140087870 on device channel `channel + 9`: Some(milliseconds since the sound
-    /// started) while it plays, None when the slot is empty, only prepared, being released
-    /// or finished (0x1400892f0 resets +172 to 0 once a stream that does not loop ends).
+    /// Query playback position in milliseconds for SE `channel` (`0..=5` on CMVS / `0..=47` on CVNS).
+    ///
+    /// Returns `Some(elapsed_ms)` while playing, or `None` when the slot is empty, only
+    /// prepared, being released, or finished.
+    // 0x140087870 on device channel `channel + 9`; 0x1400892f0 resets +172 to 0 once a
+    // non-looping stream ends.
     fn se_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement SE position queries".into())
     }
-    /// The same query on voice channel 0..3 (device channel +5).
+    /// Query playback position in milliseconds for voice channel `0..=3` (device channel `channel + 5`).
     fn voice_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement voice position queries".into())
     }
-    /// CVNS 0x20a4 (0x4596d0 -> 0x40f680): active BGM playback position in ms, or None.
+    /// Query active CVNS BGM playback position in milliseconds, or `None` if idle.
+    // CVNS 0x20a4 (0x4596d0 -> 0x40f680).
     fn bgm_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement BGM position queries".into())
     }
-    /// CVNS 0x20a7 (0x459540): `play_bgm` with loop restart skipping to PCM frame `loop_sample`.
+    /// Apply an [`AudioRequest::PlayBgm`] request whose loop restart jumps to PCM sample frame `loop_sample`.
+    ///
+    /// The default implementation delegates to [`Self::play_bgm`] when `loop_sample == 0` and
+    /// returns `Err` otherwise; `Err` must leave the device unchanged.
+    // CVNS 0x20a7 (0x459540).
     fn play_bgm_loop_from(
         &mut self,
         request: &AudioRequest,
@@ -494,15 +584,19 @@ pub trait AudioBackend: Send {
         }
         Err("audio backend does not implement BGM loop start offsets".into())
     }
-    /// CVNS 0x20b2 (0x45a690): pause SE channel without clearing or freeing.
+    /// Pause a CVNS SE channel without clearing or releasing its track.
+    // CVNS 0x20b2 (0x45a690).
     fn pause_se(&mut self, _channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement pausing an SE channel".into())
     }
-    /// CVNS 0x20af (0x45aa80): set SE channel stereo balance (-100..=100).
+    /// Set CVNS SE channel stereo pan (nominal `-100..=100`; callers may pass unclamped values, so
+    /// backends should clamp them).
+    // CVNS 0x20af (0x45aa80).
     fn set_se_pan(&mut self, _channel: u8, _pan: i32) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement SE panning".into())
     }
-    /// CVNS 0x20b9 (0x45b180): start or resume a prepared voice channel.
+    /// Start or resume a prepared CVNS voice channel.
+    // CVNS 0x20b9 (0x45b180).
     fn start_voice(
         &mut self,
         _channel: u8,
@@ -510,7 +604,8 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement starting a voice channel".into())
     }
-    /// CVNS 0x20bd (0x45b4a0): set voice channel gain multiplier (/256 scale).
+    /// Set CVNS voice channel gain multiplier on the `256` scale.
+    // CVNS 0x20bd (0x45b4a0).
     fn set_voice_gain(
         &mut self,
         _channel: u8,
@@ -518,7 +613,9 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement voice gain multipliers".into())
     }
-    /// CVNS 0x20be (0x45b550): set voice channel stereo balance (-100..=100).
+    /// Set CVNS voice channel stereo pan (nominal `-100..=100`; callers may pass unclamped values,
+    /// so backends should clamp them).
+    // CVNS 0x20be (0x45b550).
     fn set_voice_pan(
         &mut self,
         _channel: u8,
@@ -526,29 +623,37 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement voice panning".into())
     }
-    /// CVNS 0x20b8 (0x45af90): load/play voice and return decoded PCM byte length when loaded.
+    /// Apply an [`AudioRequest::PlayVoice`] request for CVNS, returning `Ok(Some(pcm_bytes))`
+    /// when loaded or `Ok(None)` when loading failed (`Err` leaves the device unchanged).
+    ///
+    /// The default implementation delegates to [`Self::play_voice`] and returns `Ok(Some(0))` on load.
+    // CVNS 0x20b8 (0x45af90).
     fn play_voice_with_len(
         &mut self,
         request: &AudioRequest,
     ) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         self.play_voice(request).map(|ok| ok.then_some(0))
     }
-    /// CVNS 0x20c5 (0x45ab50): load/play auxiliary SE channel 0..3.
+    /// Load/play a CVNS auxiliary SE channel (`0..=3`).
+    // CVNS 0x20c5 (0x45ab50).
     fn play_aux_se(
         &mut self,
         _request: &AudioRequest,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement auxiliary SE playback".into())
     }
-    /// CVNS 0x20c7 (0x45ad20): stop auxiliary SE channel 0..3.
+    /// Stop a CVNS auxiliary SE channel (`0..=3`).
+    // CVNS 0x20c7 (0x45ad20).
     fn stop_aux_se(&mut self, _channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement stopping auxiliary SE".into())
     }
-    /// CVNS 0x20c6 (0x45adb0): query auxiliary SE position in ms, or None.
+    /// Query CVNS auxiliary SE playback position in milliseconds, or `None` if idle.
+    // CVNS 0x20c6 (0x45adb0).
     fn aux_se_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement auxiliary SE position queries".into())
     }
-    /// CVNS 0x20ef (cvns-20050216 0x42d4f0): set auxiliary SE gain multiplier (/256 scale).
+    /// Set CVNS auxiliary SE channel gain multiplier on the `256` scale.
+    // CVNS 0x20ef (cvns-20050216 0x42d4f0).
     fn set_aux_se_gain(
         &mut self,
         _channel: u8,
@@ -556,7 +661,8 @@ pub trait AudioBackend: Send {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         Err("audio backend does not implement auxiliary SE gain multipliers".into())
     }
-    /// CVNS `sub_41FCC0`: update BGM, 48-slot SE, voice, and auxiliary SE gains together.
+    /// Update CVNS BGM, 48-slot SE, voice, and auxiliary SE volumes together.
+    // CVNS sub_41FCC0.
     fn set_cvns_volumes(
         &mut self,
         _bgm: Option<u32>,
@@ -1122,7 +1228,8 @@ impl AudioHost {
     pub fn voice_ducking(&self) -> VoiceDuckingSettings {
         self.voice_ducking
     }
-    /// Read-only startup configuration (0x14000a3c0) bound to `profile`.
+    /// Builds an [`AudioHost`] initialized from startup INI bytes and bound to `profile`.
+    // Read-only startup configuration (0x14000a3c0).
     pub fn for_profile(profile: &crate::profile::EngineProfile, text: &[u8]) -> Self {
         let mut host = Self::from_ini(text);
         if profile.is_cvns() {
@@ -1131,8 +1238,11 @@ impl AudioHost {
         host
     }
 
-    /// Read-only startup configuration (0x14000a3c0); registry overrides and
-    /// configuration persistence are separate backend work. Call before playback.
+    /// Builds an [`AudioHost`] initialized from `[SOUND_INFO]` startup INI bytes.
+    ///
+    /// Registry overrides and configuration persistence are handled separately by the host.
+    /// Call before playback starts.
+    // Read-only startup configuration (0x14000a3c0).
     pub fn from_ini(text: &[u8]) -> Self {
         let mut host = Self::default();
         let int =
@@ -2506,7 +2616,8 @@ impl AudioHost {
     }
 }
 
-/// Record 0x310 length: six 52-byte channel records at +1656.
+/// Serialized byte length of snapshot record `0x310` (six 52-byte SE channel records).
+// Record 0x310 length: six 52-byte channel records at +1656.
 pub const SAVED_CHANNELS: usize = SE_CHANNELS * 52;
 
 impl AudioHost {

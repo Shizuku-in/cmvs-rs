@@ -1,4 +1,6 @@
-//! Scene preparation and software rasterization for CVNS (`cvns-20090203`) sprites, filters, fades, quake, and masks.
+//! Scene preparation and software rasterization for CVNS sprites, filters, fades, quake, and masks.
+
+// Provenance: cvns-20090203.
 
 use super::{Layer, RenderFrame};
 use crate::{

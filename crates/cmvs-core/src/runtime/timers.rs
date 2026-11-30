@@ -30,15 +30,18 @@ impl VmTimers {
     pub(crate) fn restore_values(&mut self, values: [u32; TIMER_SLOTS]) {
         self.values = values;
     }
-    /// Explicit wrapping millisecond clock corresponding to 0x140008bc0.
+    /// Wrapping millisecond engine clock.
+    // Corresponds to 0x140008bc0.
     pub fn clock(&self) -> u32 {
         self.clock
     }
     pub fn delta_ms(&self) -> u32 {
         self.delta
     }
-    /// 0x140067930 advances these once on entry, before callback dispatch/instructions.
-    /// A cooperative execution slice is not a new VM run.
+    /// Advances the clock and all timer slots by `delta_ms` once at the start of a VM frame run.
+    ///
+    /// Cooperative execution slices within the same frame must not call this again.
+    // Original VM run entry: 0x140067930 (before callback dispatch and instructions).
     pub fn begin_run(&mut self, delta_ms: u32) {
         self.clock = self.clock.wrapping_add(delta_ms);
         self.delta = delta_ms;
