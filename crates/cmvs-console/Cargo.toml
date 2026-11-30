@@ -9,11 +9,11 @@ description = "Host policy shared by the game-console players: controls, game li
 [lints]
 workspace = true
 [dependencies]
-cmvs-audio = { path = "../cmvs-audio", default-features = false, features = ["mixer"] }
-cmvs-core = { path = "../cmvs-core" }
-cmvs-host = { path = "../cmvs-host", default-features = false }
-cmvs-native = { path = "../cmvs-native" }
-cmvs-font = { path = "../cmvs-font" }
+cmvs-audio = { workspace = true, features = ["mixer"] }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-host.workspace = true
+cmvs-native = { workspace = true, default-features = true }
+cmvs-font = { workspace = true, default-features = true }
 ab_glyph.workspace = true
 [dev-dependencies]
 encoding_rs.workspace = true

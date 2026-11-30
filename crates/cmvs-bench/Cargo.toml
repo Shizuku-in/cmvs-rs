@@ -15,6 +15,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
-cmvs-video = { path = "../cmvs-video" }
-cmvs-font = { path = "../cmvs-font" }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-video.workspace = true
+cmvs-font = { workspace = true, default-features = true }

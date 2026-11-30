@@ -12,7 +12,7 @@ name = "cmvs-profile"
 path = "src/bin/profile.rs"
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
+cmvs-core = { workspace = true, default-features = true }
 
 [lints]
 workspace = true

@@ -15,7 +15,7 @@ name = "cmvs-patch"
 path = "src/main.rs"
 
 [dependencies]
-cmvs-assembler = { path = "../cmvs-assembler" }
-cmvs-core = { path = "../cmvs-core" }
+cmvs-assembler.workspace = true
+cmvs-core = { workspace = true, default-features = true }
 encoding_rs.workspace = true
 png.workspace = true

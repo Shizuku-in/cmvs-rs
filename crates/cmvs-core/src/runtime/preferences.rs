@@ -1,11 +1,11 @@
 use super::{Runtime, SystemOutput};
 use crate::{
     FormatError,
-    audio::AudioHost,
-    message_flags::MessageFlags,
-    raster::{RenderScale, ScaleFilter},
-    save_menu::{profile_int, profile_string},
-    settings::{Configuration, DisplayPreferences, SettingsHost},
+    host::audio::AudioHost,
+    host::settings::{Configuration, DisplayPreferences, SettingsHost},
+    render::raster::{RenderScale, ScaleFilter},
+    runtime::message_flags::MessageFlags,
+    runtime::save_menu::{profile_int, profile_string},
 };
 use std::error::Error;
 
@@ -226,7 +226,7 @@ impl Runtime {
         configuration.set_integer(
             "GRAPHIC_CONFIG",
             "ASPECT_RATIO_FILTER",
-            crate::settings::render_mode_to_ini(display.render_mode),
+            crate::host::settings::render_mode_to_ini(display.render_mode),
         )?;
         let id = self.system_save_identifier();
         let Some(SystemOutput::Profile(profile)) = &mut self.system_output else {

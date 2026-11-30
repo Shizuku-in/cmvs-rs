@@ -11,8 +11,8 @@ description = "CMVS and CVNS script disassembly and translation table export"
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
-cmvs-tooling = { path = "../cmvs-tooling" }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-tooling.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

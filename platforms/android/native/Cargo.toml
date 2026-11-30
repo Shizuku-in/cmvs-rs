@@ -19,13 +19,13 @@ unsafe_code = "deny"
 all = "warn"
 
 [target.'cfg(target_os = "android")'.dependencies]
-cmvs-core = { path = "../../../crates/cmvs-core" }
-cmvs-host = { path = "../../../crates/cmvs-host", default-features = false, features = ["std-fs"] }
-cmvs-input = { path = "../../../crates/cmvs-input" }
-cmvs-font = { path = "../../../crates/cmvs-font" }
-cmvs-audio = { path = "../../../crates/cmvs-audio" }
-cmvs-wgpu = { path = "../../../crates/cmvs-wgpu" }
-cmvs-native = { path = "../../../crates/cmvs-native" }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-host = { workspace = true, features = ["std-fs"] }
+cmvs-input.workspace = true
+cmvs-font = { workspace = true, default-features = true }
+cmvs-audio = { workspace = true, default-features = true }
+cmvs-wgpu.workspace = true
+cmvs-native = { workspace = true, default-features = true }
 android-activity = { version = "=0.6.1", features = ["native-activity"] }
 android_logger = "=0.15.1"
 log = "=0.4.35"

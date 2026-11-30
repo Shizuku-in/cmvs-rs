@@ -1,6 +1,6 @@
 //! Cooperative VM slices share one input sample and one frame completion.
 use super::{Runtime, RuntimeEvent};
-use crate::input::ActionInput;
+use crate::host::input::ActionInput;
 use std::error::Error;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{Duration, Instant};

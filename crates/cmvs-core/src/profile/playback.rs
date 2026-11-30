@@ -2,7 +2,7 @@
 use super::{
     Binary, CommandStatus, EngineProfile, Family, GameRecord, RecordFile, Registry, VariantId,
 };
-use crate::exe::Arch;
+use crate::format::exe::Arch;
 
 mod data;
 

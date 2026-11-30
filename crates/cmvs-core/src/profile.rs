@@ -72,11 +72,11 @@ impl EngineProfile {
         }
     }
     /// Gameplay save slot format and slot-numbering family.
-    pub fn save_family(&self) -> crate::save::SaveFamily {
+    pub fn save_family(&self) -> crate::format::save::SaveFamily {
         if self.is_cvns() {
-            crate::save::SaveFamily::Cvns
+            crate::format::save::SaveFamily::Cvns
         } else {
-            crate::save::SaveFamily::Cmvs
+            crate::format::save::SaveFamily::Cmvs
         }
     }
     /// Whether native desktop input binds keys from `key.cfg` (false for CVNS fixed codes).
@@ -91,9 +91,9 @@ impl EngineProfile {
         }
     }
     /// The translation a VM running this profile's scripts must apply; `None` for CMVS.
-    pub fn command_map(&self) -> Option<crate::cvns::CommandMap> {
+    pub fn command_map(&self) -> Option<crate::vm::cvns::CommandMap> {
         (self.family == Family::Cvns)
-            .then(|| crate::cvns::CommandMap::new(self.maps.iter().copied()))
+            .then(|| crate::vm::cvns::CommandMap::new(self.maps.iter().copied()))
     }
 }
 

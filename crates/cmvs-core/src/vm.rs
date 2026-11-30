@@ -1,4 +1,13 @@
-//! Verified VM value/stack conventions. The bounded executor lives in `machine`.
+//! Bytecode decoding, VM value/stack model, bounded machine execution, and command dispatch.
+
+pub mod bytecode;
+pub mod cvns;
+pub mod dispatch;
+pub mod evaluate;
+pub mod machine;
+pub(crate) mod math;
+pub(crate) mod text;
+
 use crate::FormatError;
 
 /// Strings are 32-bit tagged offsets, not native host pointers.

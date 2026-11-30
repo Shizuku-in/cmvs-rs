@@ -11,6 +11,6 @@ description = "Shared offline CMVS script layout, translation format and file op
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
+cmvs-core = { workspace = true, default-features = true }
 encoding_rs.workspace = true
 tempfile.workspace = true

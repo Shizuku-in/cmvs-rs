@@ -1,7 +1,7 @@
 //! CVNS color dialog drawn in the logical game canvas.
 use super::dialog;
 use super::dialog::{ACCEPT_BUTTON, CANCEL_BUTTON, INK, MUTED, Panel, Pointer, axes, confirmed};
-use crate::input::ActionInput;
+use crate::host::input::ActionInput;
 
 const TRACK_LEFT: usize = 48;
 const TRACK_WIDTH: usize = 256;
@@ -64,7 +64,7 @@ pub(super) struct ColorPicker {
 impl ColorPicker {
     pub(super) fn new(swatches: [u32; 2]) -> Self {
         Self {
-            swatches: swatches.map(crate::scene::cvns::unpack_rgb),
+            swatches: swatches.map(crate::render::scene::cvns::unpack_rgb),
             color: [0; 3],
             focus: Control::Red,
             pointer: Pointer::default(),

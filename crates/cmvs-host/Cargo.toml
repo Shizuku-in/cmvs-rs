@@ -21,10 +21,10 @@ unsafe_code = "deny"
 all = "warn"
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core", default-features = false }
-cmvs-font = { path = "../cmvs-font", default-features = false }
-cmvs-audio = { path = "../cmvs-audio", default-features = false, optional = true }
-cmvs-video = { path = "../cmvs-video" }
+cmvs-core.workspace = true
+cmvs-font.workspace = true
+cmvs-audio = { workspace = true, optional = true }
+cmvs-video.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = { version = "=0.1.1", optional = true }

@@ -91,4 +91,4 @@ cargo run --offline --release -p cmvs-probe -- "<游戏目录>" --out "local/aoi
 | 效果恢复 | 按槽重新加载图像、消费共享随机数初始化，不恢复粒子瞬时位置；候选失败不提交池或随机数 |
 | `0x749` | 场景碰撞顶点：零头、数量和数量×3 个 f32 原始字；最多 128 个有限顶点，保留负零及空流与未分配的区别 |
 
-原生图形、GDI 度量与 OpenType 不保证逐像素一致。粒子、快照、碰撞及文字算法的具体实现分别见 core 的 `effect_objects`、`snapshot`、`message/font_cells`；未知类型、版本和非有限参数仍拒绝。
+原生图形、GDI 度量与 OpenType 不保证逐像素一致。粒子、快照、碰撞及文字算法的具体实现分别见 core 的 `render/scene/effects`、`format/snapshot`、`render/message/font_cells`；未知类型、版本和非有限参数仍拒绝。

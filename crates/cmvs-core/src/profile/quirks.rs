@@ -1,7 +1,7 @@
 //! Centralized registry of build-specific engine quirks bound to verified binaries.
 
 use super::EngineProfile;
-use crate::digest::parse_hex;
+use crate::format::digest::parse_hex;
 
 /// Builds whose runtime quirks or save layouts have been independently inspected
 /// and bound to exact `(id, base, sha256)` profile identity.

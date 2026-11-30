@@ -13,13 +13,13 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../../../crates/cmvs-core", default-features = false }
-cmvs-host = { path = "../../../crates/cmvs-host", default-features = false }
-cmvs-audio = { path = "../../../crates/cmvs-audio", default-features = false }
-cmvs-font = { path = "../../../crates/cmvs-font" }
+cmvs-core.workspace = true
+cmvs-host.workspace = true
+cmvs-audio.workspace = true
+cmvs-font = { workspace = true, default-features = true }
 wasm-bindgen.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-cmvs-wgpu = { path = "../../../crates/cmvs-wgpu", features = ["webgpu"] }
+cmvs-wgpu = { workspace = true, features = ["webgpu"] }
 web-sys = { version = "=0.3.107", features = ["OffscreenCanvas"] }
 wasm-bindgen-futures = "=0.4.80"

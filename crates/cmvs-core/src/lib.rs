@@ -67,113 +67,12 @@
 //! Execution support depends on the selected engine profile: parsing a resource does
 //! not imply that every command or effect used by its game is implemented.
 
-#[path = "."]
-mod modules {
-    pub mod audio;
-    pub mod bootstrap;
-    pub mod buttons;
-    pub mod bytecode;
-    pub mod camera;
-    pub mod capture;
-    pub mod cmv;
-    pub mod cmv9;
-    pub mod cpz;
-    pub mod cursor;
-    pub mod cvns;
-    pub mod digest;
-    pub mod dispatch;
-    pub mod effect_objects;
-    pub mod evaluate;
-    pub mod exe;
-    pub mod fade;
-    pub mod filesystem;
-    pub mod gesture;
-    pub mod history;
-    pub mod image;
-    pub mod input;
-    pub mod jbp1;
-    pub mod jbpd;
-    pub mod lzss;
-    pub mod machine;
-    pub mod math;
-    pub mod message;
-    pub mod message_flags;
-    pub mod mgv;
-    pub mod movie;
-    pub mod msk;
-    pub mod mv2;
-    pub mod pb2;
-    pub mod pb3;
-    #[cfg(feature = "encode")]
-    pub(crate) mod pb_write;
-    pub mod platform;
-    pub mod ps3;
-    pub mod random;
-    pub mod raster;
-    pub mod resources;
-    pub mod save;
-    pub mod save_menu;
-    pub mod scene;
-    pub mod scene_render;
-    pub mod script_control;
-    pub mod sequence;
-    pub mod settings;
-    pub mod snapshot;
-    pub mod system_save;
-    pub(crate) mod text;
-    pub mod text_encoding;
-    pub mod timers;
-    pub mod viewport;
-    #[path = "vm.rs"]
-    pub mod vm_core;
-}
-
-#[cfg(feature = "encode")]
-pub(crate) use modules::pb_write;
-
-#[allow(unused_imports)]
-pub(crate) use modules::{
-    audio, bootstrap, buttons, bytecode, camera, capture, cmv, cmv9, cpz, cursor, cvns, digest,
-    dispatch, effect_objects, evaluate, exe, fade, filesystem, gesture, history, image, input,
-    jbp1, jbpd, lzss, machine, math, message, message_flags, mgv, movie, msk, mv2, pb2, pb3,
-    platform, ps3, random, raster, resources, save, save_menu, scene, scene_render, script_control,
-    sequence, settings, snapshot, system_save, text, text_encoding, timers, viewport, vm_core,
-};
-
-/// Resource containers, scripts, images, video, cursors, saves, and executable architecture.
-pub mod format {
-    pub use crate::modules::{
-        cmv, cmv9, cpz, cursor, digest, exe, jbp1, jbpd, lzss, mgv, msk, mv2, pb2, pb3, ps3, save,
-        snapshot, system_save,
-    };
-    pub use crate::{FormatError, MAX_PAYLOAD};
-}
-
-/// Bytecode decoding, VM value/stack model, bounded machine execution, and command dispatch.
-pub mod vm {
-    pub use crate::modules::vm_core::{ParameterStack, StackWord, StringRef, SystemResult};
-    pub use crate::modules::{bytecode, cvns, dispatch, evaluate, machine};
-}
-
+pub mod format;
+pub mod host;
 pub mod profile;
-
-/// Scene graph, camera, message layout, glyph rasterization, software compositing, and viewport mapping.
-pub mod render {
-    pub use crate::modules::{
-        camera, capture, fade, message, raster, scene, scene_render, viewport,
-    };
-}
-
-/// Host capability traits and adapters for filesystem, resources, audio, video, input, gestures, and settings.
-pub mod host {
-    pub use crate::modules::text_encoding::TextEncoding;
-    pub use crate::modules::{
-        audio, filesystem, gesture, image, input, movie, platform, random, resources, settings,
-        text_encoding,
-    };
-}
-
+pub mod render;
 pub mod runtime;
+pub mod vm;
 
 pub use host::TextEncoding;
 

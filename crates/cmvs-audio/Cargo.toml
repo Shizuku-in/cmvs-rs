@@ -11,7 +11,7 @@ description = "Optional CMVS streaming Vorbis/PCM WAVE decoders, software mixer 
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
+cmvs-core = { workspace = true, default-features = true }
 rodio = { workspace = true, optional = true }
 lewton.workspace = true
 

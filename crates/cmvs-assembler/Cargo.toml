@@ -11,10 +11,10 @@ description = "Offline CMVS resource assembly and archive editing"
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core", features = ["encode"] }
-cmvs-tooling = { path = "../cmvs-tooling" }
+cmvs-core = { workspace = true, default-features = true, features = ["encode"] }
+cmvs-tooling.workspace = true
 png.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-cmvs-disassembler = { path = "../cmvs-disassembler" }
+cmvs-disassembler.workspace = true

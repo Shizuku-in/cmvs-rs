@@ -1,4 +1,4 @@
-use crate::bytecode::{Instruction, InstructionKind, Term, eval_constant};
+use crate::vm::bytecode::{Instruction, InstructionKind, Term, eval_constant};
 
 // Recognize `if (integer != 0) call(argument)` at decoded instruction boundaries.
 // Conflicting bindings are left to the game's original behavior.

@@ -15,7 +15,7 @@ default = ["std-fs"]
 std-fs = ["cmvs-core/std-fs"]
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core", default-features = false }
-cmvs-native = { path = "../cmvs-native", default-features = false }
+cmvs-core.workspace = true
+cmvs-native.workspace = true
 encoding_rs.workspace = true
 ab_glyph.workspace = true

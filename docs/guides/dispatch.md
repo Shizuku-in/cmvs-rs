@@ -1,12 +1,12 @@
 # 系统命令分派简明指南
 
-Runtime 与 trace 共用 [dispatch](../../crates/cmvs-core/src/dispatch.rs)。命令登记在 `ROOT` 与变体表；实际执行仍受档案闸门和宿主能力限制，不代表全部游戏语义已验证。
+Runtime 与 trace 共用 [dispatch](../../crates/cmvs-core/src/vm/dispatch.rs)。命令登记在 `ROOT` 与变体表；实际执行仍受档案闸门和宿主能力限制，不代表全部游戏语义已验证。
 
 ## 代码组织
 
 `call`、`hosts`、`registry` 和 `handlers` 为私有实现，对外路径仍为 `dispatch::*`。
 
-| 位置（相对 `cmvs-core/src`） | 职责 |
+| 位置（相对 `cmvs-core/src/vm`） | 职责 |
 |---|---|
 | `dispatch.rs` | 公开类型与导出、能力检查后的统一分发 |
 | `dispatch/hosts.rs` | 服务集合、能力定义与可用性检查 |

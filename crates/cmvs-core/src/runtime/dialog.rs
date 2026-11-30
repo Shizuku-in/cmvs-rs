@@ -7,12 +7,12 @@ use super::{
 };
 use crate::{
     FormatError, TextEncoding,
-    dispatch::{RuntimeCall, store_color_result},
-    input::ActionInput,
-    message::{GlyphRasterizer, RecordedGlyph},
-    platform::PlatformBackend,
-    raster::RgbaImage,
-    scene::ObjectImage,
+    host::input::ActionInput,
+    host::platform::PlatformBackend,
+    render::message::{GlyphRasterizer, RecordedGlyph},
+    render::raster::RgbaImage,
+    render::scene::ObjectImage,
+    vm::dispatch::{RuntimeCall, store_color_result},
 };
 
 pub(super) const WIDTH: usize = 400;
@@ -157,7 +157,7 @@ impl Runtime {
         };
         let image = dialog.image(self.dialog_font.as_deref_mut())?;
         if let Some(movie) = self.movies.player_image() {
-            let pixels = crate::raster::movie_canvas(
+            let pixels = crate::render::raster::movie_canvas(
                 movie,
                 self.screen_size(),
                 backend.render_mode().unwrap_or(0) == 1,
@@ -555,7 +555,7 @@ pub(super) fn draw_line(
     let [r, g, b] = ink;
     let mut glyph = RecordedGlyph {
         snapshot_indices: None,
-        face: std::sync::Arc::from(crate::settings::DEFAULT_FONT_FACE),
+        face: std::sync::Arc::from(crate::host::settings::DEFAULT_FONT_FACE),
         bold: false,
         revision_alpha: false,
         code: 0,

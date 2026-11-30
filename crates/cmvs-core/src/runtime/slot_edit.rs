@@ -1,7 +1,7 @@
 //! 0x228c / 0x140068dd0 and 0x228e / 0x1400690b0, restricted to the locked user directory.
 use super::Runtime;
-use crate::dispatch::RuntimeCall;
-use crate::filesystem::HostFs;
+use crate::host::filesystem::HostFs;
+use crate::vm::dispatch::RuntimeCall;
 use std::{error::Error, io, path::PathBuf, sync::Arc};
 
 enum Operation {

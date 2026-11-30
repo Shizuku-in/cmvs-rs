@@ -51,7 +51,7 @@ pub(super) fn write_playback(out: &mut impl Write, registry: &Registry) -> fmt::
     )?;
     writeln!(
         out,
-        "use crate::{{\n    exe::Arch,\n    profile::{{Family, VariantId}},\n}};"
+        "use crate::{{\n    format::exe::Arch,\n    profile::{{Family, VariantId}},\n}};"
     )?;
     writeln!(out)?;
     writeln!(out, "#[rustfmt::skip]")?;

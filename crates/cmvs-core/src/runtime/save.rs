@@ -2,22 +2,22 @@
 //! 0x2080 and 0x22b2, slot writes 0x22b6 (0x140080b20), loads 0x22b5 (0x140081960 then
 //! 0x140069fd0), thumbnails 0x22b8 (0x14006b4a0) and the slot queries 0x22b7 / 0x22bd.
 use super::{Runtime, SystemOutput};
-use crate::filesystem::{HostFs, OpenOptions};
+use crate::host::filesystem::{HostFs, OpenOptions};
 use crate::{
-    audio::{SavedAudio, SavedCvnsAudio},
-    dispatch::RuntimeCall,
-    evaluate::error,
-    message::{MESSAGE_WINDOWS, TEXT_OBJECTS},
-    platform::{MAX_THUMBNAIL_DIMENSION, PlatformBackend, PlatformRequest},
-    raster::RgbaImage,
-    save::{Csv2Save, HEADER_SIZE},
-    save_menu::{SaveFamily, SaveHeader},
-    scene::{ClearState, ObjectImage, SceneObject},
-    snapshot::{
+    format::save::{Csv2Save, HEADER_SIZE},
+    format::snapshot::{
         CapturedSave, CvnsLocalVariables, CvnsSnapshot, EngineSnapshot, LocalVariables, SaveImage,
         SavedScene, SavedWindow, SnapshotLayout, cvns::native,
     },
-    system_save::Css1Parameters,
+    format::system_save::Css1Parameters,
+    host::audio::{SavedAudio, SavedCvnsAudio},
+    host::platform::{MAX_THUMBNAIL_DIMENSION, PlatformBackend, PlatformRequest},
+    render::message::{MESSAGE_WINDOWS, TEXT_OBJECTS},
+    render::raster::RgbaImage,
+    render::scene::{ClearState, ObjectImage, SceneObject},
+    runtime::save_menu::{SaveFamily, SaveHeader},
+    vm::dispatch::RuntimeCall,
+    vm::evaluate::error,
 };
 use std::{collections::BTreeMap, error::Error, io::Write, path::Path, sync::Arc};
 
@@ -300,7 +300,7 @@ fn effect_record_supported(profile: &crate::profile::EngineProfile, body: &[u8])
 
 fn effect_state_supported(
     profile: &crate::profile::EngineProfile,
-    scene: &crate::scene::SceneHost,
+    scene: &crate::render::scene::SceneHost,
 ) -> bool {
     if profile.inspected_build() == Some(crate::profile::InspectedBuild::Cmvs20070119) {
         return scene
@@ -428,7 +428,7 @@ impl Runtime {
     /// sees it. Fails when live state has no record format here.
     fn engine_snapshot_with(
         &self,
-        vm: crate::machine::VmImage,
+        vm: crate::vm::machine::VmImage,
     ) -> Result<(EngineSnapshot, Vec<u8>), Box<dyn Error + Send + Sync>> {
         let layout = self.require_snapshot_layout()?;
         if self.scene.has_effect_pools()
@@ -512,7 +512,9 @@ impl Runtime {
                 self.scene.saved_strip(),
             ],
             record_6e0: if layout.old_tables() {
-                if self.sequence.saved()? != crate::sequence::SequenceHost::default().saved()? {
+                if self.sequence.saved()?
+                    != crate::runtime::sequence::SequenceHost::default().saved()?
+                {
                     return Err("sequence state has no v1 snapshot representation".into());
                 }
                 Vec::new()
@@ -574,16 +576,16 @@ impl Runtime {
 
     fn capture_cvns_snapshot(
         &self,
-        vm: crate::machine::VmImage,
+        vm: crate::vm::machine::VmImage,
     ) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error + Send + Sync>> {
         let starts = self.bootstrap.cvns_persistent_starts();
         let variables = CvnsLocalVariables::capture(self.machine.state(), starts)?;
         let clear = self.scene.clear();
-        let default_scene = crate::scene::cvns::CvnsScene::default();
+        let default_scene = crate::render::scene::cvns::CvnsScene::default();
         let cvns_scene = self.scene.cvns().unwrap_or(&default_scene);
         let (_, popup) = self.save_menu.saved_flags();
         let snapshot = CvnsSnapshot::from_scene_and_messages(
-            crate::snapshot::cvns::CvnsSceneCapture {
+            crate::format::snapshot::cvns::CvnsSceneCapture {
                 scene: cvns_scene,
                 msg_host: self.messages.cvns(),
                 texts: self.messages.saved_texts(),
@@ -592,7 +594,7 @@ impl Runtime {
                 backdrop_disabled: self.scene.cvns_backdrop_disabled(),
                 layer_fade_alpha: self.scene.cvns_layer_fade_alpha(),
             },
-            crate::snapshot::cvns::CvnsVmCapture {
+            crate::format::snapshot::cvns::CvnsVmCapture {
                 save_title: self.save_title.bytes().to_vec(),
                 scene_title: self.platform.scene_title().to_vec(),
                 script_names: vm.script_names,
@@ -621,7 +623,7 @@ impl Runtime {
     /// record format leaves the VM, bit 0 and the held image as they were.
     pub(super) fn capture_snapshot(
         &mut self,
-        vm: crate::machine::VmImage,
+        vm: crate::vm::machine::VmImage,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let layout = self.require_snapshot_layout()?;
         let (bytes, script_image) = if layout == SnapshotLayout::CvnsCsp1 {
@@ -630,7 +632,7 @@ impl Runtime {
             let (snapshot, script_image) = self.engine_snapshot_with(vm)?;
             (snapshot.encode_with_layout(layout)?, script_image)
         };
-        if bytes.len() > crate::snapshot::MAX_SNAPSHOT {
+        if bytes.len() > crate::format::snapshot::MAX_SNAPSHOT {
             return Err("snapshot exceeds the original 3 MiB buffer".into());
         }
         let header = self.snapshot_header()?;
@@ -873,7 +875,7 @@ impl Runtime {
                     self.messages.screen_size().map(|value| value as i32),
                 )?;
                 let common_size = self.machine.loaded_script(1).map_or(0, |script| {
-                    crate::ps3::HEADER_SIZE + script.header().decoded_size as usize
+                    crate::format::ps3::HEADER_SIZE + script.header().decoded_size as usize
                 });
                 if snapshot.script_sizes[1] as usize != common_size {
                     return Err("original CVNS save uses a different common script size".into());
@@ -948,7 +950,7 @@ impl Runtime {
             .get(&LOAD_CALLBACK)
             .filter(|c| c.enabled)
             .map(|c| (c.script_slot, c.target as usize));
-        let image = crate::machine::VmImage {
+        let image = crate::vm::machine::VmImage {
             script_names: snapshot.script_names.clone(),
             script_sizes: snapshot.script_sizes,
             active_slot: snapshot.active_slot,
@@ -966,9 +968,9 @@ impl Runtime {
         snapshot
             .variables
             .apply_to_state(&mut vm.state, self.bootstrap.cvns_persistent_starts())?;
-        let mut budget = crate::snapshot::RESTORE_PIXELS;
+        let mut budget = crate::format::snapshot::RESTORE_PIXELS;
         let mut image_src = self.images.with_paths(self.bootstrap.paths());
-        let mut scene_images = vec![None; crate::scene::cvns::CVNS_IMAGES];
+        let mut scene_images = vec![None; crate::render::scene::cvns::CVNS_IMAGES];
         for (&idx, saved_buf) in &snapshot.images {
             scene_images[usize::from(idx)] = Some(saved_buf.load(&mut image_src, &mut budget)?);
         }
@@ -977,11 +979,11 @@ impl Runtime {
             .as_ref()
             .map(|m| m.restore(&mut budget))
             .transpose()?;
-        let mut scene_sprites = vec![None; crate::scene::cvns::CVNS_SPRITES];
+        let mut scene_sprites = vec![None; crate::render::scene::cvns::CVNS_SPRITES];
         for (&idx, sp) in &snapshot.sprites {
             scene_sprites[usize::from(idx)] = Some(sp.clone());
         }
-        let cvns_scene = crate::scene::cvns::CvnsScene {
+        let cvns_scene = crate::render::scene::cvns::CvnsScene {
             images: scene_images,
             sprites: scene_sprites,
             fade: snapshot.fade,
@@ -989,17 +991,17 @@ impl Runtime {
             quake: snapshot.quake,
             cg_seen: snapshot.cg_seen.clone(),
         };
-        let mut cvns_windows: [Option<crate::message::cvns::CvnsWindow>;
-            crate::message::cvns::CVNS_WINDOWS] = Default::default();
+        let mut cvns_windows: [Option<crate::render::message::cvns::CvnsWindow>;
+            crate::render::message::cvns::CVNS_WINDOWS] = Default::default();
         for (&idx, win) in &snapshot.windows {
             cvns_windows[usize::from(idx)] = Some(win.clone());
         }
-        let mut cvns_messages: [Option<crate::message::cvns::CvnsMessage>;
-            crate::message::cvns::CVNS_MESSAGES] = Default::default();
+        let mut cvns_messages: [Option<crate::render::message::cvns::CvnsMessage>;
+            crate::render::message::cvns::CVNS_MESSAGES] = Default::default();
         for (&idx, msg) in &snapshot.messages {
             cvns_messages[usize::from(idx)] = Some(msg.load(&mut image_src, &mut budget)?);
         }
-        let cvns_msg_host = crate::message::cvns::CvnsMessageHost {
+        let cvns_msg_host = crate::render::message::cvns::CvnsMessageHost {
             windows: cvns_windows,
             messages: cvns_messages,
             text_shadow: snapshot.text_shadow,
@@ -1008,7 +1010,8 @@ impl Runtime {
             auto_wait_elapsed_ms: snapshot.auto_wait_elapsed_ms,
             click_wait_elapsed_ms: snapshot.click_wait_elapsed_ms,
         };
-        let mut texts: [Option<crate::message::TextObject>; TEXT_OBJECTS] = Default::default();
+        let mut texts: [Option<crate::render::message::TextObject>; TEXT_OBJECTS] =
+            Default::default();
         for (&idx, obj) in &snapshot.texts {
             texts[usize::from(idx)] = Some(obj.clone());
         }
@@ -1058,7 +1061,7 @@ impl Runtime {
         }
         let quake = snapshot.effects[0]
             .as_deref()
-            .map(crate::scene::Quake::restore)
+            .map(crate::render::scene::Quake::restore)
             .transpose()?;
         if quake.as_ref().is_some_and(|q| q.mode & 0xf00 == 0x100)
             && !self.scene.config.allow_triangle_quake
@@ -1067,10 +1070,10 @@ impl Runtime {
         }
         let fade = snapshot.effects[1]
             .as_deref()
-            .map(crate::fade::Fade::restore)
+            .map(crate::render::fade::Fade::restore)
             .transpose()?;
         let strip = match snapshot.effects[3].as_deref() {
-            Some(record) => crate::scene::StripWipe::restore(record, self.screen_size())?,
+            Some(record) => crate::render::scene::StripWipe::restore(record, self.screen_size())?,
             None => None,
         };
         // 0x6a0 holds D3D render-target allocation metadata, not overlay pixels.
@@ -1100,7 +1103,7 @@ impl Runtime {
             .get(&LOAD_CALLBACK)
             .filter(|c| c.enabled)
             .map(|c| (c.script_slot, c.target as usize));
-        let image = crate::machine::VmImage {
+        let image = crate::vm::machine::VmImage {
             script_names: snapshot.script_names.clone(),
             script_sizes: snapshot.script_sizes,
             active_slot: snapshot.active_slot,
@@ -1118,7 +1121,7 @@ impl Runtime {
         snapshot.variables.apply_to_state(&mut vm.state)?;
         let backup = self.should_backup_before_load(slot);
         // Candidate hosts first: images, windows and texts must all rebuild.
-        let mut budget = crate::snapshot::RESTORE_PIXELS;
+        let mut budget = crate::format::snapshot::RESTORE_PIXELS;
         let mut images = self.images.with_paths(self.bootstrap.paths());
         let effect_records: Vec<_> = snapshot
             .raw_objects
@@ -1145,9 +1148,11 @@ impl Runtime {
         // Record 0x620 follows the objects it shades.
         let mask = snapshot.effects[2]
             .as_deref()
-            .map(|record| crate::scene::MaskTransition::restore(record, &objects, &mut images))
+            .map(|record| {
+                crate::render::scene::MaskTransition::restore(record, &objects, &mut images)
+            })
             .transpose()?;
-        let mut windows: [Option<crate::message::MessageWindow>; MESSAGE_WINDOWS] =
+        let mut windows: [Option<crate::render::message::MessageWindow>; MESSAGE_WINDOWS] =
             Default::default();
         for (slot, saved) in snapshot.windows.iter().enumerate() {
             if let Some(saved) = saved {
@@ -1161,7 +1166,7 @@ impl Runtime {
                 !(layout == SnapshotLayout::TextV1SceneLegacy && body.len() == 4 && body[2] >= 0x50)
             })
             .collect();
-        let effects = crate::scene::SceneHost::load_effect_pools(
+        let effects = crate::render::scene::SceneHost::load_effect_pools(
             &effect_records,
             &mut images,
             &mut restored_random,
@@ -1187,7 +1192,7 @@ impl Runtime {
             &mut objects,
             &mut self.scene_movies.with_paths(
                 self.bootstrap.paths(),
-                crate::resources::ResourceKind::SceneMovie,
+                crate::host::resources::ResourceKind::SceneMovie,
             ),
             layout,
         )?;
@@ -1216,7 +1221,7 @@ impl Runtime {
         )?;
         let mut sequence = self.sequence.clone();
         if layout.old_tables() {
-            sequence = crate::sequence::SequenceHost::default();
+            sequence = crate::runtime::sequence::SequenceHost::default();
         } else {
             sequence.restore(&snapshot.record_6e0)?;
         }
@@ -1308,9 +1313,10 @@ impl Runtime {
         if in_range {
             let mut best = 0;
             for slot in start..start.wrapping_add(count) {
-                if let Some(bytes) =
-                    crate::save_menu::SaveSource::read_header(&mut self.saves, slot as u16)?
-                    && let Ok(header) = SaveHeader::parse_family(&bytes, family)
+                if let Some(bytes) = crate::runtime::save_menu::SaveSource::read_header(
+                    &mut self.saves,
+                    slot as u16,
+                )? && let Ok(header) = SaveHeader::parse_family(&bytes, family)
                     && header.ordering_key > best
                 {
                     best = header.ordering_key;
@@ -1377,7 +1383,7 @@ impl Runtime {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let pc = request.pc();
         let fail = |why: &'static str| error(pc, 0x21ac, why);
-        if slot <= 0 || slot > 999 || img_slot >= crate::scene::cvns::CVNS_IMAGES as u32 {
+        if slot <= 0 || slot > 999 || img_slot >= crate::render::scene::cvns::CVNS_IMAGES as u32 {
             request.complete(&mut self.machine, 0x4010)?;
             self.machine
                 .state_mut()
@@ -1416,7 +1422,7 @@ impl Runtime {
                 None
             } else {
                 let pixels = decode_bmp(&auxiliary)?;
-                let mut layer = crate::scene::cvns::CvnsImageLayer::from_image(
+                let mut layer = crate::render::scene::cvns::CvnsImageLayer::from_image(
                     Vec::new(),
                     Vec::new(),
                     pixels,
@@ -1425,7 +1431,9 @@ impl Runtime {
                     false,
                 );
                 layer.captured = true;
-                Some(crate::scene::cvns::CvnsImageBuffer::with_base(layer))
+                Some(crate::render::scene::cvns::CvnsImageBuffer::with_base(
+                    layer,
+                ))
             }
         } else {
             None
@@ -1514,7 +1522,7 @@ impl Runtime {
                     surface: false,
                 })
             } else {
-                crate::save::Csv2Layout::parse(&bytes, bytes.len() as u64)?;
+                crate::format::save::Csv2Layout::parse(&bytes, bytes.len() as u64)?;
                 let (_, auxiliary) = Csv2Save::decode_auxiliary(&bytes, SaveFamily::Cmvs)?;
                 Some(ObjectImage {
                     filter: None,
@@ -1841,22 +1849,22 @@ mod layout_tests {
         assert_eq!(aux_bytes, b"BMthumb");
 
         struct MapSaves(std::collections::BTreeMap<u16, Vec<u8>>);
-        impl crate::save_menu::SaveSource for MapSaves {
+        impl crate::runtime::save_menu::SaveSource for MapSaves {
             fn read_header(&mut self, slot: u16) -> std::io::Result<Option<Vec<u8>>> {
                 Ok(self.0.get(&slot).cloned())
             }
         }
         let mut files = MapSaves(std::collections::BTreeMap::from([(1, bytes.clone())]));
-        let menu = crate::save_menu::SaveMenu::scan_cvns(&mut files, 3).unwrap();
+        let menu = crate::runtime::save_menu::SaveMenu::scan_cvns(&mut files, 3).unwrap();
         assert_eq!(menu.slots.len(), 3);
         assert!(matches!(
             menu.slots[0],
-            crate::save_menu::SlotStatus::Recognized(_)
+            crate::runtime::save_menu::SlotStatus::Recognized(_)
         ));
         assert_eq!(menu.latest, Some(0));
 
         // 0x2bb on CVNS must reject slot 0 (reserved for CSS0 save000.dat) and accept slot 1.
-        let mut host = crate::save_menu::SaveMenuHost::for_profile(
+        let mut host = crate::runtime::save_menu::SaveMenuHost::for_profile(
             crate::profile::Registry::builtin()
                 .profile("cvns-20090203")
                 .unwrap(),
@@ -1885,8 +1893,8 @@ mod layout_tests {
             raw.extend(word.to_le_bytes());
         }
         raw.extend(code.into_iter().map(|b| b.rotate_left(1).wrapping_add(124)));
-        let dummy_script = crate::ps3::Script::decode(&raw).unwrap();
-        let mut vm = crate::machine::Machine::new(&dummy_script).unwrap();
+        let dummy_script = crate::format::ps3::Script::decode(&raw).unwrap();
+        let mut vm = crate::vm::machine::Machine::new(&dummy_script).unwrap();
         vm.state_mut().set_bit(0, false).unwrap();
         for expected in [0u32, 1u32] {
             while vm.pending_system().is_none() {
@@ -1894,7 +1902,7 @@ mod layout_tests {
             }
             let (pc, command) = vm.pending_system().unwrap();
             host.handle(
-                &mut crate::dispatch::Call::new(&mut vm, pc, command),
+                &mut crate::vm::dispatch::Call::new(&mut vm, pc, command),
                 &mut files,
             )
             .unwrap();

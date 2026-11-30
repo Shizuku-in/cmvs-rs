@@ -16,6 +16,20 @@ unsafe_code = "forbid"
 all = "warn"
 
 [workspace.dependencies]
+cmvs-assembler = { path = "crates/cmvs-assembler" }
+cmvs-audio = { path = "crates/cmvs-audio", default-features = false }
+cmvs-console = { path = "crates/cmvs-console" }
+cmvs-core = { path = "crates/cmvs-core", default-features = false }
+cmvs-desktop = { path = "crates/cmvs-desktop" }
+cmvs-disassembler = { path = "crates/cmvs-disassembler" }
+cmvs-font = { path = "crates/cmvs-font", default-features = false }
+cmvs-host = { path = "crates/cmvs-host", default-features = false }
+cmvs-input = { path = "crates/cmvs-input" }
+cmvs-native = { path = "crates/cmvs-native", default-features = false }
+cmvs-tooling = { path = "crates/cmvs-tooling" }
+cmvs-video = { path = "crates/cmvs-video" }
+cmvs-wgpu = { path = "crates/cmvs-wgpu" }
+
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl"] }
 pollster = "=1.0.1"
 wasm-bindgen = "=0.2.130"

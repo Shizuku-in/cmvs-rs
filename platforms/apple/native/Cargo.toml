@@ -13,12 +13,12 @@ crate-type = ["rlib", "staticlib"]
 unsafe_code = "deny"
 
 [dependencies]
-cmvs-host = { path = "../../../crates/cmvs-host", default-features = false, features = ["std-fs"] }
-cmvs-core = { path = "../../../crates/cmvs-core" }
-cmvs-font = { path = "../../../crates/cmvs-font" }
-cmvs-input = { path = "../../../crates/cmvs-input" }
-cmvs-audio = { path = "../../../crates/cmvs-audio", features = ["native"] }
-cmvs-wgpu = { path = "../../../crates/cmvs-wgpu" }
+cmvs-host = { workspace = true, features = ["std-fs"] }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-font = { workspace = true, default-features = true }
+cmvs-input.workspace = true
+cmvs-audio = { workspace = true, default-features = true, features = ["native"] }
+cmvs-wgpu.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 zip = { version = "=7.2.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

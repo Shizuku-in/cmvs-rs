@@ -11,4 +11,4 @@ description = "Platform-independent CMVS host touch input and viewport adapter"
 workspace = true
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
+cmvs-core = { workspace = true, default-features = true }

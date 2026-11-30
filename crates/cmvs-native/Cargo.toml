@@ -41,4 +41,4 @@ windows-sys = { version = "=0.61.2", features = [
 crate-type = ["rlib", "staticlib"]
 
 [target.'cfg(target_os = "horizon")'.dependencies]
-cmvs-core = { path = "../cmvs-core", optional = true, default-features = false, features = ["std-fs"] }
+cmvs-core = { workspace = true, optional = true, features = ["std-fs"] }

@@ -1,6 +1,6 @@
 //! Checks each pending system command against the selected profile before any host runs it.
 use super::{CommandStatus, EngineProfile, GameRecord, ProfileSelection, SelectionBasis};
-use crate::machine::Machine;
+use crate::vm::machine::Machine;
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

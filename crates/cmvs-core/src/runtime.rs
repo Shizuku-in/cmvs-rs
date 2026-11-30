@@ -53,46 +53,70 @@
 //! [`SnapshotPolicy`] controls gameplay snapshots. The default captures state and
 //! returns an error if the state includes unsupported records.
 //! Errors from VM execution, resources, and host services propagate to the caller.
-use crate::filesystem::HostFs;
-pub use crate::modules::{bootstrap, save_menu, script_control};
+pub mod bootstrap;
+pub(crate) mod buttons;
+mod color_picker;
+pub mod controls;
+mod dialog;
+mod frame;
+pub(crate) mod history;
+mod lifecycle;
+mod message_dialog;
+pub(crate) mod message_flags;
+mod preferences;
+mod save;
+pub mod save_menu;
+pub mod script_control;
+mod script_settings;
+pub(crate) mod sequence;
+mod slot_edit;
+mod text_dialog;
+pub(crate) mod timers;
+
 use crate::{
     MAX_PAYLOAD,
-    audio::{AudioBackend, AudioHost, RecordingAudio},
-    bootstrap::Bootstrap,
-    camera::CameraHost,
-    capture::ScreenCapture,
-    fade::SkipGate,
-    gesture::PointerGesture,
-    image::ImageArchives,
-    input::ActionInput,
-    machine::{IntoSharedScript, Machine, StepCode},
-    message::MessageHost,
-    movie::{DirectoryMovies, MovieHost},
-    platform::{DirectoryAssets, PlatformBackend, PlatformHost},
+    format::{
+        ps3::Script,
+        snapshot::{SaveImage, SaveInfo, SaveTitle},
+        system_save::{
+            FileSystemSave, NewSystemSave, ProfileSystemSave, SystemSaveEvent, SystemSaveHost,
+            SystemSaveSink,
+        },
+    },
+    host::{
+        audio::{AudioBackend, AudioHost, RecordingAudio},
+        filesystem::HostFs,
+        gesture::PointerGesture,
+        image::ImageArchives,
+        input::ActionInput,
+        movie::{DirectoryMovies, MovieHost},
+        platform::{DirectoryAssets, PlatformBackend, PlatformHost},
+        random::CrtRandom,
+        resources::{ResourceArchives, ResourceKind},
+    },
     profile::{CommandGate, Game, GameFiles},
-    ps3::Script,
-    random::CrtRandom,
-    resources::{ResourceArchives, ResourceKind},
-    save_menu::{DirectorySaves, SaveMenuHost},
-    scene::SceneHost,
-    script_control::{ControlEvent, RegisteredScripts, ScriptControl},
-    snapshot::{SaveImage, SaveInfo, SaveTitle},
-    system_save::{
-        FileSystemSave, NewSystemSave, ProfileSystemSave, SystemSaveEvent, SystemSaveHost,
-        SystemSaveSink,
+    render::{
+        camera::CameraHost, capture::ScreenCapture, fade::SkipGate, message::MessageHost,
+        scene::SceneHost,
     },
+    vm::machine::{IntoSharedScript, Machine, StepCode},
 };
-pub use crate::{
-    buttons::{
-        BUTTON_GROUPS, BUTTON_STATES, Button, ButtonGroup, ButtonHost, ButtonImage, ListGroup,
-    },
-    history::{HISTORY_CAPACITY, HistoryEntry, HistoryHost, MAX_HISTORY_TEXT, SAVED_ENTRIES},
-    message_flags::MessageFlags,
-    sequence::{
-        SAVED_SEQUENCE, SEQUENCE_ENTRIES, SequenceContext, SequenceEntry, SequenceHeader,
-        SequenceHost,
-    },
-    timers::{TIMER_SLOTS, VmTimers},
+use bootstrap::Bootstrap;
+pub use buttons::{
+    BUTTON_GROUPS, BUTTON_STATES, Button, ButtonGroup, ButtonHost, ButtonImage, ListGroup,
+};
+pub use dialog::{DialogButton, DialogPage};
+pub use frame::{FrameBudget, FrameDriver, FrameOutcome};
+pub use history::{HISTORY_CAPACITY, HistoryEntry, HistoryHost, MAX_HISTORY_TEXT, SAVED_ENTRIES};
+pub use message_flags::MessageFlags;
+pub use save::{
+    SaveTime, save_time_from_unix, snapshot_layout_for, snapshot_layout_supported, thumbnail_bmp,
+    utc_save_time,
+};
+use save_menu::{DirectorySaves, SaveMenuHost};
+use script_control::{ControlEvent, RegisteredScripts, ScriptControl};
+pub use sequence::{
+    SAVED_SEQUENCE, SEQUENCE_ENTRIES, SequenceContext, SequenceEntry, SequenceHeader, SequenceHost,
 };
 use std::{
     error::Error,
@@ -100,25 +124,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-mod color_picker;
-pub mod controls;
-mod dialog;
-mod frame;
-mod message_dialog;
-mod text_dialog;
-pub use dialog::{DialogButton, DialogPage};
-pub use frame::{FrameBudget, FrameDriver, FrameOutcome};
 pub use text_dialog::CommentEdit;
-mod lifecycle;
-mod preferences;
-mod save;
-mod script_settings;
-mod slot_edit;
-pub use save::{
-    SaveTime, save_time_from_unix, snapshot_layout_for, snapshot_layout_supported, thumbnail_bmp,
-    utc_save_time,
-};
+pub use timers::{TIMER_SLOTS, VmTimers};
 
 enum SystemOutput {
     New(NewSystemSave),
@@ -169,7 +176,7 @@ pub fn load_start_with_fs(
 /// or malformed script data; no script instructions are executed.
 #[cfg(feature = "std-fs")]
 pub fn load_start(root: &Path, files: &GameFiles) -> Result<Script, Box<dyn Error + Send + Sync>> {
-    load_start_with_fs(&crate::filesystem::StdFs, root, files)
+    load_start_with_fs(&crate::host::filesystem::StdFs, root, files)
 }
 /// Result of one [`Runtime::tick`], used to drive the host loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,11 +210,11 @@ pub enum RuntimeEvent {
 #[derive(Debug)]
 pub enum RuntimeError {
     /// Bytecode decoding, evaluation, or VM state failure.
-    Decode(crate::bytecode::DecodeError),
+    Decode(crate::vm::bytecode::DecodeError),
     /// System command rejected by the profile evidence gate.
     Gate(crate::profile::GateError),
     /// Command handler or backend failure during dispatch.
-    Dispatch(crate::dispatch::DispatchError),
+    Dispatch(crate::vm::dispatch::DispatchError),
     /// Resource, snapshot, or scene format validation failure.
     Format(crate::FormatError),
     /// Filesystem or host I/O failure.
@@ -239,7 +246,7 @@ impl RuntimeError {
     }
 
     /// Returns the dispatch error when a command handler failed.
-    pub fn as_dispatch(&self) -> Option<&crate::dispatch::DispatchError> {
+    pub fn as_dispatch(&self) -> Option<&crate::vm::dispatch::DispatchError> {
         match self {
             Self::Dispatch(error) => Some(error),
             _ => None,
@@ -247,7 +254,7 @@ impl RuntimeError {
     }
 
     /// Returns the underlying decode error, including when wrapped by dispatch or other errors.
-    pub fn as_decode(&self) -> Option<&crate::bytecode::DecodeError> {
+    pub fn as_decode(&self) -> Option<&crate::vm::bytecode::DecodeError> {
         match self {
             Self::Decode(error) => Some(error),
             Self::Dispatch(error) => error.as_decode(),
@@ -307,8 +314,8 @@ impl Error for RuntimeError {
     }
 }
 
-impl From<crate::bytecode::DecodeError> for RuntimeError {
-    fn from(error: crate::bytecode::DecodeError) -> Self {
+impl From<crate::vm::bytecode::DecodeError> for RuntimeError {
+    fn from(error: crate::vm::bytecode::DecodeError) -> Self {
         Self::Decode(error)
     }
 }
@@ -319,8 +326,8 @@ impl From<crate::profile::GateError> for RuntimeError {
     }
 }
 
-impl From<crate::dispatch::DispatchError> for RuntimeError {
-    fn from(error: crate::dispatch::DispatchError) -> Self {
+impl From<crate::vm::dispatch::DispatchError> for RuntimeError {
+    fn from(error: crate::vm::dispatch::DispatchError) -> Self {
         Self::Dispatch(error)
     }
 }
@@ -343,7 +350,7 @@ impl From<Box<dyn Error + Send + Sync>> for RuntimeError {
             Ok(error) => return *error,
             Err(error) => error,
         };
-        let error = match error.downcast::<crate::bytecode::DecodeError>() {
+        let error = match error.downcast::<crate::vm::bytecode::DecodeError>() {
             Ok(error) => return Self::Decode(*error),
             Err(error) => error,
         };
@@ -351,7 +358,7 @@ impl From<Box<dyn Error + Send + Sync>> for RuntimeError {
             Ok(error) => return Self::Gate(*error),
             Err(error) => error,
         };
-        let error = match error.downcast::<crate::dispatch::DispatchError>() {
+        let error = match error.downcast::<crate::vm::dispatch::DispatchError>() {
             Ok(error) => return Self::Dispatch(*error),
             Err(error) => error,
         };
@@ -415,7 +422,7 @@ pub struct RuntimeOptions {
     pub skip_auto_resume: bool,
     /// Decode full-screen CMV frames during [`Runtime::advance_playback`].
     pub decode_cmv_frames: bool,
-    /// Host filesystem capability; defaults to [`StdFs`](crate::filesystem::StdFs) when enabled.
+    /// Host filesystem capability; defaults to [`StdFs`](crate::host::filesystem::StdFs) when enabled.
     pub fs: Option<Arc<dyn HostFs>>,
 }
 
@@ -433,7 +440,7 @@ pub struct Runtime {
     in_game_color_picker: bool,
     in_game_message_dialogs: bool,
     in_game_text_dialogs: bool,
-    dialog_font: Option<Box<dyn crate::message::GlyphRasterizer + Send>>,
+    dialog_font: Option<Box<dyn crate::render::message::GlyphRasterizer + Send>>,
     dialog: Option<dialog::Dialog>,
     machine: Machine,
     gate: CommandGate,
@@ -467,8 +474,8 @@ pub struct Runtime {
     save_info: SaveInfo,
     gesture: PointerGesture,
     message_flags: MessageFlags,
-    settings: crate::settings::SettingsHost,
-    configuration: crate::settings::Configuration,
+    settings: crate::host::settings::SettingsHost,
+    configuration: crate::host::settings::Configuration,
     // Keep the window and text tables off small host thread stacks.
     messages: Box<MessageHost>,
     history: HistoryHost,
@@ -514,7 +521,7 @@ impl Runtime {
             None => {
                 #[cfg(feature = "std-fs")]
                 {
-                    crate::filesystem::default_fs()
+                    crate::host::filesystem::default_fs()
                 }
                 #[cfg(not(feature = "std-fs"))]
                 {
@@ -584,7 +591,7 @@ impl Runtime {
             game,
             virtual_tick,
             encoding,
-            crate::filesystem::default_fs(),
+            crate::host::filesystem::default_fs(),
         )
     }
 
@@ -602,11 +609,11 @@ impl Runtime {
         machine.set_current_name(game.files.start_name());
         // 0x14000a3c0 reads the startup settings; cmvs.cfg (or CVNS cvns.cfg) is optional and read only.
         let profile = game.selection.profile;
-        let configuration = crate::settings::Configuration::read_with_fs(
+        let configuration = crate::host::settings::Configuration::read_with_fs(
             &*fs,
             &root.join(profile.config_file_name()),
         )?
-        .unwrap_or(crate::settings::Configuration::new(Vec::new())?);
+        .unwrap_or(crate::host::settings::Configuration::new(Vec::new())?);
         let screen_size = configuration.screen_size_for_profile(profile)?;
         let mut scene = SceneHost::for_profile(profile);
         scene.set_screen_size(screen_size);
@@ -619,14 +626,15 @@ impl Runtime {
         let text = configuration.bytes();
         let mut save_menu = SaveMenuHost::for_profile(profile);
         save_menu.set_confirmations(
-            crate::save_menu::profile_int(text, "SYSTEM_INFO", "DLG_LOAD", 0) != 0,
-            crate::save_menu::profile_int(text, "SYSTEM_INFO", "DLG_SAVE", 0) != 0,
+            crate::runtime::save_menu::profile_int(text, "SYSTEM_INFO", "DLG_LOAD", 0) != 0,
+            crate::runtime::save_menu::profile_int(text, "SYSTEM_INFO", "DLG_SAVE", 0) != 0,
         );
         let audio = AudioHost::for_profile(profile, text);
-        let settings = crate::settings::SettingsHost::from_ini(text);
+        let settings = crate::host::settings::SettingsHost::from_ini(text);
         settings.check_font_face()?;
         let message_flags = MessageFlags::from_ini(text);
-        let effects = crate::save_menu::profile_int(text, "SYSTEM_INFO", "EFFECT_USE", 1) != 0;
+        let effects =
+            crate::runtime::save_menu::profile_int(text, "SYSTEM_INFO", "EFFECT_USE", 1) != 0;
         let mut platform = PlatformHost::default();
         platform.configure_display_selection(text);
         if game.selection.profile.uses_window_full_move() {
@@ -735,7 +743,7 @@ impl Runtime {
                     )
                     .ok()
                     .and_then(|script| {
-                        let instructions = crate::bytecode::decode_layout(
+                        let instructions = crate::vm::bytecode::decode_layout(
                             script.code(),
                             script.header().entry_pc,
                             &script.labels(),
@@ -815,11 +823,11 @@ impl Runtime {
         &self.movies
     }
     /// Full-screen movie for direct presentation. Open panels draw it in the scene instead.
-    pub fn movie_frame(&self) -> Option<&crate::raster::RgbaImage> {
+    pub fn movie_frame(&self) -> Option<&crate::render::raster::RgbaImage> {
         self.movies.player_image().filter(|_| self.dialog.is_none())
     }
     /// Install the host-provided Theora decoder factory for MGV movies.
-    pub fn set_mgv_factory(&mut self, factory: Box<dyn crate::mgv::DecoderFactory>) {
+    pub fn set_mgv_factory(&mut self, factory: Box<dyn crate::format::mgv::DecoderFactory>) {
         self.movies.set_mgv_factory(factory);
     }
     /// Enable scene-movie prefetching on a worker thread.
@@ -839,7 +847,7 @@ impl Runtime {
         self.movies.set_scene_cache_limit((bytes / 4).min(64 << 20));
     }
     /// Configure extra image-decoding threads; see [`ImageArchives::set_decode_threads`].
-    pub fn set_image_decode_threads(&mut self, threads: crate::image::DecodeThreads) {
+    pub fn set_image_decode_threads(&mut self, threads: crate::host::image::DecodeThreads) {
         self.images.set_decode_threads(threads);
         self.movies.set_decode_threads(threads);
     }
@@ -857,27 +865,35 @@ impl Runtime {
     /// when the host needs to distinguish the two output paths.
     /// Movie frames keep their decoded dimensions; scene output uses [`Self::screen_size`].
     /// Unsupported scene state returns an error.
-    pub fn render_frame(&self) -> Result<crate::raster::RgbaImage, crate::FormatError> {
+    pub fn render_frame(&self) -> Result<crate::render::raster::RgbaImage, crate::FormatError> {
         match self.movie_frame() {
             Some(image) => Ok(image.clone()),
             None => self.render_scene_frame(),
         }
     }
     /// Render the scene in software, including visible CVNS message windows.
-    pub fn render_scene_frame(&self) -> Result<crate::raster::RgbaImage, crate::FormatError> {
+    pub fn render_scene_frame(
+        &self,
+    ) -> Result<crate::render::raster::RgbaImage, crate::FormatError> {
         self.prepare_scene_frame()?.render_cpu()
     }
     /// Prepare the scene at the logical screen size without rasterizing glyphs.
     pub fn prepare_scene_frame(
         &self,
-    ) -> Result<crate::scene_render::RenderFrame<'_>, crate::FormatError> {
+    ) -> Result<crate::render::scene_render::RenderFrame<'_>, crate::FormatError> {
         let [width, height] = self.screen_size();
         let windows = if self.scene.cvns().is_some() {
             self.messages.visible_window_objects().collect()
         } else {
             Vec::new()
         };
-        crate::scene_render::prepare_scene(&self.scene, Some(&self.camera), &windows, width, height)
+        crate::render::scene_render::prepare_scene(
+            &self.scene,
+            Some(&self.camera),
+            &windows,
+            width,
+            height,
+        )
     }
     /// Service audio and advance movies and scene state by `delta_ms` milliseconds.
     ///
@@ -938,14 +954,14 @@ impl Runtime {
         self.draw_capture()
     }
     fn draw_capture(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let texts = (0..crate::message::TEXT_OBJECTS).filter_map(|i| self.messages.text(i));
+        let texts = (0..crate::render::message::TEXT_OBJECTS).filter_map(|i| self.messages.text(i));
         if texts
             .filter(|text| text.visible)
             .any(|text| text.glyphs.iter().any(|g| g.shown && g.opacity != 0))
         {
             return Err("screen capture over visible glyphs needs the font backend".into());
         }
-        if (0..crate::message::AUXILIARY_TEXTS)
+        if (0..crate::render::message::AUXILIARY_TEXTS)
             .filter_map(|i| self.messages.auxiliary_text(i))
             .any(|group| group.attached_glyphs().next().is_some())
         {
@@ -953,7 +969,7 @@ impl Runtime {
         }
         let windows: Vec<_> = self.messages.visible_window_objects().collect();
         let [width, height] = self.screen_size();
-        let frame = crate::scene_render::render_scene(
+        let frame = crate::render::scene_render::render_scene(
             &self.scene,
             Some(&self.camera),
             &windows,
@@ -981,7 +997,7 @@ impl Runtime {
     /// the cursor. Returns an error if no capture is due or the dimensions differ.
     pub fn supply_capture(
         &mut self,
-        frame: crate::raster::RgbaImage,
+        frame: crate::render::raster::RgbaImage,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if !self.capture_due {
             return Err("no screen capture is due".into());
@@ -1095,7 +1111,7 @@ impl Runtime {
         !self.quit && (self.focused || self.settings.active_draw())
     }
     /// Runtime settings, including font, focus, and message preferences.
-    pub fn settings(&self) -> &crate::settings::SettingsHost {
+    pub fn settings(&self) -> &crate::host::settings::SettingsHost {
         &self.settings
     }
     // Runtime check 0x14000b666 substitutes a missing configured font face.
@@ -1121,7 +1137,7 @@ impl Runtime {
         self.messages.set_record_output(enabled);
     }
     /// Install font measurements for text layout before executing text output.
-    pub fn set_glyph_metrics(&mut self, metrics: Box<dyn crate::message::GlyphMetrics>) {
+    pub fn set_glyph_metrics(&mut self, metrics: Box<dyn crate::render::message::GlyphMetrics>) {
         self.messages.set_glyph_metrics(metrics);
     }
     /// Gameplay-save slot metadata and menu state.
@@ -1197,8 +1213,12 @@ impl Runtime {
         &self,
         path: impl AsRef<Path>,
         fs: Arc<dyn HostFs>,
-    ) -> crate::system_save::FileSystemSave {
-        crate::system_save::FileSystemSave::for_profile_with_fs(self.gate.profile(), path, fs)
+    ) -> crate::format::system_save::FileSystemSave {
+        crate::format::system_save::FileSystemSave::for_profile_with_fs(
+            self.gate.profile(),
+            path,
+            fs,
+        )
     }
 
     fn sync_cvns_persistent_starts(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1454,10 +1474,10 @@ impl Runtime {
     }
     fn handle_runtime(
         &mut self,
-        request: crate::dispatch::RuntimeCall,
+        request: crate::vm::dispatch::RuntimeCall,
         backend: &mut impl PlatformBackend,
     ) -> Result<RuntimeEvent, Box<dyn Error + Send + Sync>> {
-        use crate::dispatch::RuntimeOperation::*;
+        use crate::vm::dispatch::RuntimeOperation::*;
         request.validate(&self.machine)?;
         match request.operation() {
             Quit | Reset => return self.handle_lifecycle(&request),
@@ -1466,7 +1486,7 @@ impl Runtime {
                 let mut vm = self
                     .machine
                     .capture_vm()
-                    .map_err(|why| crate::evaluate::error(pc, 0x22b2, why))?;
+                    .map_err(|why| crate::vm::evaluate::error(pc, 0x22b2, why))?;
                 vm.pc = pc as u32 + 2;
                 vm.repeat_count = 0;
                 self.capture_snapshot(vm)?;
@@ -1504,11 +1524,11 @@ impl Runtime {
                 }
                 let color = backend.choose_color(swatches)?;
                 request.complete(&mut self.machine, 0x4008)?;
-                crate::dispatch::store_color_result(self.machine.state_mut(), color);
+                crate::vm::dispatch::store_color_result(self.machine.state_mut(), color);
             }
             TextDialog { arguments } => {
                 let binding =
-                    crate::dispatch::VmTextDialog::new(&self.machine, arguments, |why| {
+                    crate::vm::dispatch::VmTextDialog::new(&self.machine, arguments, |why| {
                         request.error(why)
                     })?;
                 let dialog = text_dialog::TextDialog::new(
@@ -1520,7 +1540,7 @@ impl Runtime {
                 return Ok(RuntimeEvent::Yield);
             }
             CvnsMessageDialog { arguments } => {
-                let message = crate::dispatch::cvns_message_request(&self.machine, arguments)?;
+                let message = crate::vm::dispatch::cvns_message_request(&self.machine, arguments)?;
                 let dialog = message_dialog::MessageDialog::new(
                     message,
                     self.machine.text_encoding(),
@@ -1547,7 +1567,7 @@ impl Runtime {
                 let mask_name = self.machine.resolve_string(mask_ref)?;
                 let loaded = {
                     let mut source = self.images.with_paths(self.bootstrap.paths());
-                    crate::image::load(&mut source, &mask_name)?
+                    crate::host::image::load(&mut source, &mask_name)?
                 };
                 let frame = self.render_scene_frame()?;
                 let ok = self.scene.cvns_mut().install_mask_capture(
@@ -1655,7 +1675,7 @@ impl Runtime {
         if let Some(first) = resolved.first_unreviewed {
             self.notices.push(first);
         }
-        let Some(entry) = crate::dispatch::resolve_entry(resolved.semantics, command) else {
+        let Some(entry) = crate::vm::dispatch::resolve_entry(resolved.semantics, command) else {
             return Ok(RuntimeEvent::Unhandled {
                 pc,
                 command: command + 0x2000,
@@ -1664,13 +1684,13 @@ impl Runtime {
         if entry.is_lifecycle() {
             let flow = entry.run(
                 &mut self.machine,
-                &mut crate::dispatch::Hosts {
+                &mut crate::vm::dispatch::Hosts {
                     runtime: true,
                     ..Default::default()
                 },
             )?;
             return match flow {
-                Some(crate::dispatch::Flow::Runtime(request)) => {
+                Some(crate::vm::dispatch::Flow::Runtime(request)) => {
                     Ok(self.handle_runtime(request, backend)?)
                 }
                 _ => Ok(RuntimeEvent::Unhandled {
@@ -1680,10 +1700,10 @@ impl Runtime {
             };
         }
         let id = self.system_save_identifier();
-        if matches!(command, 0x129 | crate::cvns::cmd::SYSTEM_SAVE_WRITE)
+        if matches!(command, 0x129 | crate::vm::cvns::cmd::SYSTEM_SAVE_WRITE)
             && self.system_output.is_some()
         {
-            if command == crate::cvns::cmd::SYSTEM_SAVE_WRITE {
+            if command == crate::vm::cvns::cmd::SYSTEM_SAVE_WRITE {
                 self.sync_cvns_persistent_starts()?;
             }
             let output = self
@@ -1692,8 +1712,8 @@ impl Runtime {
                 .expect("system output checked above");
             let flow = entry.run(
                 &mut self.machine,
-                &mut crate::dispatch::Hosts {
-                    system_write: Some(crate::dispatch::SystemWriteHosts {
+                &mut crate::vm::dispatch::Hosts {
+                    system_write: Some(crate::vm::dispatch::SystemWriteHosts {
                         host: &mut self.system_host,
                         sink: output,
                         random: &mut self.random,
@@ -1702,7 +1722,7 @@ impl Runtime {
                     ..Default::default()
                 },
             )?;
-            if flow == Some(crate::dispatch::Flow::SystemWritten) {
+            if flow == Some(crate::vm::dispatch::Flow::SystemWritten) {
                 let (path, fs) = (output.path(), Arc::clone(output.fs()));
                 self.system_source = self.open_system_source(path, fs);
                 return Ok(RuntimeEvent::Progress);
@@ -1713,15 +1733,16 @@ impl Runtime {
             });
         }
         if entry.uses_bootstrap() {
-            let mut hosts = crate::dispatch::Hosts::default();
-            if entry.capability == crate::dispatch::Capability::FunctionKeys {
-                hosts.function_keys =
-                    Some(crate::dispatch::FunctionKeys::Runtime(&mut self.bootstrap));
+            let mut hosts = crate::vm::dispatch::Hosts::default();
+            if entry.capability == crate::vm::dispatch::Capability::FunctionKeys {
+                hosts.function_keys = Some(crate::vm::dispatch::FunctionKeys::Runtime(
+                    &mut self.bootstrap,
+                ));
             } else {
                 hosts.bootstrap = Some(&mut self.bootstrap);
             }
             let flow = entry.run(&mut self.machine, &mut hosts)?;
-            if command == crate::cvns::cmd::SAVE_DIRECTORY
+            if command == crate::vm::cvns::cmd::SAVE_DIRECTORY
                 && let Some(directory) = self.bootstrap.paths().get(&(0x2016, 0))
             {
                 self.system_source
@@ -1736,7 +1757,7 @@ impl Runtime {
             if let Some(&interval) = self
                 .bootstrap
                 .settings()
-                .get(&(0x2000 + crate::cvns::cmd::FRAME_INTERVAL))
+                .get(&(0x2000 + crate::vm::cvns::cmd::FRAME_INTERVAL))
             {
                 self.settings.cvns_mut().frame_interval_ms = interval;
             }
@@ -1754,7 +1775,7 @@ impl Runtime {
             self.audio_backend.configure_paths(self.bootstrap.paths())?;
             self.audio_backend
                 .configure_archive_parameters(self.bootstrap.archive_parameters())?;
-            return Ok(if flow == Some(crate::dispatch::Flow::Done) {
+            return Ok(if flow == Some(crate::vm::dispatch::Flow::Done) {
                 RuntimeEvent::Progress
             } else {
                 RuntimeEvent::Unhandled {
@@ -1771,8 +1792,8 @@ impl Runtime {
             let flow = entry
                 .run(
                     &mut self.machine,
-                    &mut crate::dispatch::Hosts {
-                        waits: Some(crate::dispatch::WaitHosts {
+                    &mut crate::vm::dispatch::Hosts {
+                        waits: Some(crate::vm::dispatch::WaitHosts {
                             scene: Some(&mut self.scene),
                             camera: Some(&mut self.camera),
                             input: &mut self.input,
@@ -1785,17 +1806,19 @@ impl Runtime {
                 .expect("registered wait has a dispatch result");
             self.resume_run = flow.yields();
             return Ok(match flow {
-                crate::dispatch::Flow::Done => RuntimeEvent::Progress,
-                crate::dispatch::Flow::Runtime(_)
-                | crate::dispatch::Flow::Control(_)
-                | crate::dispatch::Flow::SystemSave(_)
-                | crate::dispatch::Flow::SystemWritten
-                | crate::dispatch::Flow::Platform(_)
-                | crate::dispatch::Flow::DeviceFramePending => {
+                crate::vm::dispatch::Flow::Done => RuntimeEvent::Progress,
+                crate::vm::dispatch::Flow::Runtime(_)
+                | crate::vm::dispatch::Flow::Control(_)
+                | crate::vm::dispatch::Flow::SystemSave(_)
+                | crate::vm::dispatch::Flow::SystemWritten
+                | crate::vm::dispatch::Flow::Platform(_)
+                | crate::vm::dispatch::Flow::DeviceFramePending => {
                     unreachable!("wait handler returned a platform event")
                 }
-                crate::dispatch::Flow::Yield | crate::dispatch::Flow::Wait => RuntimeEvent::Yield,
-                crate::dispatch::Flow::Unhandled | crate::dispatch::Flow::Unavailable => {
+                crate::vm::dispatch::Flow::Yield | crate::vm::dispatch::Flow::Wait => {
+                    RuntimeEvent::Yield
+                }
+                crate::vm::dispatch::Flow::Unhandled | crate::vm::dispatch::Flow::Unavailable => {
                     RuntimeEvent::Unhandled {
                         pc,
                         command: command + 0x2000,
@@ -1807,26 +1830,26 @@ impl Runtime {
             command,
             0x152
                 | 0x153
-                | crate::cvns::cmd::TEXT_MESSAGE_LOG
-                | crate::cvns::cmd::TEXT_MESSAGE_WAIT
+                | crate::vm::cvns::cmd::TEXT_MESSAGE_LOG
+                | crate::vm::cvns::cmd::TEXT_MESSAGE_WAIT
         ) {
             let read_id = self
                 .machine
                 .stack()
                 .peek_u32(8)
-                .map_err(|e| crate::evaluate::error(pc, command + 0x2000, e.0))?
+                .map_err(|e| crate::vm::evaluate::error(pc, command + 0x2000, e.0))?
                 as i32;
             let (mut flags, read) = self
                 .message_flags
                 .prepare_read(self.machine.state(), read_id, self.settings.read_skip())
-                .map_err(|why| crate::evaluate::error(pc, command + 0x2000, why))?;
+                .map_err(|why| crate::vm::evaluate::error(pc, command + 0x2000, why))?;
             if matches!(
                 command,
-                crate::cvns::cmd::TEXT_MESSAGE_LOG | crate::cvns::cmd::TEXT_MESSAGE_WAIT
+                crate::vm::cvns::cmd::TEXT_MESSAGE_LOG | crate::vm::cvns::cmd::TEXT_MESSAGE_WAIT
             ) && self.settings.read_skip()
                 && read_id >= 0
             {
-                if command == crate::cvns::cmd::TEXT_MESSAGE_LOG
+                if command == crate::vm::cvns::cmd::TEXT_MESSAGE_LOG
                     && read
                     && self.settings.cvns().auto_skip
                 {
@@ -1843,12 +1866,12 @@ impl Runtime {
             let flow = entry
                 .run(
                     &mut self.machine,
-                    &mut crate::dispatch::Hosts {
-                        message_wait: Some(crate::dispatch::MessageWaitHosts {
+                    &mut crate::vm::dispatch::Hosts {
+                        message_wait: Some(crate::vm::dispatch::MessageWaitHosts {
                             messages: &mut self.messages,
                             input: &mut self.input,
                             flags: message_flags,
-                            context: crate::message::AutoAdvanceContext {
+                            context: crate::render::message::AutoAdvanceContext {
                                 settings: self.settings.auto_advance(),
                                 delta_ms: self.timers.delta_ms(),
                                 gesture_result: self
@@ -1866,8 +1889,10 @@ impl Runtime {
             self.message_flags = message_flags;
             self.resume_run = flow.yields();
             return Ok(match flow {
-                crate::dispatch::Flow::Done => RuntimeEvent::Progress,
-                crate::dispatch::Flow::Wait | crate::dispatch::Flow::Yield => RuntimeEvent::Yield,
+                crate::vm::dispatch::Flow::Done => RuntimeEvent::Progress,
+                crate::vm::dispatch::Flow::Wait | crate::vm::dispatch::Flow::Yield => {
+                    RuntimeEvent::Yield
+                }
                 _ => RuntimeEvent::Unhandled {
                     pc,
                     command: command + 0x2000,
@@ -1899,26 +1924,26 @@ impl Runtime {
             .with_paths(self.bootstrap.paths(), ResourceKind::SceneMovie);
         let mut sequence_messages = Some(self.messages.as_mut());
         let system_read =
-            (entry.capability == crate::dispatch::Capability::SystemRead).then(|| {
-                crate::dispatch::SystemReadHosts {
+            (entry.capability == crate::vm::dispatch::Capability::SystemRead).then(|| {
+                crate::vm::dispatch::SystemReadHosts {
                     host: &mut self.system_host,
                     source: &mut self.system_source,
                     game_id: id,
                     persistent: self.bootstrap.cvns_persistent_starts(),
                 }
             });
-        let mut hosts = crate::dispatch::Hosts {
+        let mut hosts = crate::vm::dispatch::Hosts {
             runtime: true,
             in_game_message_dialogs: self.in_game_message_dialogs,
             in_game_text_dialogs: self.in_game_text_dialogs,
             message_wait: None,
-            snapshot: Some(crate::dispatch::SnapshotHosts {
+            snapshot: Some(crate::vm::dispatch::SnapshotHosts {
                 image: &mut self.save_image,
                 capture: self.snapshot_policy == SnapshotPolicy::Capture,
                 continue_without_image: self.snapshot_policy
                     == SnapshotPolicy::ContinueWithoutImage,
             }),
-            scripts: Some(crate::dispatch::ScriptHosts {
+            scripts: Some(crate::vm::dispatch::ScriptHosts {
                 host: &mut self.control,
                 source: &mut self.source,
             }),
@@ -1967,20 +1992,20 @@ impl Runtime {
             hosts.messages = sequence_messages.take();
         }
         if entry.uses_input() {
-            hosts.input = Some(crate::dispatch::InputHosts {
+            hosts.input = Some(crate::vm::dispatch::InputHosts {
                 input: &mut self.input,
                 skip: message_flags.skip() || message_flags.cvns_read_skipping(),
                 clock: input_clock,
             });
         } else if !entry.uses_message_state() && !entry.uses_sequence() {
-            hosts.text = Some(crate::dispatch::TextHosts {
+            hosts.text = Some(crate::vm::dispatch::TextHosts {
                 messages: sequence_messages.take().expect("text owns message host"),
                 input: &mut self.input,
                 flags: message_flags,
             });
         }
         if entry.uses_platform() {
-            hosts.platform = Some(crate::dispatch::PlatformHosts {
+            hosts.platform = Some(crate::vm::dispatch::PlatformHosts {
                 host: &mut self.platform,
                 backend,
                 assets: &mut self.assets,
@@ -1998,21 +2023,21 @@ impl Runtime {
             } else {
                 self.audio.settings()
             };
-            hosts.movie_player = Some(crate::dispatch::MoviePlayerHosts {
+            hosts.movie_player = Some(crate::vm::dispatch::MoviePlayerHosts {
                 source: movie_source,
                 settings: movie_settings,
                 backend: self.audio_backend.as_mut(),
             });
         } else {
-            hosts.audio = Some(crate::dispatch::AudioHosts {
+            hosts.audio = Some(crate::vm::dispatch::AudioHosts {
                 audio: &mut self.audio,
                 backend: self.audio_backend.as_mut(),
             });
         }
         if entry.uses_sequence() {
-            hosts.sequence = Some(crate::dispatch::SequenceHosts {
+            hosts.sequence = Some(crate::vm::dispatch::SequenceHosts {
                 host: &mut self.sequence,
-                execution: Some(crate::sequence::SequenceContext {
+                execution: Some(crate::runtime::sequence::SequenceContext {
                     scene: &mut self.scene,
                     images: &mut image_source,
                     camera: Some(&mut self.camera),
@@ -2022,14 +2047,14 @@ impl Runtime {
         } else {
             hosts.camera = Some(&mut self.camera);
             if entry.uses_movie_scene() {
-                hosts.movie_scene = Some(crate::dispatch::MovieSceneHosts {
+                hosts.movie_scene = Some(crate::vm::dispatch::MovieSceneHosts {
                     scene: &mut self.scene,
                     source: &mut scene_movie_source,
                 });
             } else if entry.uses_window_images() {
                 hosts.window_images = Some(&mut image_source);
             } else if entry.uses_images() {
-                hosts.images = Some(crate::dispatch::ImageHosts {
+                hosts.images = Some(crate::vm::dispatch::ImageHosts {
                     scene: &mut self.scene,
                     source: &mut image_source,
                     change_images: true,
@@ -2043,10 +2068,10 @@ impl Runtime {
             self.sync_message_settings();
         }
         if let Some(flow) = outcome {
-            if let crate::dispatch::Flow::Runtime(request) = flow {
+            if let crate::vm::dispatch::Flow::Runtime(request) = flow {
                 return Ok(self.handle_runtime(request, backend)?);
             }
-            if let crate::dispatch::Flow::SystemSave(event) = flow {
+            if let crate::vm::dispatch::Flow::SystemSave(event) = flow {
                 if !self.auto_resume_checked {
                     if let Some((_, integer)) = self.skip_auto_resume
                         && event == SystemSaveEvent::Applied
@@ -2061,7 +2086,7 @@ impl Runtime {
                 }
                 return Ok(RuntimeEvent::Progress);
             }
-            if let crate::dispatch::Flow::Control(event) = flow {
+            if let crate::vm::dispatch::Flow::Control(event) = flow {
                 if event == ControlEvent::MainPreparedNeedsSnapshot {
                     match self.snapshot_policy {
                         SnapshotPolicy::Barrier => {
@@ -2092,15 +2117,15 @@ impl Runtime {
                 return Ok(RuntimeEvent::Progress);
             }
             return Ok(match flow {
-                crate::dispatch::Flow::Runtime(_)
-                | crate::dispatch::Flow::Control(_)
-                | crate::dispatch::Flow::SystemSave(_)
-                | crate::dispatch::Flow::SystemWritten => {
+                crate::vm::dispatch::Flow::Runtime(_)
+                | crate::vm::dispatch::Flow::Control(_)
+                | crate::vm::dispatch::Flow::SystemSave(_)
+                | crate::vm::dispatch::Flow::SystemWritten => {
                     unreachable!("storage event handled before ordinary flow")
                 }
-                crate::dispatch::Flow::Done => RuntimeEvent::Progress,
-                crate::dispatch::Flow::Platform(event) => {
-                    let yields = event == crate::platform::PlatformEvent::Yield;
+                crate::vm::dispatch::Flow::Done => RuntimeEvent::Progress,
+                crate::vm::dispatch::Flow::Platform(event) => {
+                    let yields = event == crate::host::platform::PlatformEvent::Yield;
                     self.resume_run = yields;
                     if yields {
                         RuntimeEvent::Yield
@@ -2108,13 +2133,13 @@ impl Runtime {
                         RuntimeEvent::Progress
                     }
                 }
-                crate::dispatch::Flow::DeviceFramePending => RuntimeEvent::DeviceFramePending,
-                crate::dispatch::Flow::Yield | crate::dispatch::Flow::Wait => {
+                crate::vm::dispatch::Flow::DeviceFramePending => RuntimeEvent::DeviceFramePending,
+                crate::vm::dispatch::Flow::Yield | crate::vm::dispatch::Flow::Wait => {
                     self.message_flags = message_flags;
                     self.resume_run = true;
                     RuntimeEvent::Yield
                 }
-                crate::dispatch::Flow::Unhandled | crate::dispatch::Flow::Unavailable => {
+                crate::vm::dispatch::Flow::Unhandled | crate::vm::dispatch::Flow::Unavailable => {
                     RuntimeEvent::Unhandled {
                         pc,
                         command: command + 0x2000,
@@ -2132,7 +2157,7 @@ impl Runtime {
 #[cfg(test)]
 mod send_static_tests {
     use super::Runtime;
-    use crate::{machine::Machine, profile::CommandGate, ps3::Script};
+    use crate::{format::ps3::Script, profile::CommandGate, vm::machine::Machine};
 
     fn assert_send_static<T: Send + 'static>() {}
 

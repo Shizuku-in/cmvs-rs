@@ -1,7 +1,7 @@
 //! Profile selection from read-only evidence, with known-binary fallback for modified data.
 use super::{EngineProfile, GameRecord, Registry};
-use crate::digest::{sha256_reader, to_hex};
-use crate::filesystem::HostFs;
+use crate::format::digest::{sha256_reader, to_hex};
+use crate::host::filesystem::HostFs;
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -37,7 +37,7 @@ impl FileEvidence {
 
     #[cfg(feature = "std-fs")]
     pub fn read(path: &Path, label: impl Into<String>) -> io::Result<Self> {
-        Self::read_with_fs(&crate::filesystem::StdFs, path, label)
+        Self::read_with_fs(&crate::host::filesystem::StdFs, path, label)
     }
 }
 
@@ -61,7 +61,7 @@ impl Evidence {
     /// Hashes whichever known executables exist directly in `root`.
     #[cfg(feature = "std-fs")]
     pub fn executables_in(root: &Path) -> io::Result<Vec<FileEvidence>> {
-        Self::executables_in_with_fs(&crate::filesystem::StdFs, root)
+        Self::executables_in_with_fs(&crate::host::filesystem::StdFs, root)
     }
 }
 
@@ -94,7 +94,7 @@ impl GameFiles {
 
     #[cfg(feature = "std-fs")]
     pub fn discover(root: &Path) -> Result<Self, SelectionError> {
-        Self::discover_with_fs(&crate::filesystem::StdFs, root)
+        Self::discover_with_fs(&crate::host::filesystem::StdFs, root)
     }
     /// Basename recorded as the current script, as the original names it.
     pub fn start_name(&self) -> Vec<u8> {
@@ -387,7 +387,7 @@ impl Registry {
         root: &Path,
         explicit: Option<&str>,
     ) -> Result<Game<'_>, SelectionError> {
-        self.identify_game_with_fs(&crate::filesystem::StdFs, root, explicit)
+        self.identify_game_with_fs(&crate::host::filesystem::StdFs, root, explicit)
     }
 }
 

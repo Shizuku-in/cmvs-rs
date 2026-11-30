@@ -5,10 +5,10 @@ use super::dialog::{
 };
 use crate::{
     TextEncoding,
-    dispatch::VmTextDialog,
-    input::ActionInput,
-    message::GlyphRasterizer,
-    platform::{PlatformBackend, TextDialogRequest, TextDialogResult},
+    host::input::ActionInput,
+    host::platform::{PlatformBackend, TextDialogRequest, TextDialogResult},
+    render::message::GlyphRasterizer,
+    vm::dispatch::VmTextDialog,
 };
 
 const FIELD: [usize; 4] = [18, 119, 364, 38];

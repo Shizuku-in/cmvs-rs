@@ -4,9 +4,9 @@ use super::dialog::{
 };
 use crate::{
     TextEncoding,
-    input::ActionInput,
-    message::GlyphRasterizer,
-    platform::{MessageDialogKind, MessageDialogRequest},
+    host::input::ActionInput,
+    host::platform::{MessageDialogKind, MessageDialogRequest},
+    render::message::GlyphRasterizer,
 };
 
 const LINES_VISIBLE: usize = 5;

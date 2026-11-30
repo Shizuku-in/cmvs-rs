@@ -8,4 +8,4 @@ license.workspace = true
 [lints]
 workspace = true
 [dependencies]
-cmvs-core = { path = "../../../crates/cmvs-core" }
+cmvs-core = { workspace = true, default-features = true }

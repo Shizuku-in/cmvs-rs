@@ -1,11 +1,11 @@
 //! Runtime engine profiles and game identities.
-use crate::exe::Arch;
+use crate::format::exe::Arch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Cmvs,
     /// The predecessor engine. A CVNS profile derives from a CMVS root profile and only runs
-    /// commands whose review maps them to a runtime command (see [`crate::cvns`]).
+    /// commands whose review maps them to a runtime command (see [`crate::vm::cvns`]).
     Cvns,
 }
 
