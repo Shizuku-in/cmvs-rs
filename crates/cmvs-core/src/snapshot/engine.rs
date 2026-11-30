@@ -304,7 +304,7 @@ impl EngineSnapshot {
         {
             return Err(FormatError("state has no text v1 snapshot representation"));
         }
-        let mut out = Writer::default();
+        let mut out = Writer(Vec::with_capacity(64 << 10));
         out.string(0x100, &self.save_title)?;
         out.string(0x101, &self.scene_title)?;
         for (i, name) in self.script_names.iter().enumerate() {

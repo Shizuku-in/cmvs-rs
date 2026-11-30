@@ -757,44 +757,51 @@ impl ApplicationHandler for App {
             });
             let mut yielded = false;
             let mut inactive = false;
-            let outcome = self.driver.run_slice(&mut self.startup, &mut FrameBudget::time(Duration::from_millis(8)), |startup| {
-                let mut backend = NativeBackend {
-                    logical_size: startup.screen_size(),
-                    window: &window,
-                    event_loop: el,
-                    encoding: self.encoding,
-                    aspect_mode: &self.aspect_mode,
-                    aspect_scaling: &self.aspect_scaling,
-                    render_mode: &self.render_mode,
-                    fullscreen_monitor: &self.fullscreen_monitor,
-                    windowed_size: &self.windowed_size,
-                    last_frame: &mut self.last_frame,
-                    fonts: self.font.as_ref(),
-                    device_frame: self.device_frame.as_deref(),
-                    #[cfg(windows)]
-                    masked_cursor: &self.masked_cursor,
-                };
-                let had_fade = startup.scene().fade().current().is_some();
-                let outcome = startup.tick(&mut backend);
-                for command in startup.take_unreviewed_notices() {
-                    println!(
-                        "# UNREVIEWED system command 0x{:04x} allowed with {} (default policy, first use)",
-                        0x2000 + command,
-                        cmvs_core::vm::dispatch::semantics_name(
-                            startup.gate().profile(),
-                            command
-                        )
-                    );
-                }
-                if !had_fade && let Some(fade) = startup.scene().fade().current() {
-                    println!("# fade started {fade:?}");
-                }
-                if matches!(outcome, Ok(RuntimeEvent::MainEnteredWithoutSnapshot)) {
-                    println!("# main entered at step {}; snapshot NOT built, saving unavailable", startup.steps());
-                    return Ok(RuntimeEvent::Progress);
-                }
-                outcome
-            });
+            let outcome = self.driver.run_slice_batched(
+                &mut self.startup,
+                &mut FrameBudget::time(Duration::from_millis(8)),
+                |startup, max_steps| {
+                    let mut backend = NativeBackend {
+                        logical_size: startup.screen_size(),
+                        window: &window,
+                        event_loop: el,
+                        encoding: self.encoding,
+                        aspect_mode: &self.aspect_mode,
+                        aspect_scaling: &self.aspect_scaling,
+                        render_mode: &self.render_mode,
+                        fullscreen_monitor: &self.fullscreen_monitor,
+                        windowed_size: &self.windowed_size,
+                        last_frame: &mut self.last_frame,
+                        fonts: self.font.as_ref(),
+                        device_frame: self.device_frame.as_deref(),
+                        #[cfg(windows)]
+                        masked_cursor: &self.masked_cursor,
+                    };
+                    let had_fade = startup.scene().fade().current().is_some();
+                    let (used, outcome) = startup.tick_batch(max_steps, &mut backend);
+                    for command in startup.take_unreviewed_notices() {
+                        println!(
+                            "# UNREVIEWED system command 0x{:04x} allowed with {} (default policy, first use)",
+                            0x2000 + command,
+                            cmvs_core::vm::dispatch::semantics_name(
+                                startup.gate().profile(),
+                                command
+                            )
+                        );
+                    }
+                    if !had_fade && let Some(fade) = startup.scene().fade().current() {
+                        println!("# fade started {fade:?}");
+                    }
+                    if let Ok(RuntimeEvent::MainEnteredWithoutSnapshot) = outcome {
+                        println!(
+                            "# main entered at step {}; snapshot NOT built, saving unavailable",
+                            startup.steps()
+                        );
+                        return (used, Ok(RuntimeEvent::Progress));
+                    }
+                    (used, outcome)
+                },
+            );
             match outcome {
                 Ok(FrameOutcome::Stopped(RuntimeEvent::Quit)) => {
                     println!("# script requested quit");

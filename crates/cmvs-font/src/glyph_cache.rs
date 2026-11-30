@@ -19,7 +19,7 @@ struct Node {
 }
 
 /// Safe O(1)-hit, O(1)-eviction glyph LRU (`head` = oldest, `tail` = most recent).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(super) struct GlyphCache {
     index: HashMap<Key, usize>,
     nodes: Vec<Option<Node>>,
@@ -27,9 +27,40 @@ pub(super) struct GlyphCache {
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
+    capacity: usize,
+    byte_limit: usize,
+}
+
+impl Default for GlyphCache {
+    fn default() -> Self {
+        Self::with_limits(CAPACITY, BYTE_LIMIT)
+    }
 }
 
 impl GlyphCache {
+    pub fn with_limits(capacity: usize, byte_limit: usize) -> Self {
+        Self {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            bytes: 0,
+            capacity,
+            byte_limit,
+        }
+    }
+
+    pub fn set_limits(&mut self, capacity: usize, byte_limit: usize) {
+        self.capacity = capacity;
+        self.byte_limit = byte_limit;
+        while self.index.len() > self.capacity || self.bytes > self.byte_limit {
+            let Some(oldest) = self.head else {
+                break;
+            };
+            self.remove_slot(oldest);
+        }
+    }
     fn unlink(&mut self, idx: usize) {
         let node = self.nodes[idx].as_mut().expect("occupied slot");
         let prev = node.prev.take();
@@ -75,13 +106,13 @@ impl GlyphCache {
 
     pub fn insert(&mut self, key: Key, image: RgbaImage) {
         let bytes = image.pixels().len();
-        if bytes > BYTE_LIMIT {
+        if self.capacity == 0 || bytes > self.byte_limit {
             return;
         }
         if let Some(&existing) = self.index.get(&key) {
             self.remove_slot(existing);
         }
-        while self.index.len() >= CAPACITY || self.bytes + bytes > BYTE_LIMIT {
+        while self.index.len() >= self.capacity || self.bytes + bytes > self.byte_limit {
             let oldest = self.head.expect("non-empty cache");
             self.remove_slot(oldest);
         }
@@ -294,5 +325,21 @@ mod tests {
             cache.get(&key(0)).unwrap().pixels(),
             hot.pixels()
         ));
+    }
+
+    #[test]
+    fn zero_capacity_disables_caching_without_panicking() {
+        let mut cache = GlyphCache::with_limits(0, BYTE_LIMIT);
+        cache.insert(key(0), image(1));
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&key(0)).is_none());
+
+        let mut shrinking = GlyphCache::default();
+        shrinking.insert(key(1), image(2));
+        shrinking.set_limits(0, BYTE_LIMIT);
+        assert_eq!(shrinking.len(), 0);
+        assert_eq!(shrinking.bytes, 0);
+        shrinking.insert(key(2), image(3));
+        assert_eq!(shrinking.len(), 0);
     }
 }

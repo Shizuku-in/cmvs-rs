@@ -183,31 +183,22 @@ impl Cpz5Mode {
         }
     }
 
-    fn resource(self, bytes: &mut [u8], keys: &crypto::Keys, seed: u32) {
+    fn resource_cipher(self, keys: &crypto::Keys) -> crypto::ResourceCipher {
         let table = self.table(keys.digest[3], keys.key);
-        let key_bytes: [u8; 96] = std::array::from_fn(|i| {
-            (keys.digest[1] >> 2) as u8 ^ table[self.table_bytes()[i] as usize]
-        });
-        let decrypt: [u32; 24] = std::array::from_fn(|i| word(&key_bytes[i * 4..]) ^ seed);
-        let mut key = if self == Self::Mode9 {
-            0x2547b39eu32
+        let initial_key = if self == Self::Mode9 {
+            0x2547b39e
         } else {
             0x2547a39e
         };
-        let mut flag = 9;
-        let (chunks, tail) = bytes.as_chunks_mut::<4>();
-        for chunk in chunks {
-            let value = ((decrypt[flag] >> 1) ^ decrypt[((key >> 6) & 15) as usize] ^ word(chunk))
-                .wrapping_sub(seed)
-                ^ keys.digest[(key & 3) as usize];
-            chunk.copy_from_slice(&value.to_le_bytes());
-            key = key.wrapping_add(seed).wrapping_add(value);
-            flag = (flag + 1) & 15;
-        }
-        let xor = if self == Self::Mode9 { 0xcb } else { 0xbc };
-        for byte in tail {
-            *byte = table[(*byte ^ xor) as usize];
-        }
+        let tail_xor = if self == Self::Mode9 { 0xcb } else { 0xbc };
+        crypto::ResourceCipher::from_parts(
+            table,
+            self.table_bytes(),
+            keys,
+            initial_key,
+            9,
+            tail_xor,
+        )
     }
 }
 
@@ -244,6 +235,7 @@ pub struct Cpz5Index {
     lookup: LookupTable,
     pub(super) entry_keys: Vec<(u32, u32)>,
     keys: crypto::Keys,
+    cipher: crypto::ResourceCipher,
     file_bytes: u64,
 }
 
@@ -457,6 +449,7 @@ impl Cpz5Index {
             }
         }
         let lookup = LookupTable::from_entries(&entries, <[u8]>::to_vec);
+        let cipher = mode.resource_cipher(&keys);
         Ok(Self {
             directories: directories
                 .into_iter()
@@ -468,6 +461,7 @@ impl Cpz5Index {
             lookup,
             entry_keys,
             keys,
+            cipher,
             file_bytes,
         })
     }
@@ -507,10 +501,15 @@ impl Cpz5Index {
         index: usize,
     ) -> Result<Vec<u8>, ArchiveError> {
         let (entry, mut bytes) = self.read_raw(reader, index)?;
-        if data_checksum(&bytes) != entry.checksum_raw {
+        let checksum = if self.layout.encryption_mode == 1 {
+            self.cipher
+                .decrypt_with_checksum(&mut bytes, self.resource_seed(index))
+        } else {
+            data_checksum(&bytes)
+        };
+        if checksum != entry.checksum_raw {
             return Err(FormatError("CPZ5 resource checksum mismatch").into());
         }
-        self.decrypt(index, &mut bytes);
         Ok(bytes)
     }
 
@@ -539,13 +538,16 @@ impl Cpz5Index {
         Ok((entry, bytes))
     }
 
-    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
+    fn resource_seed(&self, index: usize) -> u32 {
         let (directory_key, file_key) = self.entry_keys[index];
-        let seed = (self.keys.key ^ directory_key.wrapping_add(file_key))
+        (self.keys.key ^ directory_key.wrapping_add(file_key))
             .wrapping_add(self.layout.directory_count)
-            .wrapping_add(0xa3d61785);
+            .wrapping_add(0xa3d61785)
+    }
+
+    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
         if self.layout.encryption_mode == 1 {
-            self.mode.resource(bytes, &self.keys, seed);
+            self.cipher.decrypt(bytes, self.resource_seed(index));
         }
     }
 }

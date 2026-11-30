@@ -274,6 +274,10 @@ impl Capability {
         matches!(self, Self::Bootstrap | Self::FunctionKeys)
     }
 
+    pub(crate) fn uses_settings(self) -> bool {
+        matches!(self, Self::Settings | Self::CvnsConfig | Self::FontDialog)
+    }
+
     pub(crate) fn uses_device_frame(self) -> bool {
         matches!(
             self,

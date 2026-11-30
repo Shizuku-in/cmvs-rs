@@ -3,9 +3,9 @@ use cmvs_core::{
     render::raster::{CacheKey, RenderScale, RgbaImage, ScaleFilter},
     render::scene_render::Layer,
     render::scene_render::RenderFrame,
-    render::scene_render::shader::ShaderBlend,
-    render::scene_render::shader::flags as shader_flags,
-    render::scene_render::shader::shader_draw,
+    render::scene_render::shader::{
+        COMPACT_FLOATS, ShaderBlend, flags as shader_flags, layer_resources,
+    },
 };
 use std::{
     collections::HashMap,
@@ -13,11 +13,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub use wgpu;
+mod atlas;
 mod bindings;
 mod frame_cache;
 mod sampling;
+use bindings::FastHashMap;
 use frame_cache::FrameKey;
-use sampling::{Mipmaps, Sampling};
+use sampling::{Mipmaps, Readback, Sampling};
 mod textures;
 use textures::{Shared, Texture, TexturePool, Weak};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -40,6 +42,7 @@ pub struct GpuFrame {
     queue: wgpu::Queue,
     size: [u32; 2],
     logical_size: [u32; 2],
+    readback: Option<Arc<Readback>>,
 }
 impl GpuFrame {
     /// Logical canvas dimensions expected by engine captures and presentation viewports.
@@ -50,8 +53,12 @@ impl GpuFrame {
     pub fn render_dimensions(&self) -> [u32; 2] {
         self.size
     }
-    fn begin_read(&self) -> wgpu::Buffer {
-        let [w, h] = self.size;
+    fn copy_texture_readback(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        [w, h]: [u32; 2],
+    ) -> wgpu::Buffer {
         let pitch = (w * 4).div_ceil(256) * 256;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame readback"),
@@ -59,9 +66,8 @@ impl GpuFrame {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            self.target.texture.as_image_copy(),
+            texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -76,12 +82,37 @@ impl GpuFrame {
                 depth_or_array_layers: 1,
             },
         );
+        buffer
+    }
+    fn begin_read_native(&self) -> wgpu::Buffer {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let buffer = self.copy_texture_readback(&mut encoder, &self.target.texture, self.size);
         self.queue.submit([encoder.finish()]);
         buffer
     }
+    /// Starts an asynchronous GPU readback for logical dimensions. When high-res scaling
+    /// is active and a GPU readback downsampler is attached, performs premultiplied box-area
+    /// downsampling on the GPU so only the logical-sized buffer crosses the PCIe/mapping path.
+    fn begin_read_logical(&self) -> (wgpu::Buffer, bool) {
+        if self.size != self.logical_size
+            && let Some(readback) = &self.readback
+        {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let downsampled = readback.encode(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &self.target.view,
+                self.logical_size,
+            );
+            let buffer = self.copy_texture_readback(&mut encoder, &downsampled, self.logical_size);
+            self.queue.submit([encoder.finish()]);
+            return (buffer, true);
+        }
+        (self.begin_read_native(), false)
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    fn map_read(&self) -> Result<wgpu::Buffer> {
-        let buffer = self.begin_read();
+    fn map_buffer(&self, buffer: wgpu::Buffer) -> Result<wgpu::Buffer> {
         let (tx, rx) = std::sync::mpsc::channel();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -92,19 +123,20 @@ impl GpuFrame {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read(&self) -> Result<RgbaImage> {
-        let buffer = self.map_read()?;
-        self.finish_read_logical(&buffer)
+        let (buffer, downsampled_on_gpu) = self.begin_read_logical();
+        let buffer = self.map_buffer(buffer)?;
+        self.finish_read_logical(&buffer, downsampled_on_gpu)
     }
     /// Reads back the raw GPU render target without downsampling to logical dimensions.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_native(&self) -> Result<RgbaImage> {
-        let buffer = self.map_read()?;
-        self.finish_read(&buffer)
+        let buffer = self.map_buffer(self.begin_read_native())?;
+        self.finish_read_sized(&buffer, self.size)
     }
     /// Browser mappings complete through the event loop, without blocking the Worker.
     #[cfg(target_arch = "wasm32")]
     pub async fn read_async(&self) -> Result<RgbaImage> {
-        let buffer = self.begin_read();
+        let (buffer, downsampled_on_gpu) = self.begin_read_logical();
         let state = Arc::new(Mutex::new((None, None::<std::task::Waker>)));
         let callback = state.clone();
         buffer
@@ -128,11 +160,15 @@ impl GpuFrame {
             }
         })
         .await?;
-        self.finish_read_logical(&buffer)
+        self.finish_read_logical(&buffer, downsampled_on_gpu)
     }
-    fn finish_read_logical(&self, buffer: &wgpu::Buffer) -> Result<RgbaImage> {
-        if self.size == self.logical_size {
-            return self.finish_read(buffer);
+    fn finish_read_logical(
+        &self,
+        buffer: &wgpu::Buffer,
+        downsampled_on_gpu: bool,
+    ) -> Result<RgbaImage> {
+        if downsampled_on_gpu || self.size == self.logical_size {
+            return self.finish_read_sized(buffer, self.logical_size);
         }
         let [w, _] = self.size;
         let pitch = (w * 4).div_ceil(256) * 256;
@@ -142,14 +178,20 @@ impl GpuFrame {
         buffer.unmap();
         Ok(image?)
     }
-    fn finish_read(&self, buffer: &wgpu::Buffer) -> Result<RgbaImage> {
-        let [w, h] = self.size;
-        let pitch = (w * 4).div_ceil(256) * 256;
+    fn finish_read_sized(&self, buffer: &wgpu::Buffer, [w, h]: [u32; 2]) -> Result<RgbaImage> {
+        let row_bytes = (w * 4) as usize;
+        let pitch = row_bytes.div_ceil(256) * 256;
         let bytes = buffer.slice(..).get_mapped_range()?;
-        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-        for row in bytes.chunks_exact(pitch as usize) {
-            pixels.extend_from_slice(&row[..(w * 4) as usize]);
-        }
+        let total = row_bytes * h as usize;
+        let pixels = if pitch == row_bytes {
+            bytes[..total].to_vec()
+        } else {
+            let mut pixels = Vec::with_capacity(total);
+            for row in bytes.chunks_exact(pitch).take(h as usize) {
+                pixels.extend_from_slice(&row[..row_bytes]);
+            }
+            pixels
+        };
         drop(bytes);
         buffer.unmap();
         Ok(RgbaImage::new(w, h, pixels)?)
@@ -231,11 +273,303 @@ fn downsample_area_rows(
     }
     RgbaImage::new(dst_w, dst_h, out)
 }
+/// Exact bit-identical replacement for `((u16::from(c) * alpha + 127) / 255) as u8`
+/// across all `256 * 256` `(c, alpha)` pairs, without integer division.
+#[inline(always)]
+fn premul_u8(c: u8, alpha: u16) -> u8 {
+    let t = u16::from(c) * alpha + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Converts straight RGBA bytes into premultiplied RGBA inside a reusable scratch buffer.
+/// Uses AVX2/SSE2 on x86-64 and NEON on AArch64, with bit-identical scalar fallback.
+fn premultiply_rgba<'a>(src: &[u8], dst: &'a mut Vec<u8>) -> &'a [u8] {
+    let len = src.len();
+    if dst.len() < len {
+        dst.resize(len, 0);
+    }
+    let out = &mut dst[..len];
+    let offset = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut done = 0usize;
+            if is_x86_feature_detected!("avx2") && len >= 32 {
+                // SAFETY: AVX2 support verified; `out` and `src` have equal length `len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    done = premultiply_rgba_avx2(src, out);
+                }
+            }
+            if len - done >= 16 {
+                // SAFETY: SSE2 is baseline on x86-64; sub-slices have equal length.
+                #[allow(unsafe_code)]
+                unsafe {
+                    done += premultiply_rgba_sse2(&src[done..], &mut out[done..]);
+                }
+            }
+            done
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if len >= 64 {
+                // SAFETY: NEON is baseline on AArch64; `out` and `src` have equal length `len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    premultiply_rgba_neon(src, out)
+                }
+            } else {
+                0
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            0
+        }
+    };
+
+    premultiply_rgba_scalar(&src[offset..], &mut out[offset..]);
+    out
+}
+
+fn premultiply_rgba_scalar(src: &[u8], out: &mut [u8]) {
+    let (src_chunks, src_tail) = src.as_chunks::<32>();
+    let (dst_chunks, dst_tail) = out.as_chunks_mut::<32>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let a_and = s[3] & s[7] & s[11] & s[15] & s[19] & s[23] & s[27] & s[31];
+        if a_and == 255 {
+            *d = *s;
+            continue;
+        }
+        let a_or = s[3] | s[7] | s[11] | s[15] | s[19] | s[23] | s[27] | s[31];
+        if a_or == 0 {
+            *d = [0u8; 32];
+            continue;
+        }
+        for k in 0..8 {
+            let off = k * 4;
+            let a = u16::from(s[off + 3]);
+            d[off] = premul_u8(s[off], a);
+            d[off + 1] = premul_u8(s[off + 1], a);
+            d[off + 2] = premul_u8(s[off + 2], a);
+            d[off + 3] = s[off + 3];
+        }
+    }
+    for (s, d) in src_tail
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_tail.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = u16::from(s[3]);
+        d[0] = premul_u8(s[0], a);
+        d[1] = premul_u8(s[1], a);
+        d[2] = premul_u8(s[2], a);
+        d[3] = s[3];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn premultiply_rgba_avx2(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 32;
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi8(-1);
+    let c128 = _mm256_set1_epi16(128);
+    let alpha_mask = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= src.len() == out.len()`.
+        unsafe {
+            let v = _mm256_loadu_si256(src.as_ptr().add(i).cast::<__m256i>());
+            let eq_ff = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, ones)) as u32;
+            if (eq_ff & 0x8888_8888) == 0x8888_8888 {
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), v);
+                i += 32;
+                continue;
+            }
+            let eq_zero = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) as u32;
+            if (eq_zero & 0x8888_8888) == 0x8888_8888 {
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), zero);
+                i += 32;
+                continue;
+            }
+            let lo = _mm256_unpacklo_epi8(v, zero);
+            let hi = _mm256_unpackhi_epi8(v, zero);
+            let a_lo = _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(lo));
+            let a_hi = _mm256_shufflehi_epi16::<0xff>(_mm256_shufflelo_epi16::<0xff>(hi));
+            let t_lo = _mm256_add_epi16(_mm256_mullo_epi16(lo, a_lo), c128);
+            let r_lo = _mm256_srli_epi16::<8>(_mm256_add_epi16(t_lo, _mm256_srli_epi16::<8>(t_lo)));
+            let t_hi = _mm256_add_epi16(_mm256_mullo_epi16(hi, a_hi), c128);
+            let r_hi = _mm256_srli_epi16::<8>(_mm256_add_epi16(t_hi, _mm256_srli_epi16::<8>(t_hi)));
+            let packed = _mm256_packus_epi16(r_lo, r_hi);
+            let result = _mm256_blendv_epi8(packed, v, alpha_mask);
+            _mm256_storeu_si256(out.as_mut_ptr().add(i).cast::<__m256i>(), result);
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn premultiply_rgba_sse2(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::x86_64::*;
+    let chunks = src.len() / 16;
+    let zero = _mm_setzero_si128();
+    let c128 = _mm_set1_epi16(128);
+    let alpha_mask = _mm_set1_epi32(0xff00_0000u32 as i32);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= src.len() == out.len()`.
+        unsafe {
+            let v = _mm_loadu_si128(src.as_ptr().add(i).cast::<__m128i>());
+            let lo = _mm_unpacklo_epi8(v, zero);
+            let hi = _mm_unpackhi_epi8(v, zero);
+            let a_lo = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(lo));
+            let a_hi = _mm_shufflehi_epi16::<0xff>(_mm_shufflelo_epi16::<0xff>(hi));
+            let t_lo = _mm_add_epi16(_mm_mullo_epi16(lo, a_lo), c128);
+            let r_lo = _mm_srli_epi16::<8>(_mm_add_epi16(t_lo, _mm_srli_epi16::<8>(t_lo)));
+            let t_hi = _mm_add_epi16(_mm_mullo_epi16(hi, a_hi), c128);
+            let r_hi = _mm_srli_epi16::<8>(_mm_add_epi16(t_hi, _mm_srli_epi16::<8>(t_hi)));
+            let packed = _mm_packus_epi16(r_lo, r_hi);
+            let result = _mm_or_si128(
+                _mm_andnot_si128(alpha_mask, packed),
+                _mm_and_si128(alpha_mask, v),
+            );
+            _mm_storeu_si128(out.as_mut_ptr().add(i).cast::<__m128i>(), result);
+        }
+        i += 16;
+    }
+    i
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn premultiply_rgba_neon(src: &[u8], out: &mut [u8]) -> usize {
+    use std::arch::aarch64::*;
+    let chunks = src.len() / 64;
+    let c128 = vdupq_n_u16(128);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 64 <= src.len() == out.len()`.
+        unsafe {
+            let rgba = vld4q_u8(src.as_ptr().add(i));
+            let a = rgba.3;
+            let a_lo = vget_low_u8(a);
+            let a_hi = vget_high_u8(a);
+            let premul_lane = |ch: uint8x16_t| -> uint8x16_t {
+                let t_lo = vaddq_u16(vmull_u8(vget_low_u8(ch), a_lo), c128);
+                let r_lo = vshrn_n_u16::<8>(vaddq_u16(t_lo, vshrq_n_u16::<8>(t_lo)));
+                let t_hi = vaddq_u16(vmull_u8(vget_high_u8(ch), a_hi), c128);
+                let r_hi = vshrn_n_u16::<8>(vaddq_u16(t_hi, vshrq_n_u16::<8>(t_hi)));
+                vcombine_u8(r_lo, r_hi)
+            };
+            let result = uint8x16x4_t(
+                premul_lane(rgba.0),
+                premul_lane(rgba.1),
+                premul_lane(rgba.2),
+                a,
+            );
+            vst4q_u8(out.as_mut_ptr().add(i), result);
+        }
+        i += 64;
+    }
+    i
+}
+
 struct Cached {
     target: Shared<Texture>,
     bytes: usize,
     used: u64,
 }
+fn patch_row_pitch(width: u32) -> u32 {
+    (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn patch_fits_staging(
+    patch: &cmvs_core::render::raster::FramePatch,
+    staged: usize,
+    limit: u64,
+) -> bool {
+    let padded_bytes: u64 = patch
+        .bands
+        .iter()
+        .map(|b| u64::from(patch_row_pitch(b.width)) * u64::from(b.height))
+        .sum();
+    staged as u64 + padded_bytes <= limit.min(usize::MAX as u64)
+}
+
+struct PatchCopy {
+    staging_offset: u64,
+    bytes_per_row: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+struct PendingFramePatch {
+    id: (u64, bool),
+    base: Shared<Texture>,
+    frame: Cached,
+    copies: Vec<PatchCopy>,
+}
+struct DrawRun {
+    mode: usize,
+    group_slot: usize,
+    param_offset: u32,
+    mask_offset: u32,
+    start: u32,
+    end: u32,
+}
+pub(crate) struct PreparedDraw {
+    pub params: [f32; COMPACT_FLOATS],
+    pub blend: ShaderBlend,
+    pub tex_slots: [usize; 3],
+    pub mask_offset: u32,
+}
+impl PreparedDraw {
+    #[inline(always)]
+    fn flags(&self) -> u32 {
+        self.params[19] as u32
+    }
+}
+const SCRATCH_RETAIN_THRESHOLD: usize = 4 << 20;
+const SCRATCH_SHRINK_TARGET: usize = 2 << 20;
+const SCRATCH_IDLE_FRAMES: u16 = 64;
+
+/// Tracks per-frame peak demand for a reusable byte scratch buffer so consecutive (or
+/// periodic) large frames keep their allocation warm while sustained smaller/idle frames
+/// reclaim excess memory.
+#[derive(Default)]
+struct ScratchRetention {
+    frame_peak: usize,
+    idle_frames: u16,
+}
+
+impl ScratchRetention {
+    fn record(&mut self, bytes: usize) {
+        self.frame_peak = self.frame_peak.max(bytes);
+    }
+
+    fn finish_frame(&mut self, buf: &mut Vec<u8>) {
+        let peak = std::mem::take(&mut self.frame_peak);
+        if buf.capacity() <= SCRATCH_RETAIN_THRESHOLD || peak > SCRATCH_RETAIN_THRESHOLD {
+            self.idle_frames = 0;
+            return;
+        }
+        self.idle_frames = self.idle_frames.saturating_add(1);
+        if self.idle_frames >= SCRATCH_IDLE_FRAMES {
+            buf.clear();
+            buf.shrink_to(SCRATCH_SHRINK_TARGET);
+            self.idle_frames = 0;
+        }
+    }
+}
+
 /// Device resources are confined to this backend; the core remains dependency-free.
 pub struct Renderer {
     pub device: wgpu::Device,
@@ -244,10 +578,11 @@ pub struct Renderer {
     bindings: bindings::DrawBindings,
     scaling: Option<present::Scaling>,
     pipelines: [wgpu::RenderPipeline; 3],
-    cache: HashMap<(CacheKey, Sampling), Cached>,
+    cache: FastHashMap<(CacheKey, Sampling), Cached>,
     mipmaps: Option<Mipmaps>,
+    readback: Option<Arc<Readback>>,
     cache_bytes: usize,
-    frames: HashMap<(u64, bool), Cached>,
+    frames: FastHashMap<(u64, bool), Cached>,
     canvases: TexturePool,
     movie_textures: TexturePool,
     white: Shared<Texture>,
@@ -259,6 +594,19 @@ pub struct Renderer {
     viewport_size: Option<[u32; 2]>,
     last_composition: Option<(FrameKey, GpuFrame)>,
     draw_bytes: Vec<u8>,
+    upload_scratch: Vec<u8>,
+    upload_scratch_retention: ScratchRetention,
+    prepared_scratch: Vec<PreparedDraw>,
+    draws_scratch: Vec<DrawRun>,
+    inputs_scratch: FastHashMap<(CacheKey, Sampling), usize>,
+    pinned_scratch: Vec<Shared<Texture>>,
+    pending_uploads_scratch: Vec<(usize, usize, Sampling)>,
+    patch_staging_buffer: Option<wgpu::Buffer>,
+    patch_staging_bytes: Vec<u8>,
+    patch_staging_retention: ScratchRetention,
+    pending_patches: Vec<PendingFramePatch>,
+    pending_mipmaps: Vec<Shared<Texture>>,
+    atlas: atlas::SpriteAtlas,
     pub uploaded_bytes: u64,
 }
 impl Renderer {
@@ -308,9 +656,7 @@ impl Renderer {
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(
-                    (cmvs_core::render::scene_render::shader::PARAM_FLOATS * 4) as u64,
-                ),
+                min_binding_size: wgpu::BufferSize::new(bindings::COMPACT_PARAM_BYTES),
             },
             count: None,
         }];
@@ -332,6 +678,16 @@ impl Renderer {
             binding: 4,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(bindings::MASK_LUT_BYTES),
+            },
             count: None,
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -367,7 +723,11 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some("vs"),
                     compilation_options: Default::default(),
-                    buffers: &[],
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: bindings::INSTANCE_BYTES,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &bindings::INSTANCE_ATTRIBUTES,
+                    })],
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -406,7 +766,7 @@ impl Renderer {
             },
             white.texture.size(),
         );
-        let bindings = bindings::DrawBindings::new(&device);
+        let bindings = bindings::DrawBindings::new(&device, white.id);
         let renderer = Self {
             device,
             queue,
@@ -414,10 +774,11 @@ impl Renderer {
             bindings,
             scaling: None,
             pipelines,
-            cache: HashMap::new(),
+            cache: FastHashMap::default(),
             mipmaps: None,
+            readback: None,
             cache_bytes: 0,
-            frames: HashMap::new(),
+            frames: FastHashMap::default(),
             canvases: TexturePool::new(
                 4,
                 128 << 20,
@@ -441,6 +802,19 @@ impl Renderer {
             viewport_size: None,
             last_composition: None,
             draw_bytes: Vec::new(),
+            upload_scratch: Vec::new(),
+            upload_scratch_retention: ScratchRetention::default(),
+            prepared_scratch: Vec::new(),
+            draws_scratch: Vec::new(),
+            inputs_scratch: FastHashMap::default(),
+            pinned_scratch: Vec::new(),
+            pending_uploads_scratch: Vec::new(),
+            patch_staging_buffer: None,
+            patch_staging_bytes: Vec::new(),
+            patch_staging_retention: ScratchRetention::default(),
+            pending_patches: Vec::new(),
+            pending_mipmaps: Vec::new(),
+            atlas: atlas::SpriteAtlas::default(),
             uploaded_bytes: 0,
         };
         renderer.check()?;
@@ -481,6 +855,14 @@ impl Renderer {
         Ok(())
     }
     fn texture(&mut self, image: &RgbaImage, sampling: Sampling) -> Result<Shared<Texture>> {
+        self.texture_inner(image, sampling, None)
+    }
+    fn texture_inner(
+        &mut self,
+        image: &RgbaImage,
+        sampling: Sampling,
+        staging_limit: Option<u64>,
+    ) -> Result<Shared<Texture>> {
         let [w, h] = [image.width(), image.height()];
         if w > self.device.limits().max_texture_dimension_2d
             || h > self.device.limits().max_texture_dimension_2d
@@ -489,7 +871,7 @@ impl Renderer {
         }
         let key = image.cache_key();
         if let CacheKey::Frame(id) = key {
-            return Ok(self.frame_texture((id, sampling.premultiplied), image));
+            return self.frame_texture((id, sampling.premultiplied), image, staging_limit);
         }
         let key = (key, sampling);
         self.clock += 1;
@@ -510,7 +892,7 @@ impl Renderer {
             };
             self.cache_bytes -= self.cache.remove(&oldest).expect("cache entry").bytes;
         }
-        let texture = self.upload(image, sampling);
+        let texture = self.upload(image, sampling, staging_limit.is_some());
         if bytes <= CACHE_LIMIT && self.cache_bytes + bytes <= CACHE_LIMIT {
             self.cache.insert(
                 key,
@@ -524,23 +906,27 @@ impl Renderer {
         }
         Ok(texture)
     }
-    fn touch(&mut self, image: &RgbaImage, sampling: Sampling) {
-        let cached = match image.cache_key() {
-            CacheKey::Frame(id) => self.frames.get_mut(&(id, sampling.premultiplied)),
-            key => self.cache.get_mut(&(key, sampling)),
-        };
-        if let Some(cached) = cached {
-            self.clock += 1;
-            cached.used = self.clock;
-        }
-    }
-    fn frame_texture(&mut self, id: (u64, bool), image: &RgbaImage) -> Shared<Texture> {
+    fn frame_texture(
+        &mut self,
+        id: (u64, bool),
+        image: &RgbaImage,
+        staging_limit: Option<u64>,
+    ) -> Result<Shared<Texture>> {
         self.clock += 1;
         if let Some(cached) = self.frames.get_mut(&id) {
             cached.used = self.clock;
-            return Shared::clone(&cached.target);
+            return Ok(Shared::clone(&cached.target));
         }
-        while self.frames.len() >= FRAME_TEXTURES {
+        let base_tex = if let Some(limit) = staging_limit
+            && !id.1
+            && let Some(patch) = image.frame_patch()
+            && patch_fits_staging(patch, self.patch_staging_bytes.len(), limit)
+        {
+            Some(self.texture(&patch.base, Sampling::default())?)
+        } else {
+            None
+        };
+        while self.frames.len() + self.pending_patches.len() >= FRAME_TEXTURES {
             let Some(oldest) = self
                 .frames
                 .iter()
@@ -555,18 +941,59 @@ impl Renderer {
         let texture = self
             .movie_textures
             .acquire(&self.device, [image.width(), image.height()]);
-        self.write_image(&texture, image, id.1);
-        self.frames.insert(
-            id,
-            Cached {
-                target: Shared::clone(&texture),
-                bytes: image.pixels().len(),
-                used: self.clock,
-            },
-        );
-        texture
+        let frame_bytes = (image.width() as usize) * (image.height() as usize) * 4;
+        let frame = Cached {
+            target: Shared::clone(&texture),
+            bytes: frame_bytes,
+            used: self.clock,
+        };
+        if let (Some(base_tex), Some(patch)) = (base_tex, image.frame_patch()) {
+            let mut copies = Vec::with_capacity(patch.bands.len());
+            for band in &patch.bands {
+                let staging_offset = self.patch_staging_bytes.len() as u64;
+                let row_bytes = band.width as usize * 4;
+                let padded_row = patch_row_pitch(band.width) as usize;
+                let start = self.patch_staging_bytes.len();
+                let band_staged = padded_row * band.height as usize;
+                if padded_row == row_bytes {
+                    debug_assert_eq!(band.pixels.len(), band_staged);
+                    self.patch_staging_bytes.extend_from_slice(&band.pixels);
+                } else {
+                    self.patch_staging_bytes.resize(start + band_staged, 0);
+                    for y in 0..band.height as usize {
+                        let src = y * row_bytes;
+                        let dst = start + y * padded_row;
+                        self.patch_staging_bytes[dst..dst + row_bytes]
+                            .copy_from_slice(&band.pixels[src..src + row_bytes]);
+                    }
+                }
+                copies.push(PatchCopy {
+                    staging_offset,
+                    bytes_per_row: padded_row as u32,
+                    x: band.x,
+                    y: band.y,
+                    width: band.width,
+                    height: band.height,
+                });
+            }
+            self.pending_patches.push(PendingFramePatch {
+                id,
+                base: base_tex,
+                frame,
+                copies,
+            });
+        } else {
+            self.write_image(&texture, image, id.1);
+            self.frames.insert(id, frame);
+        }
+        Ok(texture)
     }
-    fn upload(&mut self, image: &RgbaImage, sampling: Sampling) -> Shared<Texture> {
+    fn upload(
+        &mut self,
+        image: &RgbaImage,
+        sampling: Sampling,
+        defer_mipmaps: bool,
+    ) -> Shared<Texture> {
         let size = [image.width(), image.height()];
         let levels = sampling.levels(size);
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
@@ -584,24 +1011,48 @@ impl Renderer {
         );
         self.write_image(&texture, image, sampling.premultiplied);
         if levels > 1 {
-            self.mipmaps
-                .get_or_insert_with(|| Mipmaps::new(&self.device))
-                .generate(&self.device, &self.queue, &texture.texture);
+            if defer_mipmaps {
+                self.pending_mipmaps.push(Shared::clone(&texture));
+            } else {
+                self.mipmaps
+                    .get_or_insert_with(|| Mipmaps::new(&self.device))
+                    .generate(&self.device, &self.queue, &texture.texture);
+            }
         }
         texture
     }
+    fn encode_pending_mipmaps(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.pending_mipmaps.is_empty() {
+            return;
+        }
+        let mipmaps = self
+            .mipmaps
+            .get_or_insert_with(|| Mipmaps::new(&self.device));
+        for texture in self.pending_mipmaps.drain(..) {
+            mipmaps.encode(&self.device, encoder, &texture.texture);
+        }
+    }
+    fn flush_pending_mipmaps(&mut self) {
+        if self.pending_mipmaps.is_empty() {
+            return;
+        }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_pending_mipmaps(&mut encoder);
+        self.queue.submit([encoder.finish()]);
+    }
+    fn finish_scratch_frame(&mut self) {
+        self.upload_scratch_retention
+            .finish_frame(&mut self.upload_scratch);
+        self.patch_staging_retention
+            .finish_frame(&mut self.patch_staging_bytes);
+    }
     fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
-        let mut converted;
-        let pixels = if premultiplied {
-            converted = image.pixels().to_vec();
-            for pixel in converted.as_chunks_mut::<4>().0 {
-                let alpha = u16::from(pixel[3]);
-                for c in &mut pixel[..3] {
-                    *c = ((u16::from(*c) * alpha + 127) / 255) as u8;
-                }
-            }
-            &converted[..]
+        let premultiply = premultiplied && !image.is_opaque();
+        let pixels = if premultiply {
+            let bytes = premultiply_rgba(image.pixels(), &mut self.upload_scratch);
+            self.upload_scratch_retention.record(bytes.len());
+            bytes
         } else {
             image.pixels()
         };
@@ -629,17 +1080,34 @@ impl Renderer {
         }
         let size = frame.dimensions();
         let clear = frame.clear_color();
+        let mut prepared = std::mem::take(&mut self.prepared_scratch);
+        let summary = frame_cache::prepare_and_fingerprint(
+            frame.commands(),
+            size,
+            &mut prepared,
+            &mut self.draw_bytes,
+        );
         let key = FrameKey::Scene {
             size,
             clear,
             render_size: self.resolved_render_size(size),
             aa: self.anti_aliasing,
             scale: self.render_scale,
-            draws: frame_cache::draw_fingerprint(frame.commands(), size, &mut self.draw_bytes),
+            draws: summary.draws,
         };
-        self.reuse_or_render(key, |renderer| {
-            renderer.compose(size, clear, frame.commands())
-        })
+        let result = self.reuse_or_render(key, |renderer| {
+            renderer.compose_prepared(
+                size,
+                clear,
+                frame.commands(),
+                &mut prepared,
+                summary.cvns_count,
+                summary.mask_count,
+            )
+        });
+        prepared.clear();
+        self.prepared_scratch = prepared;
+        result
     }
 
     fn reuse_or_render(
@@ -650,7 +1118,9 @@ impl Renderer {
         if let Some((previous, frame)) = &self.last_composition
             && previous == &key
         {
-            return Ok(frame.clone());
+            let frame = frame.clone();
+            self.finish_scratch_frame();
+            return Ok(frame);
         }
         self.last_composition = None;
         let frame = render(self)?;
@@ -672,6 +1142,7 @@ impl Renderer {
         self.bindings.clear();
         let target = self.movie_textures.acquire(&self.device, [w, h]);
         self.write_image(&target, image, false);
+        self.finish_scratch_frame();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -681,6 +1152,7 @@ impl Renderer {
             queue: self.queue.clone(),
             size: [w, h],
             logical_size: [w, h],
+            readback: None,
         })
     }
     /// Preserves the source alpha for the desktop checkerboard preview path.
@@ -688,6 +1160,7 @@ impl Renderer {
         self.frame_start = self.clock;
         self.bindings.clear();
         let target = self.texture(image, Sampling::default())?;
+        self.finish_scratch_frame();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
@@ -697,6 +1170,7 @@ impl Renderer {
             queue: self.queue.clone(),
             size: [image.width(), image.height()],
             logical_size: [image.width(), image.height()],
+            readback: None,
         })
     }
     /// Scales an image to fit an opaque canvas entirely on the GPU.
@@ -711,14 +1185,54 @@ impl Renderer {
         let filter = filter.into();
         let key = FrameKey::Movie(image.cache_key(), size, filter);
         self.reuse_or_render(key, |renderer| {
-            present::scale_image(renderer, image, size, filter)
+            let frame = present::scale_image(renderer, image, size, filter)?;
+            renderer.finish_scratch_frame();
+            Ok(frame)
         })
     }
+    #[cfg(test)]
     fn compose(
         &mut self,
         size: [u32; 2],
         clear: [u8; 4],
         commands: &[Layer<'_>],
+    ) -> Result<GpuFrame> {
+        use cmvs_core::render::scene_render::shader::shader_draw_compact;
+        let mut prepared = std::mem::take(&mut self.prepared_scratch);
+        prepared.clear();
+        prepared.reserve(commands.len());
+        let mut cvns_count = 0usize;
+        let mut mask_count = 0usize;
+        for command in commands {
+            let draw = shader_draw_compact(command, size);
+            if draw.flags() & shader_flags::CVNS != 0 {
+                cvns_count += 1;
+            }
+            if draw.mask.is_some() {
+                mask_count += 1;
+            }
+            prepared.push(PreparedDraw {
+                params: draw.params,
+                blend: draw.blend,
+                tex_slots: [0; 3],
+                mask_offset: 0,
+            });
+        }
+        let result =
+            self.compose_prepared(size, clear, commands, &mut prepared, cvns_count, mask_count);
+        prepared.clear();
+        self.prepared_scratch = prepared;
+        result
+    }
+
+    fn compose_prepared(
+        &mut self,
+        size: [u32; 2],
+        clear: [u8; 4],
+        commands: &[Layer<'_>],
+        prepared: &mut [PreparedDraw],
+        cvns_count: usize,
+        mask_count: usize,
     ) -> Result<GpuFrame> {
         self.check()?;
         if size.contains(&0)
@@ -729,8 +1243,16 @@ impl Renderer {
             return Err("invalid GPU canvas size".into());
         }
         self.frame_start = self.clock;
-        self.bindings.prepare(&self.device, commands.len())?;
-        let has_cvns = commands.iter().any(|c| matches!(c, Layer::Cvns(_)));
+        self.clock += 1;
+        let atlas_frame = self.clock;
+        let has_cvns = cvns_count > 0;
+        let uniform_count = if commands.is_empty() {
+            0
+        } else {
+            1 + cvns_count
+        };
+        self.bindings
+            .prepare(&self.device, commands.len(), uniform_count, mask_count)?;
         let render_size = if has_cvns {
             size
         } else {
@@ -738,11 +1260,25 @@ impl Renderer {
         };
         let high_res = render_size != size;
         let target = self.canvases.acquire(&self.device, render_size);
-        let dummy = Shared::clone(&self.white);
-        let mut draws = Vec::with_capacity(commands.len());
-        let mut resolved = Vec::with_capacity(commands.len());
-        for command in commands {
-            let mut draw = shader_draw(command, size);
+
+        let mut draws = std::mem::take(&mut self.draws_scratch);
+        let mut inputs = std::mem::take(&mut self.inputs_scratch);
+        let mut pinned = std::mem::take(&mut self.pinned_scratch);
+        let mut pending = std::mem::take(&mut self.pending_uploads_scratch);
+        draws.clear();
+        inputs.clear();
+        pinned.clear();
+        pinned.push(Shared::clone(&self.white));
+        pending.clear();
+
+        // Pass 1: finalize per-draw shader flags, write mask LUTs (if any), route eligible
+        // small static sprites/glyphs through the shared GPU atlas, and touch/pin already-cached
+        // textures in a single lookup per unique `(CacheKey, Sampling)`.
+        let mut mask_index = 0usize;
+        let mut last_tex: Option<((CacheKey, Sampling), usize)> = None;
+        let mut atlas_pins = [(0u64, 0usize); 16];
+        let mut atlas_pin_len = 0usize;
+        for (draw_idx, (draw, command)) in prepared.iter_mut().zip(commands).enumerate() {
             let mut flags = draw.flags();
             if flags & shader_flags::CVNS == 0 {
                 draw.params[20] = render_size[0] as f32;
@@ -761,49 +1297,264 @@ impl Renderer {
                     draw.params[3] = 3.0;
                 }
             }
-            let sampling = Sampling::for_draw(&draw, size, render_size);
-            let sampling = [sampling, Sampling::default(), Sampling::default()];
-            for (image, &mode) in draw.textures.iter().zip(&sampling) {
-                if let Some(image) = image {
-                    self.touch(image, mode);
+            let (textures, mask) = layer_resources(command);
+            if let Some(m) = mask {
+                draw.mask_offset = self.bindings.write_mask(mask_index, m);
+                mask_index += 1;
+            }
+            let src_sampling =
+                Sampling::for_draw(&draw.params, draw.blend, textures[0], size, render_size);
+            let samplings = [src_sampling, Sampling::default(), Sampling::default()];
+            for (slot, (image, mode)) in textures.into_iter().zip(samplings).enumerate() {
+                let Some(image) = image else {
+                    draw.tex_slots[slot] = 0;
+                    continue;
+                };
+                if slot == 0
+                    && atlas::SpriteAtlas::is_eligible(&draw.params, image, mode)
+                    && let Some((atlas_tex, ax, ay)) = self.atlas.get_or_insert(
+                        &self.device,
+                        &self.queue,
+                        image,
+                        mode,
+                        atlas_frame,
+                        &mut self.upload_scratch,
+                        &mut self.uploaded_bytes,
+                    )
+                {
+                    draw.params[4] += ax as f32;
+                    draw.params[5] += ay as f32;
+                    let tex_id = atlas_tex.id;
+                    let pin_idx = if let Some(&(_, idx)) = atlas_pins[..atlas_pin_len]
+                        .iter()
+                        .find(|&&(id, _)| id == tex_id)
+                    {
+                        idx
+                    } else {
+                        let idx = pinned.len();
+                        pinned.push(atlas_tex);
+                        if atlas_pin_len < atlas_pins.len() {
+                            atlas_pins[atlas_pin_len] = (tex_id, idx);
+                            atlas_pin_len += 1;
+                        }
+                        idx
+                    };
+                    draw.tex_slots[0] = pin_idx;
+                    continue;
+                }
+                let cache_key = image.cache_key();
+                let key = (cache_key, mode);
+                if let Some((prev_key, prev_idx)) = last_tex
+                    && prev_key == key
+                {
+                    if let CacheKey::Frame(id) = cache_key
+                        && let Some(cached) = self.frames.get_mut(&(id, mode.premultiplied))
+                    {
+                        self.clock += 1;
+                        cached.used = self.clock;
+                    }
+                    draw.tex_slots[slot] = prev_idx;
+                    continue;
+                }
+                if let Some(&idx) = inputs.get(&key) {
+                    if let CacheKey::Frame(id) = cache_key
+                        && let Some(cached) = self.frames.get_mut(&(id, mode.premultiplied))
+                    {
+                        self.clock += 1;
+                        cached.used = self.clock;
+                    }
+                    draw.tex_slots[slot] = idx;
+                    last_tex = Some((key, idx));
+                    continue;
+                }
+                let hit = match cache_key {
+                    CacheKey::Frame(id) => self.frames.get_mut(&(id, mode.premultiplied)),
+                    other => self.cache.get_mut(&(other, mode)),
+                };
+                if let Some(cached) = hit {
+                    self.clock += 1;
+                    cached.used = self.clock;
+                    let idx = pinned.len();
+                    pinned.push(Shared::clone(&cached.target));
+                    inputs.insert(key, idx);
+                    draw.tex_slots[slot] = idx;
+                    last_tex = Some((key, idx));
+                } else {
+                    pending.push((draw_idx, slot, mode));
                 }
             }
-            resolved.push((draw, sampling));
         }
-        // Pin every input until submission: an eviction or transient uncached upload
-        // must remain alive until the command encoder is submitted.
-        let mut inputs = HashMap::new();
-        for (index, (draw, sampling)) in resolved.into_iter().enumerate() {
+
+        // Pass 2: upload only cache-missed textures (empty on steady-state frames).
+        self.pending_patches.clear();
+        self.pending_mipmaps.clear();
+        self.patch_staging_bytes.clear();
+        let mut upload_err = None;
+        let staging_limit = self.device.limits().max_buffer_size;
+        for &(draw_idx, slot, mode) in &pending {
+            let (textures, _) = layer_resources(&commands[draw_idx]);
+            let image = textures[slot].expect("pending upload texture");
+            let key = (image.cache_key(), mode);
+            if let Some(&idx) = inputs.get(&key) {
+                if let CacheKey::Frame(id) = image.cache_key()
+                    && let Some(cached) = self.frames.get_mut(&(id, mode.premultiplied))
+                {
+                    self.clock += 1;
+                    cached.used = self.clock;
+                }
+                prepared[draw_idx].tex_slots[slot] = idx;
+                continue;
+            }
+            match self.texture_inner(image, mode, Some(staging_limit)) {
+                Ok(tex) => {
+                    let idx = pinned.len();
+                    pinned.push(tex);
+                    inputs.insert(key, idx);
+                    prepared[draw_idx].tex_slots[slot] = idx;
+                }
+                Err(err) => {
+                    upload_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = upload_err {
+            self.flush_pending_mipmaps();
+            self.pending_patches.clear();
+            self.patch_staging_bytes.clear();
+            self.finish_scratch_frame();
+            draws.clear();
+            self.draws_scratch = draws;
+            inputs.clear();
+            self.inputs_scratch = inputs;
+            pinned.clear();
+            self.pinned_scratch = pinned;
+            pending.clear();
+            self.pending_uploads_scratch = pending;
+            return Err(err);
+        }
+
+        // Pass 3: pack per-instance vertex payloads, shared frame uniform slot 0 (plus per-draw
+        // uniforms only for CVNS), resolve bind groups, and merge consecutive compatible draws
+        // into instanced draw runs.
+        if !prepared.is_empty() {
+            let mut shared_params = [0f32; COMPACT_FLOATS];
+            shared_params[0] = size[0] as f32;
+            shared_params[1] = size[1] as f32;
+            shared_params[20] = render_size[0] as f32;
+            shared_params[21] = render_size[1] as f32;
+            self.bindings.write(0, &shared_params);
+        }
+        let mut next_cvns_slot = 1usize;
+        for (index, draw) in prepared.iter().enumerate() {
             let mode = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
             };
-            let mut views = [dummy.view.clone(), dummy.view.clone(), dummy.view.clone()];
-            for ((view, image), sampling) in views.iter_mut().zip(draw.textures).zip(sampling) {
-                if let Some(image) = image {
-                    let texture = match inputs.entry((image.cache_key(), sampling)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => {
-                            self.touch(image, sampling);
-                            entry.into_mut()
-                        }
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(self.texture(image, sampling)?)
-                        }
-                    };
-                    *view = texture.view.clone();
-                }
-            }
-            let offset = self.bindings.write(index, draw.used_params());
-            let group = self.bindings.group(
+            self.bindings.write_instance(index, &draw.params);
+            let param_offset = if draw.flags() & shader_flags::CVNS != 0 {
+                let off = self.bindings.write(next_cvns_slot, &draw.params);
+                next_cvns_slot += 1;
+                off
+            } else {
+                0
+            };
+            let group_slot = self.bindings.ensure_group(
                 &self.device,
                 &self.layout,
-                views,
+                [
+                    &pinned[draw.tex_slots[0]],
+                    &pinned[draw.tex_slots[1]],
+                    &pinned[draw.tex_slots[2]],
+                ],
                 draw.flags() & shader_flags::WRAP != 0,
             );
-            draws.push((mode, group, offset));
+            let inst = index as u32;
+            if let Some(last) = draws.last_mut()
+                && last.mode == mode
+                && last.group_slot == group_slot
+                && last.param_offset == param_offset
+                && last.mask_offset == draw.mask_offset
+                && last.end == inst
+            {
+                last.end = inst + 1;
+            } else {
+                draws.push(DrawRun {
+                    mode,
+                    group_slot,
+                    param_offset,
+                    mask_offset: draw.mask_offset,
+                    start: inst,
+                    end: inst + 1,
+                });
+            }
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_pending_mipmaps(&mut encoder);
+        if !self.pending_patches.is_empty() {
+            let staging_len = self.patch_staging_bytes.len() as u64;
+            if staging_len > 0 {
+                let need_alloc = self
+                    .patch_staging_buffer
+                    .as_ref()
+                    .is_none_or(|b| b.size() < staging_len);
+                if need_alloc {
+                    let size = staging_len
+                        .next_power_of_two()
+                        .max(4096)
+                        .min(self.device.limits().max_buffer_size);
+                    self.patch_staging_buffer =
+                        Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("frame patch staging"),
+                            size,
+                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                }
+                if let Some(staging) = &self.patch_staging_buffer {
+                    self.queue
+                        .write_buffer(staging, 0, &self.patch_staging_bytes);
+                }
+            }
+            for patch in &self.pending_patches {
+                encoder.copy_texture_to_texture(
+                    patch.base.texture.as_image_copy(),
+                    patch.frame.target.texture.as_image_copy(),
+                    patch.frame.target.texture.size(),
+                );
+                if let Some(staging) = &self.patch_staging_buffer {
+                    for copy in &patch.copies {
+                        self.uploaded_bytes += u64::from(copy.width) * u64::from(copy.height) * 4;
+                        encoder.copy_buffer_to_texture(
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: staging,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: copy.staging_offset,
+                                    bytes_per_row: Some(copy.bytes_per_row),
+                                    rows_per_image: Some(copy.height),
+                                },
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &patch.frame.target.texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: copy.x,
+                                    y: copy.y,
+                                    z: 0,
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::Extent3d {
+                                width: copy.width,
+                                height: copy.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("CMVS scene"),
@@ -823,19 +1574,45 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            let mut bound_mode = None;
-            for (mode, group, offset) in &draws {
-                if bound_mode != Some(*mode) {
-                    pass.set_pipeline(&self.pipelines[*mode]);
-                    bound_mode = Some(*mode);
+            if !draws.is_empty() {
+                pass.set_vertex_buffer(0, self.bindings.instance_buffer_slice());
+                let mut bound_mode = None;
+                let mut bound_group = None;
+                for run in &draws {
+                    if bound_mode != Some(run.mode) {
+                        pass.set_pipeline(&self.pipelines[run.mode]);
+                        bound_mode = Some(run.mode);
+                    }
+                    let group_key = (run.group_slot, run.param_offset, run.mask_offset);
+                    if bound_group != Some(group_key) {
+                        pass.set_bind_group(
+                            0,
+                            self.bindings.group_by_index(run.group_slot),
+                            &[run.param_offset, run.mask_offset],
+                        );
+                        bound_group = Some(group_key);
+                    }
+                    pass.draw(0..4, run.start..run.end);
                 }
-                pass.set_bind_group(0, group, &[*offset]);
-                pass.draw(0..4, 0..1);
             }
         }
         self.bindings.upload(&self.queue);
         self.queue.submit([encoder.finish()]);
-        drop(inputs);
+        for patch in self.pending_patches.drain(..) {
+            self.frames.insert(patch.id, patch.frame);
+        }
+        self.patch_staging_retention
+            .record(self.patch_staging_bytes.len());
+        self.patch_staging_bytes.clear();
+        self.finish_scratch_frame();
+        draws.clear();
+        self.draws_scratch = draws;
+        inputs.clear();
+        self.inputs_scratch = inputs;
+        pinned.clear();
+        self.pinned_scratch = pinned;
+        pending.clear();
+        self.pending_uploads_scratch = pending;
         while self.frames.len() > FRAME_TEXTURES {
             let oldest = self
                 .frames
@@ -845,23 +1622,27 @@ impl Renderer {
                 .expect("frame entry");
             self.frames.remove(&oldest);
         }
-        self.bindings.retain(
-            self.cache
-                .values()
-                .chain(self.frames.values())
-                .map(|c| &c.target.view)
-                .chain(std::iter::once(&self.white.view)),
-        );
+        self.bindings.prune_expired();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
         self.check()?;
+        let readback = if high_res {
+            let device = &self.device;
+            Some(Arc::clone(
+                self.readback
+                    .get_or_insert_with(|| Arc::new(Readback::new(device))),
+            ))
+        } else {
+            None
+        };
         Ok(GpuFrame {
             target,
             device: self.device.clone(),
             queue: self.queue.clone(),
             size: render_size,
             logical_size: size,
+            readback,
         })
     }
 }
@@ -983,6 +1764,11 @@ mod tests {
             )
             .unwrap(),
         };
+        // A cropped atlas-eligible source must use the standalone mask's coordinates.
+        let masked_source = ObjectImage {
+            pixels: RgbaImage::new(9, 9, image.pixels.pixels().repeat(27)).unwrap(),
+            ..image.clone()
+        };
         let mask_image = ObjectImage {
             pixels: RgbaImage::new(3, 1, vec![0, 0, 0, 255, 0, 128, 0, 255, 0, 255, 0, 255])
                 .unwrap(),
@@ -1010,7 +1796,7 @@ mod tests {
                     },
                     // The full coverage table must work at a nonzero dynamic offset.
                     Layer::Image {
-                        image: &image,
+                        image: &masked_source,
                         rect: [0, 0, 3, 1],
                         corner: [0, 0],
                         alpha: 180,
@@ -1817,6 +2603,177 @@ mod tests {
         assert_eq!(gpu.resolved_render_size([8, 4]), [8, 4]);
         gpu.set_viewport_size(Some([40, 20]));
         assert_eq!(gpu.resolved_render_size([8, 4]), [24, 12]);
+        gpu.check().unwrap();
+    }
+
+    #[test]
+    fn premultiply_rgba_matches_exact_division_for_all_pairs() {
+        for c in 0u8..=255 {
+            for a in 0u8..=255 {
+                let expected = ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                assert_eq!(premul_u8(c, u16::from(a)), expected, "c={c}, a={a}");
+            }
+        }
+        // Exercise all-opaque chunk, all-transparent chunk, mixed chunk, SSE2 16B tail,
+        // and unaligned 4B tail — plus all 65,536 (c, a) pairs through the SIMD path.
+        let mut src = Vec::new();
+        for i in 0..8u8 {
+            src.extend_from_slice(&[i * 31, i * 17, i * 13, 255]);
+        }
+        for i in 0..8u8 {
+            src.extend_from_slice(&[i * 23, i * 19, i * 11, 0]);
+        }
+        for a in 0u8..=255 {
+            for c in (0u8..=255).step_by(3) {
+                src.extend_from_slice(&[c, c.wrapping_add(1), c.wrapping_add(2), a]);
+            }
+        }
+        for i in 0..13u8 {
+            src.extend_from_slice(&[
+                i.wrapping_mul(21),
+                255u8.wrapping_sub(i.wrapping_mul(19)),
+                i.wrapping_mul(17),
+                i.wrapping_mul(23),
+            ]);
+        }
+        let mut scratch = Vec::new();
+        let actual = premultiply_rgba(&src, &mut scratch);
+        let expected: Vec<u8> = src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| {
+                let a = u16::from(px[3]);
+                [
+                    ((u16::from(px[0]) * a + 127) / 255) as u8,
+                    ((u16::from(px[1]) * a + 127) / 255) as u8,
+                    ((u16::from(px[2]) * a + 127) / 255) as u8,
+                    px[3],
+                ]
+            })
+            .collect();
+        assert_eq!(actual, expected.as_slice());
+    }
+
+    #[test]
+    fn scratch_retention_keeps_warm_buffers_across_large_frames_and_reclaims_when_idle() {
+        let large_len = 1920 * 1080 * 4;
+        let mut upload_scratch = Vec::new();
+        let mut upload_retention = ScratchRetention::default();
+
+        // Consecutive 1080p translucent frames retain capacity and length without shrinking.
+        upload_scratch.resize(large_len, 1);
+        let initial_ptr = upload_scratch.as_ptr();
+        let initial_cap = upload_scratch.capacity();
+        assert!(initial_cap > SCRATCH_RETAIN_THRESHOLD);
+        for _ in 0..8 {
+            upload_retention.record(large_len);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+            assert_eq!(upload_scratch.len(), large_len);
+            assert_eq!(upload_scratch.as_ptr(), initial_ptr);
+        }
+
+        // Periodic large frames interleaved with small/idle frames (e.g. 15 fps animation on
+        // a 60 fps display) reset the idle counter and keep the allocation warm.
+        for _ in 0..3 {
+            for _ in 0..10 {
+                upload_retention.record(256 << 10);
+                upload_retention.finish_frame(&mut upload_scratch);
+            }
+            upload_retention.record(large_len);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+            assert_eq!(upload_scratch.as_ptr(), initial_ptr);
+        }
+
+        // Sustained smaller/idle frames stay warm until SCRATCH_IDLE_FRAMES, then reclaim.
+        for _ in 0..(SCRATCH_IDLE_FRAMES - 1) {
+            upload_retention.record(512 << 10);
+            upload_retention.finish_frame(&mut upload_scratch);
+            assert_eq!(upload_scratch.capacity(), initial_cap);
+        }
+        upload_retention.record(512 << 10);
+        upload_retention.finish_frame(&mut upload_scratch);
+        assert!(upload_scratch.is_empty());
+        assert!(upload_scratch.capacity() <= SCRATCH_SHRINK_TARGET);
+
+        // Cleared per-frame staging buffers (like patch_staging_bytes) behave identically.
+        let mut staging = Vec::with_capacity(6 << 20);
+        let mut staging_retention = ScratchRetention::default();
+        let staging_cap = staging.capacity();
+        for _ in 0..4 {
+            staging.resize(6 << 20, 0);
+            staging_retention.record(staging.len());
+            staging.clear();
+            staging_retention.finish_frame(&mut staging);
+            assert_eq!(staging.capacity(), staging_cap);
+        }
+        for _ in 0..SCRATCH_IDLE_FRAMES {
+            staging_retention.record(0);
+            staging_retention.finish_frame(&mut staging);
+        }
+        assert!(staging.capacity() <= SCRATCH_SHRINK_TARGET);
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn gpu_readback_downsampler_matches_cpu_fractional_and_transparent() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
+        let (gpu, _) = Renderer::new(&instance, None).unwrap();
+        let mut src_px = Vec::with_capacity(6 * 6 * 4);
+        for y in 0..6usize {
+            for x in 0..6usize {
+                let px = if y < 3 {
+                    if x < 3 {
+                        [255u8, 0, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    }
+                } else {
+                    [0, 255, 0, 0]
+                };
+                src_px.extend_from_slice(&px);
+            }
+        }
+        let target = Texture::with_format(
+            &gpu.device,
+            [6, 6],
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        gpu.queue.write_texture(
+            target.texture.as_image_copy(),
+            &src_px,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(24),
+                rows_per_image: Some(6),
+            },
+            target.texture.size(),
+        );
+        let readback = Arc::new(Readback::new(&gpu.device));
+        for logical in [[4, 4], [3, 3]] {
+            let frame = GpuFrame {
+                target: Shared::clone(&target),
+                device: gpu.device.clone(),
+                queue: gpu.queue.clone(),
+                size: [6, 6],
+                logical_size: logical,
+                readback: Some(Arc::clone(&readback)),
+            };
+            let actual = frame.read().unwrap();
+            let expected = downsample_area_rows(&src_px, 24, [6, 6], logical).unwrap();
+            for (i, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+                assert!(
+                    a.abs_diff(*b) <= 1,
+                    "logical={logical:?} byte={i}: gpu={a} != cpu={b}"
+                );
+            }
+        }
         gpu.check().unwrap();
     }
 }

@@ -100,6 +100,46 @@ impl AudioProgram {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Self::from_shared_with_loop(bytes, looped, 0)
     }
+
+    #[cfg(feature = "mixer")]
+    pub(crate) fn validate_stream(
+        bytes: Arc<[u8]>,
+    ) -> Result<(u16, u32), Box<dyn Error + Send + Sync>> {
+        let mut reader = AudioReader::new(bytes)?;
+        let channels = reader.channels();
+        let rate = reader.sample_rate();
+        let mut valid = false;
+        for _ in 0..1024 {
+            match reader.packet()? {
+                Some(packet) if !packet.is_empty() => {
+                    valid = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        if !valid {
+            return Err("audio stream contains no playable PCM samples".into());
+        }
+        Ok((channels, rate))
+    }
+
+    #[cfg(feature = "mixer")]
+    pub(crate) fn push_validated_secondary(&mut self, secondary: Arc<[u8]>) {
+        debug_assert_eq!(self.bytes.len(), 1);
+        self.bytes.push(secondary);
+    }
+
+    #[cfg(feature = "mixer")]
+    pub(crate) fn from_shared_single(
+        bytes: Arc<[u8]>,
+        looped: bool,
+        loop_frames: u32,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::from_shared_with_loop(vec![bytes], looped, loop_frames)
+    }
+
     fn from_shared_with_loop(
         bytes: Vec<Arc<[u8]>>,
         looped: bool,
@@ -157,6 +197,10 @@ impl AudioProgram {
     }
     pub fn sample_rate(&self) -> u32 {
         self.rate
+    }
+    #[cfg(test)]
+    pub(crate) fn has_primed_pcm(&self) -> bool {
+        !self.buffer.is_empty()
     }
     /// Length of the primary track as interleaved 16-bit PCM, before looping or mixing.
     pub fn primary_pcm_bytes(&self) -> Result<u32, Box<dyn Error + Send + Sync>> {

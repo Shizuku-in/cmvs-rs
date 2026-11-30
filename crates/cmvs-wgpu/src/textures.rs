@@ -1,6 +1,7 @@
 //! Bounded texture pools. CPU leases protect snapshots and draw inputs; all GPU
 //! writes and reads use one queue, so reuse needs no per-frame device idle wait.
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // Browser GPU handles are confined to their Worker; native frames can cross threads.
 #[cfg(target_arch = "wasm32")]
@@ -8,7 +9,10 @@ pub(super) use std::rc::{Rc as Shared, Weak};
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use std::sync::{Arc as Shared, Weak};
 
+static NEXT_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct Texture {
+    pub id: u64,
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -48,7 +52,8 @@ impl Texture {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        Shared::new(Self { texture, view })
+        let id = NEXT_TEXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        Shared::new(Self { id, texture, view })
     }
     pub fn size(&self) -> [u32; 2] {
         [self.texture.width(), self.texture.height()]
@@ -239,6 +244,61 @@ mod tests {
             .collect();
         assert_eq!(scene.read().unwrap().pixels(), expected);
         gpu.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn abandoned_patch_upload_retries_and_full_staging_falls_back() {
+        #[allow(dead_code)]
+        mod fixture {
+            include!("../../cmvs-core/tests/integration/support/cmv9.rs");
+        }
+        use cmvs_core::{
+            format::cmv9::Cmv9Index,
+            render::{scene::ObjectImage, scene_render::Blend},
+        };
+        let mut gpu = renderer();
+        let data = fixture::movie(false);
+        let frame = Cmv9Index::parse(&data)
+            .unwrap()
+            .decode_frame(&data, 0)
+            .unwrap()
+            .into_frame();
+        let width = gpu.device.limits().max_texture_dimension_2d + 1;
+        let images = [
+            frame.clone(),
+            RgbaImage::new(width, 1, vec![0; 4 * width as usize]).unwrap(),
+        ]
+        .map(|pixels| ObjectImage {
+            name: vec![],
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels,
+        });
+        let layers = images.each_ref().map(|image| Layer::Image {
+            image,
+            rect: [0, 0, 17, 16],
+            corner: [0, 0],
+            alpha: 255,
+            mask: None,
+            screen_mask: None,
+            blend: Blend::Replace,
+        });
+        assert!(gpu.compose([17, 16], [0, 0, 0, 255], &layers).is_err());
+        let retry = gpu.compose([17, 16], [0, 0, 0, 255], &layers[..1]).unwrap();
+        assert_eq!(retry.read().unwrap(), frame);
+
+        // The fixture has one 1x16 band padded to 256 bytes per row. Only the first
+        // patch fits this staging budget; the second must be uploaded directly.
+        let second = frame.clone().into_frame();
+        for image in [&frame.clone().into_frame(), &second] {
+            gpu.texture_inner(image, Sampling::default(), Some(4096))
+                .unwrap();
+        }
+        assert_eq!(gpu.pending_patches.len(), 1);
+        assert_eq!(gpu.patch_staging_bytes.len(), 4096);
+        assert_eq!(gpu.preview_image(&second).unwrap().read().unwrap(), frame);
     }
 
     #[test]

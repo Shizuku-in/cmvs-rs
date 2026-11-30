@@ -245,25 +245,119 @@ pub(super) fn file_index_with_step(bytes: &mut [u8], directory: u32, keys: &Keys
     }
 }
 
+/// Precomputed archive-wide substitution table and base word schedule shared by CPZ5/6/7
+/// resource decryption. Derived once at archive open so each resource load only XORs in the
+/// per-entry `seed` instead of rebuilding the 256-byte permutation table.
+#[derive(Debug, Clone)]
+pub(super) struct ResourceCipher {
+    table: [u8; 256],
+    base_words: [u32; 16],
+    digest: [u32; 4],
+    initial_key: u32,
+    initial_flag: usize,
+    tail_xor: u8,
+}
+
+impl ResourceCipher {
+    pub(super) fn from_parts(
+        table: [u8; 256],
+        table_bytes: &[u8; 96],
+        keys: &Keys,
+        initial_key: u32,
+        initial_flag: usize,
+        tail_xor: u8,
+    ) -> Self {
+        let shift_byte = (keys.digest[1] >> 2) as u8;
+        let key_bytes: [u8; 64] =
+            std::array::from_fn(|i| shift_byte ^ table[table_bytes[i] as usize]);
+        let base_words: [u32; 16] = std::array::from_fn(|i| word(&key_bytes[i * 4..]));
+        Self {
+            table,
+            base_words,
+            digest: keys.digest,
+            initial_key,
+            initial_flag,
+            tail_xor,
+        }
+    }
+
+    pub(super) fn for_cpz67(keys: &Keys) -> Self {
+        Self::from_parts(
+            table(keys.digest[3], keys.key),
+            &TABLE_BYTES,
+            keys,
+            0x2748c39e,
+            10,
+            0xae,
+        )
+    }
+
+    pub(super) fn decrypt(&self, bytes: &mut [u8], seed: u32) {
+        self.decrypt_inner::<false>(bytes, seed);
+    }
+
+    /// Decrypts a resource in place while computing [`data_checksum`] over the original
+    /// encrypted bytes in the same memory pass.
+    pub(super) fn decrypt_with_checksum(&self, bytes: &mut [u8], seed: u32) -> u32 {
+        self.decrypt_inner::<true>(bytes, seed)
+    }
+
+    fn decrypt_inner<const CHECKSUM: bool>(&self, bytes: &mut [u8], seed: u32) -> u32 {
+        let decrypt: [u32; 16] = std::array::from_fn(|i| self.base_words[i] ^ seed);
+        // Pre-rotate the 16-word schedule by `initial_flag` (9 for CPZ5, 10 for CPZ6/7)
+        // so every 64-byte block (and trailing remainder) aligns with indices 0..16.
+        let base_flag = self.initial_flag;
+        let decrypt_shr: [u32; 16] = std::array::from_fn(|i| decrypt[(i + base_flag) & 15] >> 1);
+        let digest = self.digest;
+        let mut key = self.initial_key;
+        let mut sum = 0x5a902b7c_u32;
+        let (blocks, rest) = bytes.as_chunks_mut::<64>();
+        for block in blocks {
+            let chunks = block.as_chunks_mut::<4>().0;
+            for i in 0..16 {
+                let chunk = &mut chunks[i];
+                let raw = word(chunk);
+                if CHECKSUM {
+                    sum = sum.wrapping_add(raw);
+                }
+                let value = (decrypt_shr[i] ^ decrypt[((key >> 6) & 15) as usize] ^ raw)
+                    .wrapping_sub(seed)
+                    ^ digest[(key & 3) as usize];
+                *chunk = value.to_le_bytes();
+                key = key.wrapping_add(seed).wrapping_add(value);
+            }
+        }
+        let (words, tail) = rest.as_chunks_mut::<4>();
+        for (i, chunk) in words.iter_mut().enumerate() {
+            let raw = word(chunk);
+            if CHECKSUM {
+                sum = sum.wrapping_add(raw);
+            }
+            let value = (decrypt_shr[i] ^ decrypt[((key >> 6) & 15) as usize] ^ raw)
+                .wrapping_sub(seed)
+                ^ digest[(key & 3) as usize];
+            *chunk = value.to_le_bytes();
+            key = key.wrapping_add(seed).wrapping_add(value);
+        }
+        let tail_xor = self.tail_xor;
+        for byte in tail {
+            if CHECKSUM {
+                sum = sum.wrapping_add(u32::from(*byte));
+            }
+            *byte = self.table[(*byte ^ tail_xor) as usize];
+        }
+        sum
+    }
+}
+
+#[cfg(test)]
 pub(super) fn resource(bytes: &mut [u8], keys: &Keys, seed: u32) {
-    let table = table(keys.digest[3], keys.key);
-    let key_bytes: [u8; 96] =
-        std::array::from_fn(|i| (keys.digest[1] >> 2) as u8 ^ table[TABLE_BYTES[i] as usize]);
-    let decrypt: [u32; 24] = std::array::from_fn(|i| word(&key_bytes[i * 4..]) ^ seed);
-    let mut key = 0x2748c39eu32;
-    let mut flag = 10;
-    for chunk in bytes.as_chunks_mut::<4>().0 {
-        let value = ((decrypt[flag] >> 1) ^ decrypt[((key >> 6) & 15) as usize] ^ word(chunk))
-            .wrapping_sub(seed)
-            ^ keys.digest[(key & 3) as usize];
-        chunk.copy_from_slice(&value.to_le_bytes());
-        key = key.wrapping_add(seed).wrapping_add(value);
-        flag = (flag + 1) & 15;
-    }
-    let tail = bytes.len() / 4 * 4;
-    for byte in &mut bytes[tail..] {
-        *byte = table[(*byte ^ 0xae) as usize];
-    }
+    ResourceCipher::for_cpz67(keys).decrypt(bytes, seed);
+}
+
+#[cfg(test)]
+pub(super) fn resource_with_checksum(bytes: &mut [u8], keys: &Keys, seed: u32) -> u32 {
+    ResourceCipher::for_cpz67(keys).decrypt_with_checksum(bytes, seed)
 }
 
 /// 0x140062fc0: wrapping sum of little-endian u32 words, then of the tail bytes, from 0x5a902b7c.
@@ -279,7 +373,50 @@ pub fn data_checksum(bytes: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::md5;
+    use super::{Keys, ResourceCipher, data_checksum, md5, resource, resource_with_checksum};
+
+    #[test]
+    fn resource_with_checksum_matches_separate_checksum_and_decrypt() {
+        let keys = Keys {
+            digest: [0x1234_5678, 0x9abc_def0, 0xdead_beef, 0xfeed_face],
+            key: 0x0bad_c0de,
+            seed: 0x55aa_33cc,
+        };
+        let cpz5 = ResourceCipher::from_parts(
+            super::table(keys.digest[3], keys.key),
+            &super::TABLE_BYTES,
+            &keys,
+            0x2748_c39e,
+            10,
+            0x37,
+        );
+        for len in 0..=140usize {
+            let input: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                .collect();
+            let expected_sum = data_checksum(&input);
+            let mut expected_bytes = input.clone();
+            resource(&mut expected_bytes, &keys, 0x7788_99aa);
+
+            let mut actual_bytes = input.clone();
+            let actual_sum = resource_with_checksum(&mut actual_bytes, &keys, 0x7788_99aa);
+            assert_eq!(actual_sum, expected_sum, "checksum mismatch for len={len}");
+            assert_eq!(actual_bytes, expected_bytes, "bytes mismatch for len={len}");
+
+            let mut cpz5_expected = input.clone();
+            cpz5.decrypt(&mut cpz5_expected, 0x7788_99aa);
+            let mut cpz5_actual = input;
+            let cpz5_sum = cpz5.decrypt_with_checksum(&mut cpz5_actual, 0x7788_99aa);
+            assert_eq!(
+                cpz5_sum, expected_sum,
+                "cpz5 checksum mismatch for len={len}"
+            );
+            assert_eq!(
+                cpz5_actual, cpz5_expected,
+                "cpz5 bytes mismatch for len={len}"
+            );
+        }
+    }
 
     #[test]
     fn standard_md5_matches_independent_vectors_across_padding_boundaries() {

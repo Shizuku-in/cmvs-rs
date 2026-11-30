@@ -193,23 +193,33 @@ impl SceneMovieIndex {
             Self::Cmv9(index) => index.rate_time,
         }
     }
+    fn decode_with_threads(
+        &self,
+        data: &[u8],
+        frame: u32,
+        base: Option<&crate::raster::RgbaImage>,
+        threads: crate::image::DecodeThreads,
+    ) -> Result<crate::raster::RgbaImage, Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Cmv6(index) | Self::Cmv8(index) => {
+                index.decode_frame_with_threads(&mut io::Cursor::new(data), frame, threads)
+            }
+            Self::Cmv9(index) => Ok(index.decode_with_base_threads(
+                data,
+                frame,
+                base.ok_or("CMV9 scene base image unavailable")?,
+                threads,
+            )?),
+        }
+        .map(crate::raster::RgbaImage::into_frame)
+    }
     fn decode(
         &self,
         data: &[u8],
         frame: u32,
         base: Option<&crate::raster::RgbaImage>,
     ) -> Result<crate::raster::RgbaImage, Box<dyn Error + Send + Sync>> {
-        match self {
-            Self::Cmv6(index) | Self::Cmv8(index) => {
-                index.decode_frame(&mut io::Cursor::new(data), frame)
-            }
-            Self::Cmv9(index) => Ok(index.decode_with_base(
-                data,
-                frame,
-                base.ok_or("CMV9 scene base image unavailable")?,
-            )?),
-        }
-        .map(crate::raster::RgbaImage::into_frame)
+        self.decode_with_threads(data, frame, base, crate::image::DecodeThreads::default())
     }
 }
 impl SceneMovieIndex {
@@ -242,13 +252,35 @@ impl SceneMovie {
         playback: MoviePlayback,
         load_mode: u32,
     ) -> Self {
+        Self::from_shared(
+            object_slot,
+            name,
+            frame,
+            Arc::new(index),
+            base,
+            Arc::new(data),
+            playback,
+            load_mode,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn from_shared(
+        object_slot: u8,
+        name: Vec<u8>,
+        frame: u32,
+        index: Arc<SceneMovieIndex>,
+        base: Option<crate::raster::RgbaImage>,
+        data: Arc<Vec<u8>>,
+        playback: MoviePlayback,
+        load_mode: u32,
+    ) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
             object_slot,
             name,
             frame,
-            index: Arc::new(index),
-            data: Arc::new(data),
+            index,
+            data,
             base,
             playback,
             load_mode,
@@ -286,6 +318,13 @@ impl SceneMovie {
 fn open_scene(
     data: &[u8],
 ) -> Result<(SceneMovieIndex, Option<crate::raster::RgbaImage>), Box<dyn Error + Send + Sync>> {
+    open_scene_with_threads(data, crate::image::DecodeThreads::default())
+}
+
+fn open_scene_with_threads(
+    data: &[u8],
+    threads: crate::image::DecodeThreads,
+) -> Result<(SceneMovieIndex, Option<crate::raster::RgbaImage>), Box<dyn Error + Send + Sync>> {
     if matches!(data.get(..4), Some(b"CMV6" | b"CMV8")) {
         let index = CmvIndex::read_scene(&mut io::Cursor::new(data))?;
         // 0x140039c90 loads a nonempty final audio entry when +40 != 0;
@@ -305,8 +344,82 @@ fn open_scene(
         })
     } else {
         let index = crate::cmv9::Cmv9Index::parse(data)?;
-        let base = index.decode_base(data)?;
+        let base = index.decode_base_with_threads(data, threads)?;
         Ok((SceneMovieIndex::Cmv9(index), Some(base)))
+    }
+}
+
+fn open_scene_with_first_frame(
+    data: &[u8],
+    frame: u32,
+    threads: crate::image::DecodeThreads,
+) -> Result<
+    (
+        SceneMovieIndex,
+        Option<crate::raster::RgbaImage>,
+        crate::raster::RgbaImage,
+    ),
+    Box<dyn Error + Send + Sync>,
+> {
+    if matches!(data.get(..4), Some(b"CMV6" | b"CMV8")) {
+        let (index, base) = open_scene_with_threads(data, threads)?;
+        let pixels = index.decode_with_threads(data, frame, base.as_ref(), threads)?;
+        Ok((index, base, pixels))
+    } else {
+        let index = crate::cmv9::Cmv9Index::parse(data)?;
+        let (base, first) = index.decode_base_and_frame_threads(data, frame, threads)?;
+        Ok((SceneMovieIndex::Cmv9(index), Some(base), first.into_frame()))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedScene {
+    data: Arc<Vec<u8>>,
+    index: Arc<SceneMovieIndex>,
+    base: Option<crate::raster::RgbaImage>,
+    initial: Option<(u32, crate::raster::RgbaImage)>,
+    bytes: usize,
+}
+
+/// Bounded LRU of decoded scene-movie containers (data + index + CMV9 base + initial frame)
+/// keyed by immutable archive entry identity so repeated `0x2308` loads skip CPZ decryption
+/// and JBPD static-base decoding.
+#[derive(Debug, Default)]
+struct SceneCache {
+    entries: std::collections::VecDeque<(crate::resources::ArchiveEntryKey, CachedScene)>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl SceneCache {
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        self.evict_to(limit);
+    }
+    fn evict_to(&mut self, target: usize) {
+        while self.bytes > target {
+            let (_, old) = self.entries.pop_back().expect("bytes imply entries");
+            self.bytes -= old.bytes;
+        }
+    }
+    fn get(&mut self, key: crate::resources::ArchiveEntryKey) -> Option<CachedScene> {
+        let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+        let entry = self.entries.remove(pos).expect("found above");
+        let cached = entry.1.clone();
+        self.entries.push_front(entry);
+        Some(cached)
+    }
+    fn insert(&mut self, key: crate::resources::ArchiveEntryKey, scene: CachedScene) {
+        if scene.bytes > self.limit {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let (_, old) = self.entries.remove(pos).expect("found above");
+            self.bytes -= old.bytes;
+        }
+        self.evict_to(self.limit - scene.bytes);
+        self.bytes += scene.bytes;
+        self.entries.push_front((key, scene));
     }
 }
 
@@ -324,6 +437,7 @@ pub struct MovieHost {
     slots: [Option<SceneMovie>; MOVIE_SLOTS],
     player: Option<Movie>,
     cmv_reader: Option<CmvReader>,
+    cmv_prefetch: Option<prefetch::CmvPrefetch>,
     player_modal: bool,
     mgv_player: Option<MgvMovie>,
     mgv_factory: Option<Box<dyn crate::mgv::DecoderFactory>>,
@@ -333,6 +447,10 @@ pub struct MovieHost {
     clock_mode: bool,
     /// Decodes scene frames ahead on a worker thread once a host enables it.
     prefetch: Option<prefetch::ScenePrefetch>,
+    /// Bounded cache of opened scene movies to avoid repeated CPZ decryption and JBPD decode.
+    scene_cache: SceneCache,
+    /// Extra threads for cold CMV9 static-base / initial-frame JBPD decoding.
+    decode_threads: crate::image::DecodeThreads,
 }
 
 impl MovieHost {
@@ -393,6 +511,14 @@ impl MovieHost {
     /// Frames are identical to synchronous decoding. Hosts without threads never call it.
     pub fn set_scene_prefetch(&mut self, on_thread_start: fn()) {
         self.prefetch = Some(prefetch::ScenePrefetch::new(on_thread_start));
+    }
+    /// Set the opened scene-movie cache budget in bytes (`0` disables it).
+    pub fn set_scene_cache_limit(&mut self, bytes: usize) {
+        self.scene_cache.set_limit(bytes);
+    }
+    /// Configure extra threads for synchronous CMV9 decoding.
+    pub fn set_decode_threads(&mut self, threads: crate::image::DecodeThreads) {
+        self.decode_threads = threads;
     }
     pub fn has_player(&self) -> bool {
         self.player.is_some() || self.mgv_player.is_some()
@@ -488,14 +614,64 @@ impl MovieHost {
                 fail("replacing an object bound to another movie player is not modeled").into(),
             );
         }
-        let data = source
-            .read(&name)?
-            .ok_or_else(|| fail("missing scene movie leaves an unmodeled failed player"))?;
-        if data.len() > crate::MAX_PAYLOAD {
-            return Err(fail("scene movie exceeds research limit").into());
-        }
-        let (index, base) = open_scene(&data)?;
-        let pixels = index.decode(&data, frame, base.as_ref())?;
+        let located = if self.scene_cache.limit > 0 {
+            source.locate(&name)?
+        } else {
+            None
+        };
+        let (data, index, base, pixels) = if let Some(key) = located
+            && let Some(cached) = self.scene_cache.get(key)
+        {
+            let pixels = match &cached.initial {
+                Some((cached_frame, img)) if *cached_frame == frame => img.clone(),
+                _ => cached.index.decode_with_threads(
+                    &cached.data,
+                    frame,
+                    cached.base.as_ref(),
+                    self.decode_threads,
+                )?,
+            };
+            (cached.data, cached.index, cached.base, pixels)
+        } else {
+            let read = source
+                .read_with_key(&name)?
+                .ok_or_else(|| fail("missing scene movie leaves an unmodeled failed player"))?;
+            let data = read.bytes;
+            if data.len() > crate::MAX_PAYLOAD {
+                return Err(fail("scene movie exceeds research limit").into());
+            }
+            let (index, base, pixels) =
+                open_scene_with_first_frame(&data, frame, self.decode_threads)?;
+            let data = Arc::new(data);
+            let index = Arc::new(index);
+            if self.scene_cache.limit > 0
+                && let Some(key) = read.key
+            {
+                let index_bytes = match &*index {
+                    SceneMovieIndex::Cmv6(i) | SceneMovieIndex::Cmv8(i) => {
+                        i.entries.capacity() * size_of::<crate::cmv::CmvEntry>()
+                    }
+                    SceneMovieIndex::Cmv9(i) => i.index_bytes(),
+                };
+                let bytes = data.capacity()
+                    + index_bytes
+                    + pixels.storage_budget()
+                    + base
+                        .as_ref()
+                        .map_or(0, crate::raster::RgbaImage::storage_budget);
+                self.scene_cache.insert(
+                    key,
+                    CachedScene {
+                        data: Arc::clone(&data),
+                        index: Arc::clone(&index),
+                        base: base.clone(),
+                        initial: Some((frame, pixels.clone())),
+                        bytes,
+                    },
+                );
+            }
+            (data, index, base, pixels)
+        };
         let playback = MoviePlayback::new(frame, index.max_sequence() - 1);
         let mut draw = crate::scene::DrawState::default();
         draw.words[4] = pixels.width();
@@ -516,11 +692,12 @@ impl MovieHost {
         {
             prefetch.cancel(old.id);
         }
-        self.slots[slot as usize] = Some(SceneMovie::new(
+        self.slots[slot as usize] = Some(SceneMovie::from_shared(
             object_slot,
             name,
             frame,
-            (index, base),
+            index,
+            base,
             data,
             playback,
             load_mode,
@@ -756,6 +933,7 @@ impl MovieHost {
     pub(crate) fn restore(&mut self, players: [Option<SceneMovie>; MOVIE_SLOTS]) {
         self.player = None;
         self.cmv_reader = None;
+        self.cmv_prefetch = None;
         self.player_modal = false;
         self.mgv_player = None;
         self.slots = players;

@@ -14,11 +14,16 @@
 //! | 20..23 | CVNS color weight, source alpha toggle and additive toggle |
 //! | 24..280 | CMVS mask coverage or CVNS affine UV (base, X step, Y step) |
 use super::{Blend, Layer, cvns::Source};
-use crate::raster::RgbaImage;
+use crate::{raster::RgbaImage, scene::MaskTransition};
 
 pub const PARAM_FLOATS: usize = 280;
 /// Floats read by draws that need neither mask coverage nor affine UVs.
 pub const BASE_FLOATS: usize = 24;
+/// Floats in a compact uniform block (base parameters plus CVNS affine UVs,
+/// excluding the 256-entry mask coverage table).
+pub const COMPACT_FLOATS: usize = 32;
+/// Floats in the separate mask transition coverage lookup table.
+pub const MASK_FLOATS: usize = 256;
 
 pub mod flags {
     /// Solid color instead of the source texture.
@@ -66,10 +71,77 @@ impl ShaderDraw<'_> {
     }
 }
 
-/// Translates one validated command for a target of `size` pixels.
-pub fn shader_draw<'a>(command: &Layer<'a>, size: [u32; 2]) -> ShaderDraw<'a> {
+/// Compact quad parameters with any mask transition kept separate from the base
+/// uniform block so non-masked draws avoid 1 KiB coverage tables.
+pub struct CompactShaderDraw<'a> {
+    pub params: [f32; COMPACT_FLOATS],
+    pub blend: ShaderBlend,
+    pub textures: [Option<&'a RgbaImage>; 3],
+    pub mask: Option<&'a MaskTransition>,
+}
+impl CompactShaderDraw<'_> {
+    #[inline]
+    pub fn flags(&self) -> u32 {
+        self.params[19] as u32
+    }
+    /// Compact floats read by the shader (excluding any separate mask LUT).
+    #[inline]
+    pub fn used_params(&self) -> &[f32] {
+        if self.flags() & flags::CVNS_AFFINE != 0 {
+            &self.params[..30]
+        } else {
+            &self.params[..BASE_FLOATS]
+        }
+    }
+}
+
+/// Extracts texture slots `(source, mask, screen)` and optional mask transition
+/// from a validated command without recomputing geometry or uniforms.
+#[inline]
+pub fn layer_resources<'a>(
+    command: &Layer<'a>,
+) -> ([Option<&'a RgbaImage>; 3], Option<&'a MaskTransition>) {
+    match command {
+        Layer::Cvns(draw) => {
+            let source = match draw.source {
+                Source::Solid(_) => None,
+                Source::Tile { image, .. } | Source::Transformed { image, .. } => Some(image),
+            };
+            ([source, None, None], None)
+        }
+        Layer::Image {
+            image,
+            mask,
+            screen_mask,
+            ..
+        } => (
+            [
+                Some(&image.pixels),
+                mask.map(|m| &m.mask.pixels),
+                screen_mask.map(|s| &s.pixels),
+            ],
+            *mask,
+        ),
+        Layer::Billboard { image, .. } | Layer::Projected { image, .. } => {
+            ([Some(&image.pixels), None, None], None)
+        }
+        Layer::ProjectedMasked { image, mask, .. } => (
+            [Some(&image.pixels), Some(&mask.mask.pixels), None],
+            Some(*mask),
+        ),
+        Layer::Rotated { image, mask, .. } => (
+            [Some(&image.pixels), mask.map(|m| &m.mask.pixels), None],
+            *mask,
+        ),
+        Layer::Solid { screen_mask, .. } => ([None, None, screen_mask.map(|s| &s.pixels)], None),
+        Layer::Fade(_) => ([None, None, None], None),
+    }
+}
+
+/// Translates one validated command into compact uniforms plus an optional mask reference.
+pub fn shader_draw_compact<'a>(command: &Layer<'a>, size: [u32; 2]) -> CompactShaderDraw<'a> {
     let [w, h] = size;
-    let mut p = [0f32; PARAM_FLOATS];
+    let mut p = [0f32; COMPACT_FLOATS];
     p[..2].copy_from_slice(&[w as f32, h as f32]);
     let mut source = None;
     let mut mask = None;
@@ -255,20 +327,36 @@ pub fn shader_draw<'a>(command: &Layer<'a>, size: [u32; 2]) -> ShaderDraw<'a> {
     ) {
         flag |= flags::BLACK;
     }
-    if let Some(m) = mask {
+    if mask.is_some() {
         flag |= flags::MASK;
-        for green in 0..256 {
-            p[BASE_FLOATS + green] = m.coverage(green as u8);
-        }
     }
     if screen.is_some() {
         flag |= flags::SCREEN;
     }
     p[19] = flag as f32;
-    ShaderDraw {
+    CompactShaderDraw {
         params: p,
         blend: blend_state,
         textures: [source, mask.map(|m| &m.mask.pixels), screen],
+        mask,
+    }
+}
+
+/// Translates one validated command for a target of `size` pixels.
+pub fn shader_draw<'a>(command: &Layer<'a>, size: [u32; 2]) -> ShaderDraw<'a> {
+    let compact = shader_draw_compact(command, size);
+    let mut p = [0f32; PARAM_FLOATS];
+    p[..COMPACT_FLOATS].copy_from_slice(&compact.params);
+    if let Some(m) = compact.mask {
+        let table: &mut [f32; MASK_FLOATS] = (&mut p[BASE_FLOATS..BASE_FLOATS + MASK_FLOATS])
+            .try_into()
+            .expect("mask coverage slice");
+        m.fill_coverage(table);
+    }
+    ShaderDraw {
+        params: p,
+        blend: compact.blend,
+        textures: compact.textures,
     }
 }
 
@@ -314,5 +402,87 @@ mod tests {
         assert_eq!(&draw.params[16..19], &[10.0, 20.0, 30.0]);
         assert_eq!(draw.used_params().len(), BASE_FLOATS);
         assert!(draw.textures.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn compact_shader_draw_and_layer_resources_match_full_shader_draw() {
+        use crate::scene::{MaskTransition, ObjectImage};
+
+        let img = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: true,
+            surface: false,
+            pixels: RgbaImage::new(4, 4, vec![120; 64]).unwrap(),
+        };
+        let mask_img = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(4, 4, vec![200; 64]).unwrap(),
+        };
+        let screen_img = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(4, 4, vec![90; 64]).unwrap(),
+        };
+        let mask = MaskTransition {
+            put: true,
+            slot: 1,
+            ramp: 80,
+            width: 20,
+            elapsed: 35,
+            mask: mask_img,
+        };
+        let layers = [
+            Layer::Image {
+                image: &img,
+                rect: [0, 0, 4, 4],
+                corner: [1, 2],
+                alpha: 200,
+                mask: Some(&mask),
+                screen_mask: Some(&screen_img),
+                blend: Blend::Alpha,
+            },
+            Layer::ProjectedMasked {
+                image: &img,
+                rect: [0, 0, 4, 4],
+                quad: [0.0, 0.0, 8.0, 6.0],
+                alpha: 180,
+                mask: &mask,
+                blend: Blend::Additive,
+            },
+            Layer::Solid {
+                rect: [1, 2, 3, 4],
+                color: [10, 20, 30],
+                alpha: 150,
+                screen_mask: Some(&screen_img),
+                blend: Blend::BlackAlpha,
+            },
+        ];
+        for layer in &layers {
+            let full = shader_draw(layer, [16, 12]);
+            let compact = shader_draw_compact(layer, [16, 12]);
+            let (res_tex, res_mask) = layer_resources(layer);
+            assert_eq!(compact.blend, full.blend);
+            assert_eq!(compact.flags(), full.flags());
+            assert_eq!(compact.params[..BASE_FLOATS], full.params[..BASE_FLOATS]);
+            assert_eq!(
+                res_tex.map(|t| t.map(RgbaImage::cache_key)),
+                full.textures.map(|t| t.map(RgbaImage::cache_key))
+            );
+            assert_eq!(res_mask.is_some(), compact.mask.is_some());
+            if let Some(m) = compact.mask {
+                let mut lut = [0f32; MASK_FLOATS];
+                m.fill_coverage(&mut lut);
+                assert_eq!(
+                    &lut[..],
+                    &full.params[BASE_FLOATS..BASE_FLOATS + MASK_FLOATS]
+                );
+            }
+        }
     }
 }

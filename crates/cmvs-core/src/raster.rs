@@ -6,8 +6,53 @@ use std::sync::{Arc, OnceLock};
 mod filter;
 pub use filter::{RenderScale, ScaleFilter};
 
+/// One dirty rectangular pixel band inside a [`FramePatch`].
+pub struct FramePatchBand {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Incremental frame update over an immutable `base` image (used by CMV9 scene movies
+/// so GPUs can copy static regions in VRAM and upload only dirty bands over PCIe).
+pub struct FramePatch {
+    pub base: RgbaImage,
+    pub bands: Vec<FramePatchBand>,
+}
+
+impl FramePatch {
+    fn materialize(&self) -> Vec<u8> {
+        let width = self.base.width() as usize;
+        let mut pixels = self.base.pixels().to_vec();
+        for band in &self.bands {
+            let bx = band.x as usize;
+            let by = band.y as usize;
+            let bw = band.width as usize;
+            let bh = band.height as usize;
+            let row_bytes = bw * 4;
+            for y in 0..bh {
+                let src_off = y * row_bytes;
+                let dst_off = ((by + y) * width + bx) * 4;
+                pixels[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&band.pixels[src_off..src_off + row_bytes]);
+            }
+        }
+        pixels
+    }
+}
+
+enum PixelStorage {
+    Full(Vec<u8>),
+    Patched {
+        patch: FramePatch,
+        materialized: OnceLock<Vec<u8>>,
+    },
+}
+
 struct ImageData {
-    pixels: Vec<u8>,
+    storage: PixelStorage,
     content_digest: OnceLock<u128>,
     opaque: OnceLock<bool>,
 }
@@ -46,7 +91,7 @@ impl std::fmt::Debug for RgbaImage {
         f.debug_struct("RgbaImage")
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("pixels", &self.data.pixels)
+            .field("pixels", &self.pixels())
             .field("movie_frame", &self.frame.is_some())
             .finish()
     }
@@ -111,6 +156,89 @@ impl RgbaImage {
     /// # Ok::<(), cmvs_core::FormatError>(())
     /// ```
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, FormatError> {
+        Self::new_with_opaque(width, height, pixels, OnceLock::new())
+    }
+    /// Creates an image known to have `alpha == 255` on every pixel, skipping the lazy
+    /// opacity scan on first [`Self::is_opaque`] query.
+    pub(crate) fn new_opaque(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<Self, FormatError> {
+        let opaque = OnceLock::new();
+        let _ = opaque.set(true);
+        let image = Self::new_with_opaque(width, height, pixels, opaque)?;
+        debug_assert!(
+            image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+        Ok(image)
+    }
+    /// Creates an opaque frame defined as dirty rectangular bands over `base`, deferring
+    /// full-frame CPU materialization until [`Self::pixels`] is actually read.
+    pub(crate) fn new_patched_opaque(
+        base: RgbaImage,
+        bands: Vec<FramePatchBand>,
+    ) -> Result<Self, FormatError> {
+        let (width, height) = (base.width(), base.height());
+        for band in &bands {
+            let end_x = band
+                .x
+                .checked_add(band.width)
+                .ok_or(FormatError("frame patch band overflow"))?;
+            let end_y = band
+                .y
+                .checked_add(band.height)
+                .ok_or(FormatError("frame patch band overflow"))?;
+            let expected = (band.width as usize)
+                .checked_mul(band.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(FormatError("frame patch band byte size overflow"))?;
+            if band.width == 0
+                || band.height == 0
+                || end_x > width
+                || end_y > height
+                || band.pixels.len() != expected
+            {
+                return Err(FormatError("invalid frame patch band"));
+            }
+        }
+        let opaque = OnceLock::new();
+        let _ = opaque.set(true);
+        Ok(Self {
+            width,
+            height,
+            data: Arc::new(ImageData {
+                storage: PixelStorage::Patched {
+                    patch: FramePatch { base, bands },
+                    materialized: OnceLock::new(),
+                },
+                content_digest: OnceLock::new(),
+                opaque,
+            }),
+            frame: None,
+        })
+    }
+
+    /// Returns incremental patch bands over a shared base image when available, allowing
+    /// GPU renderers to skip full-frame CPU materialization and PCIe uploads.
+    pub fn frame_patch(&self) -> Option<&FramePatch> {
+        match &self.data.storage {
+            PixelStorage::Patched { patch, .. } => Some(patch),
+            PixelStorage::Full(_) => None,
+        }
+    }
+
+    fn new_with_opaque(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        opaque: OnceLock<bool>,
+    ) -> Result<Self, FormatError> {
         let size = (u64::from(width) * u64::from(height))
             .checked_mul(4)
             .ok_or(FormatError("RGBA image byte size overflow"))?;
@@ -121,9 +249,9 @@ impl RgbaImage {
             width,
             height,
             data: Arc::new(ImageData {
-                pixels,
+                storage: PixelStorage::Full(pixels),
                 content_digest: OnceLock::new(),
-                opaque: OnceLock::new(),
+                opaque,
             }),
             frame: None,
         })
@@ -134,11 +262,36 @@ impl RgbaImage {
     pub fn height(&self) -> u32 {
         self.height
     }
-    pub fn pixels(&self) -> &[u8] {
-        &self.data.pixels
+    /// Heap storage to budget for this image, excluding its separately shared patch base.
+    /// Reserve space for a possible future materialization without triggering it.
+    pub(crate) fn storage_budget(&self) -> usize {
+        match &self.data.storage {
+            PixelStorage::Full(pixels) => pixels.capacity(),
+            PixelStorage::Patched { patch, .. } => {
+                self.width as usize * self.height as usize * 4
+                    + patch.bands.capacity() * size_of::<FramePatchBand>()
+                    + patch
+                        .bands
+                        .iter()
+                        .map(|b| b.pixels.capacity())
+                        .sum::<usize>()
+            }
+        }
     }
+
+    pub fn pixels(&self) -> &[u8] {
+        match &self.data.storage {
+            PixelStorage::Full(pixels) => pixels,
+            PixelStorage::Patched {
+                patch,
+                materialized,
+            } => materialized.get_or_init(|| patch.materialize()),
+        }
+    }
+    /// Returns whether every pixel has `alpha == 255`.
+    ///
     /// Shared immutable pixels need at most one alpha scan, including across clones.
-    pub(crate) fn is_opaque(&self) -> bool {
+    pub fn is_opaque(&self) -> bool {
         *self
             .data
             .opaque
@@ -689,5 +842,65 @@ mod movie_canvas_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn frame_patch_materializes_lazily_and_rejects_invalid_bands() {
+        let base = RgbaImage::new_opaque(4, 4, [10, 20, 30, 255].repeat(16)).unwrap();
+        let patch = RgbaImage::new_patched_opaque(
+            base.clone(),
+            vec![FramePatchBand {
+                x: 1,
+                y: 2,
+                width: 2,
+                height: 2,
+                pixels: [200, 150, 100, 255].repeat(4),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            patch.storage_budget(),
+            64 + 16 + size_of::<FramePatchBand>()
+        );
+        assert!(
+            matches!(&patch.data.storage, PixelStorage::Patched {materialized, ..} if materialized.get().is_none())
+        );
+        assert!(patch.is_opaque());
+        assert_eq!(patch.frame_patch().unwrap().bands.len(), 1);
+        let mut expected = base.pixels().to_vec();
+        for y in 2..4 {
+            for x in 1..3 {
+                let off = (y * 4 + x) * 4;
+                expected[off..off + 4].copy_from_slice(&[200, 150, 100, 255]);
+            }
+        }
+        assert_eq!(patch.pixels(), expected.as_slice());
+        // Out-of-bounds and wrong-length bands are rejected.
+        assert!(
+            RgbaImage::new_patched_opaque(
+                base.clone(),
+                vec![FramePatchBand {
+                    x: 3,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    pixels: vec![0; 8],
+                }],
+            )
+            .is_err()
+        );
+        assert!(
+            RgbaImage::new_patched_opaque(
+                base,
+                vec![FramePatchBand {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    pixels: vec![0; 4],
+                }],
+            )
+            .is_err()
+        );
     }
 }

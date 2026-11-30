@@ -501,6 +501,7 @@ pub(crate) fn scale_image(
         queue: renderer.queue.clone(),
         size,
         logical_size: size,
+        readback: None,
     })
 }
 
@@ -565,6 +566,7 @@ mod tests {
                         queue: gpu.queue.clone(),
                         size,
                         logical_size: size,
+                        readback: None,
                     },
                     &image,
                     mode,
@@ -599,6 +601,7 @@ mod tests {
                 logical_size: size,
                 device: gpu.device.clone(),
                 queue: gpu.queue.clone(),
+                readback: None,
             },
             &image,
             1,

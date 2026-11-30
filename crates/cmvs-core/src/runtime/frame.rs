@@ -27,16 +27,13 @@ impl FrameBudget {
             deadline: Instant::now().checked_add(duration),
         }
     }
-    fn take(&mut self) -> bool {
+    fn grant(&self, cap: usize) -> usize {
+        let cap = cap.min(self.remaining);
         #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-        if self.deadline.is_some_and(|end| Instant::now() >= end) {
-            return false;
+        if let Some(end) = self.deadline {
+            return if Instant::now() < end { cap.min(16) } else { 0 };
         }
-        if self.remaining == 0 {
-            return false;
-        }
-        self.remaining -= 1;
-        true
+        cap
     }
 }
 
@@ -92,27 +89,59 @@ impl FrameDriver {
         budget: &mut FrameBudget,
         mut step: impl FnMut(&mut Runtime) -> Result<RuntimeEvent, E>,
     ) -> Result<FrameOutcome, E> {
+        self.run_slice_batched(runtime, budget, |rt, _| (1, step(rt)))
+    }
+
+    /// Batched variant of [`Self::run_slice`] that runs VM instructions in tight bursts
+    /// (up to 16 steps per deadline check, or 64 steps under a pure step budget) while
+    /// preserving exact step, deadline, and readiness accounting. The hook returns the
+    /// number of attempted steps in `1..=grant` (including a failing step) and ends
+    /// its burst after host work.
+    pub fn run_slice_batched<E>(
+        &mut self,
+        runtime: &mut Runtime,
+        budget: &mut FrameBudget,
+        mut step_batch: impl FnMut(&mut Runtime, usize) -> (usize, Result<RuntimeEvent, E>),
+    ) -> Result<FrameOutcome, E> {
         if self.yielded {
             return Ok(FrameOutcome::Yield);
         }
-        while budget.take() {
+        loop {
+            let grant = budget.grant(64);
+            if grant == 0 {
+                return Ok(FrameOutcome::BudgetExhausted);
+            }
             let was_ready = self.ready;
             self.ready = false;
-            match step(runtime)? {
+            let (used, event) = step_batch(runtime, grant);
+            assert!((1..=grant).contains(&used), "invalid batch step count");
+            budget.remaining -= used;
+            match event? {
                 RuntimeEvent::Progress | RuntimeEvent::SnapshotCaptured => {}
                 RuntimeEvent::Yield => {
                     self.yielded = true;
                     return Ok(FrameOutcome::Yield);
                 }
                 RuntimeEvent::Inactive => {
-                    self.ready = was_ready;
+                    if used <= 1 {
+                        self.ready = was_ready;
+                    }
                     self.suspend();
                     return Ok(FrameOutcome::Inactive);
                 }
                 event => return Ok(FrameOutcome::Stopped(event)),
             }
         }
-        Ok(FrameOutcome::BudgetExhausted)
+    }
+
+    /// Convenience batched slice driving [`Runtime::tick_batch`] directly against `backend`.
+    pub fn run_slice_backend(
+        &mut self,
+        runtime: &mut Runtime,
+        budget: &mut FrameBudget,
+        backend: &mut impl super::PlatformBackend,
+    ) -> Result<FrameOutcome, super::RuntimeError> {
+        self.run_slice_batched(runtime, budget, |rt, n| rt.tick_batch(n, backend))
     }
     /// Advance playback exactly once after yield. A latched delta takes precedence
     /// over the host's elapsed time. Returns whether a new frame was completed.
@@ -136,5 +165,20 @@ impl FrameDriver {
         self.yielded = false;
         self.ready = false;
         self.suspend();
+    }
+}
+
+#[cfg(all(test, not(all(target_family = "wasm", target_os = "unknown"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_grants_recheck_deadline_after_a_partial_batch() {
+        let mut budget = FrameBudget::time(Duration::from_secs(60));
+        assert_eq!(budget.grant(64), 16);
+        budget.remaining -= 1;
+        budget.deadline = Some(Instant::now());
+        assert_eq!(budget.grant(64), 0);
+        assert_eq!(budget.grant(1), 0);
     }
 }

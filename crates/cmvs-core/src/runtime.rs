@@ -65,7 +65,7 @@ use crate::{
     gesture::PointerGesture,
     image::ImageArchives,
     input::ActionInput,
-    machine::{IntoSharedScript, Machine, Step},
+    machine::{IntoSharedScript, Machine, StepCode},
     message::MessageHost,
     movie::{DirectoryMovies, MovieHost},
     platform::{DirectoryAssets, PlatformBackend, PlatformHost},
@@ -216,6 +216,17 @@ pub enum RuntimeError {
     Watchdog { steps: u64 },
     /// Any other host, codec, or runtime configuration failure.
     Other(Box<dyn Error + Send + Sync>),
+}
+
+/// 1-byte fast-path status returned in `AL` so callers looping on [`Runtime::tick`]
+/// (such as [`FrameDriver::run_slice`]) never copy a 14-byte `RuntimeEvent` or large
+/// `RuntimeError` across the stack on normal `Progress` / `Yield` ticks.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastTick {
+    Progress = 0,
+    Yield = 1,
+    Slow = 2,
 }
 
 impl RuntimeError {
@@ -481,6 +492,10 @@ pub struct Runtime {
     /// Engine +11192: the 0x22b8 thumbnail BMP.
     thumbnail: Option<Vec<u8>>,
     save_clock: Option<Box<dyn FnMut() -> SaveTime + Send>>,
+    /// Cold out-of-band outcome parked when `tick_fast_code` encounters a rare event or error.
+    slow_outcome: Option<Box<Result<RuntimeEvent, RuntimeError>>>,
+    /// Cached result of `profile.css1_game_id(bootstrap.settings().get(&0x201d))`.
+    system_save_id: Option<u32>,
     auto_resume_skipped: bool,
 }
 impl Runtime {
@@ -618,7 +633,8 @@ impl Runtime {
             platform.configure_window_full_move(text);
         }
         let canonical_root = fs.canonicalize(root)?;
-        Ok(Self {
+        let system_save_id = profile.css1_game_id(None);
+        let mut runtime = Self {
             slot_edit: None,
             main_script_name: match game.files.start_name().as_slice() {
                 b"start.ps2" => b"main.ps2",
@@ -690,8 +706,12 @@ impl Runtime {
             thumbnail: None,
             // A fixed research time keeps runs repeatable; hosts supply a wall clock.
             save_clock: None,
+            slow_outcome: None,
+            system_save_id,
             auto_resume_skipped: false,
-        })
+        };
+        runtime.sync_message_settings();
+        Ok(runtime)
     }
     /// Inspect VM state and the current instruction position.
     pub fn machine(&self) -> &Machine {
@@ -816,10 +836,12 @@ impl Runtime {
     /// Set the decoded-image cache budget in bytes; see [`ImageArchives::set_decoded_cache_limit`].
     pub fn set_decoded_image_cache(&mut self, bytes: usize) {
         self.images.set_decoded_cache_limit(bytes);
+        self.movies.set_scene_cache_limit((bytes / 4).min(64 << 20));
     }
     /// Configure extra image-decoding threads; see [`ImageArchives::set_decode_threads`].
     pub fn set_image_decode_threads(&mut self, threads: crate::image::DecodeThreads) {
         self.images.set_decode_threads(threads);
+        self.movies.set_decode_threads(threads);
     }
     /// Enable or disable full-screen CMV frame decoding; disabled by default.
     pub fn set_decode_cmv_frames(&mut self, enabled: bool) {
@@ -1237,17 +1259,173 @@ impl Runtime {
     /// Errors include command-gate rejection, the yield watchdog, and failures from
     /// instruction execution, resources, or backend services. See the [module guide](self)
     /// for input and frame-update order.
+    #[inline(always)]
     pub fn tick(
+        &mut self,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
+        let outcome = self.tick_fast_code(backend);
+        self.tick_outcome(outcome, backend)
+    }
+
+    #[inline]
+    fn tick_outcome(
+        &mut self,
+        outcome: FastTick,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
+        match outcome {
+            FastTick::Progress => Ok(RuntimeEvent::Progress),
+            FastTick::Yield => Ok(RuntimeEvent::Yield),
+            FastTick::Slow => self.take_slow_outcome(backend),
+        }
+    }
+
+    /// Execute up to `max_steps` pure VM instructions, returning immediately after a
+    /// system command or other host work so the caller can recheck its deadline.
+    /// The step count includes the final attempt even when it returns an error.
+    pub fn tick_batch(
+        &mut self,
+        max_steps: usize,
+        backend: &mut impl PlatformBackend,
+    ) -> (usize, Result<RuntimeEvent, RuntimeError>) {
+        if max_steps == 0 {
+            return (0, Ok(RuntimeEvent::Progress));
+        }
+        if self.needs_slow_tick() {
+            return (1, self.take_slow_outcome(backend));
+        }
+        let limit = (max_steps as u64).min(self.yield_watchdog - self.since_yield);
+        let (done, code) = match self.machine.step_continue_batch(limit) {
+            Ok(step) => step,
+            Err((done, err)) => {
+                self.steps += done;
+                self.since_yield += done;
+                return (done as usize + 1, Err(RuntimeError::Decode(*err)));
+            }
+        };
+        self.steps += done;
+        self.since_yield += done;
+        if code == StepCode::Continue {
+            return (done as usize, Ok(RuntimeEvent::Progress));
+        }
+        let outcome = self.finish_vm_step(code, backend);
+        (done as usize + 1, self.tick_outcome(outcome, backend))
+    }
+
+    #[inline(never)]
+    fn tick_fast_code(&mut self, backend: &mut impl PlatformBackend) -> FastTick {
+        if self.needs_slow_tick() {
+            return FastTick::Slow;
+        }
+        match self.machine.step_code() {
+            Ok(code) => self.finish_vm_step(code, backend),
+            Err(err) => {
+                self.slow_outcome = Some(Box::new(Err(RuntimeError::Decode(*err))));
+                FastTick::Slow
+            }
+        }
+    }
+
+    #[inline]
+    fn needs_slow_tick(&self) -> bool {
+        let active = self.focused || self.settings.active_draw();
+        self.quit
+            || self.audio.needs_activity_sync(active)
+            || !self.frame_running()
+            || self.dialog.is_some()
+            || self.capture_due
+            || self.since_yield >= self.yield_watchdog
+            || self.main_barrier
+            || self.movies.has_cvns_modal_player()
+            || self.resume_run
+    }
+
+    #[inline]
+    fn finish_vm_step(&mut self, code: StepCode, backend: &mut impl PlatformBackend) -> FastTick {
+        match code {
+            StepCode::Continue => {
+                self.steps += 1;
+                self.since_yield += 1;
+                FastTick::Progress
+            }
+            StepCode::Yield => {
+                self.steps += 1;
+                self.since_yield = 0;
+                self.resume_run = true;
+                FastTick::Yield
+            }
+            StepCode::System => {
+                self.steps += 1;
+                let (pc, command) = self
+                    .machine
+                    .pending_system()
+                    .expect("pending system command");
+                match self.dispatch_system_fast(pc, command, backend) {
+                    FastTick::Progress => {
+                        self.since_yield += 1;
+                        FastTick::Progress
+                    }
+                    FastTick::Yield => {
+                        self.since_yield = 0;
+                        FastTick::Yield
+                    }
+                    FastTick::Slow => {
+                        if let Some(Ok(event)) = self.slow_outcome.as_deref()
+                            && *event != RuntimeEvent::DeviceFramePending
+                        {
+                            self.since_yield += 1;
+                        }
+                        FastTick::Slow
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn dispatch_system_fast(
+        &mut self,
+        pc: usize,
+        command: u16,
+        backend: &mut impl PlatformBackend,
+    ) -> FastTick {
+        match self.dispatch_system_command_inner(pc, command, backend) {
+            Ok(RuntimeEvent::Progress) => FastTick::Progress,
+            Ok(RuntimeEvent::Yield) => FastTick::Yield,
+            other => {
+                self.slow_outcome = Some(Box::new(other));
+                FastTick::Slow
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_slow_outcome(
+        &mut self,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
+        if let Some(outcome) = self.slow_outcome.take() {
+            return *outcome;
+        }
+        self.tick_slow(backend)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_slow(
         &mut self,
         backend: &mut impl PlatformBackend,
     ) -> Result<RuntimeEvent, RuntimeError> {
         if self.quit {
             return Ok(RuntimeEvent::Quit);
         }
-        self.audio.sync_output_activity(
-            self.focused || self.settings.active_draw(),
-            self.audio_backend.as_mut(),
-        )?;
+        let active = self.focused || self.settings.active_draw();
+        if self.audio.needs_activity_sync(active) {
+            self.audio
+                .sync_output_activity(active, self.audio_backend.as_mut())?;
+        }
         if !self.frame_running() {
             return Ok(RuntimeEvent::Inactive);
         }
@@ -1264,7 +1442,7 @@ impl Runtime {
             });
         }
         let before = self.steps;
-        let event = self.step_once(backend)?;
+        let event = self.step_once_slow(backend)?;
         if self.steps != before {
             if event == RuntimeEvent::Yield {
                 self.since_yield = 0;
@@ -1387,10 +1565,7 @@ impl Runtime {
         }
         Ok(RuntimeEvent::Progress)
     }
-    fn step_once(
-        &mut self,
-        backend: &mut impl PlatformBackend,
-    ) -> Result<RuntimeEvent, RuntimeError> {
+    pub(super) fn sync_message_settings(&mut self) {
         self.messages.set_text_settings(self.settings.text_output());
         self.messages.set_default_face(self.settings.font_face());
         self.messages.set_cvns_settings(
@@ -1398,6 +1573,11 @@ impl Runtime {
             self.settings.read_skip(),
             self.settings.cvns().auto_skip,
         );
+    }
+    fn step_once_slow(
+        &mut self,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
         if self.main_barrier {
             return Ok(RuntimeEvent::MainPreparedNeedsSnapshot);
         }
@@ -1430,18 +1610,48 @@ impl Runtime {
                 .map_err(|why| RuntimeError::Other(why.into()))?;
             self.resume_run = false;
         }
-        let event = self.machine.step()?;
+        let code = self
+            .machine
+            .step_code()
+            .map_err(|e| RuntimeError::Decode(*e))?;
         self.steps += 1;
-        let Step::System { pc, command } = event else {
-            self.resume_run = event == Step::Yield;
-            return Ok(if event == Step::Yield {
-                RuntimeEvent::Yield
-            } else {
-                RuntimeEvent::Progress
-            });
-        };
+        match code {
+            StepCode::Continue => {
+                self.resume_run = false;
+                Ok(RuntimeEvent::Progress)
+            }
+            StepCode::Yield => {
+                self.resume_run = true;
+                Ok(RuntimeEvent::Yield)
+            }
+            StepCode::System => {
+                let (pc, command) = self
+                    .machine
+                    .pending_system()
+                    .expect("pending system command");
+                match self.dispatch_system_fast(pc, command, backend) {
+                    FastTick::Progress => Ok(RuntimeEvent::Progress),
+                    FastTick::Yield => Ok(RuntimeEvent::Yield),
+                    FastTick::Slow => *self
+                        .slow_outcome
+                        .take()
+                        .expect("parked slow dispatch outcome"),
+                }
+            }
+        }
+    }
+
+    fn dispatch_system_command_inner(
+        &mut self,
+        pc: usize,
+        command: u16,
+        backend: &mut impl PlatformBackend,
+    ) -> Result<RuntimeEvent, RuntimeError> {
         self.source.set_lookup_pc(pc);
-        let resolved = self.gate.resolve(&self.machine, pc, command)?;
+        let resolved = self
+            .gate
+            .resolve_fast(&self.machine, pc, command)
+            .map_err(|e| RuntimeError::Gate(*e))?;
         if let Some(first) = resolved.first_unreviewed {
             self.notices.push(first);
         }
@@ -1530,6 +1740,10 @@ impl Runtime {
             {
                 self.settings.cvns_mut().frame_interval_ms = interval;
             }
+            self.system_save_id = self
+                .gate
+                .profile()
+                .css1_game_id(self.bootstrap.settings().get(&0x201d).copied());
             self.source.configure(&self.bootstrap);
             self.images
                 .configure_parameters(self.bootstrap.archive_parameters());
@@ -1671,25 +1885,28 @@ impl Runtime {
             ));
         }
         let mut image_source = self.images.with_paths(self.bootstrap.paths());
-        let input_clock = self.timers.clock();
-        let movie_settings = if self.gate.profile().is_cvns() {
-            let mut settings = self.audio.settings();
-            settings.master = self.audio.cvns_movie_volume();
-            settings.movie = 256;
-            settings
-        } else {
-            self.audio.settings()
-        };
-        let mut movie_source = DirectoryMovies::with_fs(
-            &self.root,
-            self.bootstrap.paths().get(&(0x2015, 0)).map(Vec::as_slice),
-            &*self.fs,
-        );
+        let input_clock = entry.uses_input().then(|| self.timers.clock());
+        let is_movie_player = entry.uses_movie_player();
+        let mut movie_source = is_movie_player.then(|| {
+            DirectoryMovies::with_fs(
+                &self.root,
+                self.bootstrap.paths().get(&(0x2015, 0)).map(Vec::as_slice),
+                &*self.fs,
+            )
+        });
         let mut scene_movie_source = self
             .scene_movies
             .with_paths(self.bootstrap.paths(), ResourceKind::SceneMovie);
-        let is_movie_player = entry.uses_movie_player();
         let mut sequence_messages = Some(self.messages.as_mut());
+        let system_read =
+            (entry.capability == crate::dispatch::Capability::SystemRead).then(|| {
+                crate::dispatch::SystemReadHosts {
+                    host: &mut self.system_host,
+                    source: &mut self.system_source,
+                    game_id: id,
+                    persistent: self.bootstrap.cvns_persistent_starts(),
+                }
+            });
         let mut hosts = crate::dispatch::Hosts {
             runtime: true,
             in_game_message_dialogs: self.in_game_message_dialogs,
@@ -1705,12 +1922,7 @@ impl Runtime {
                 host: &mut self.control,
                 source: &mut self.source,
             }),
-            system_read: Some(crate::dispatch::SystemReadHosts {
-                host: &mut self.system_host,
-                source: &mut self.system_source,
-                game_id: id,
-                persistent: self.bootstrap.cvns_persistent_starts(),
-            }),
+            system_read,
             system_write: None,
             save_source: Some(&mut self.saves),
             bootstrap: None,
@@ -1758,7 +1970,7 @@ impl Runtime {
             hosts.input = Some(crate::dispatch::InputHosts {
                 input: &mut self.input,
                 skip: message_flags.skip() || message_flags.cvns_read_skipping(),
-                clock: Some(input_clock),
+                clock: input_clock,
             });
         } else if !entry.uses_message_state() && !entry.uses_sequence() {
             hosts.text = Some(crate::dispatch::TextHosts {
@@ -1777,9 +1989,17 @@ impl Runtime {
         } else if entry.uses_device_frame() {
             hosts.device_frame = Some(backend);
         }
-        if is_movie_player {
+        if let Some(movie_source) = movie_source.as_mut() {
+            let movie_settings = if self.gate.profile().is_cvns() {
+                let mut settings = self.audio.settings();
+                settings.master = self.audio.cvns_movie_volume();
+                settings.movie = 256;
+                settings
+            } else {
+                self.audio.settings()
+            };
             hosts.movie_player = Some(crate::dispatch::MoviePlayerHosts {
-                source: &mut movie_source,
+                source: movie_source,
                 settings: movie_settings,
                 backend: self.audio_backend.as_mut(),
             });
@@ -1818,7 +2038,11 @@ impl Runtime {
                 hosts.scene = Some(&mut self.scene);
             }
         }
-        if let Some(flow) = entry.run(&mut self.machine, &mut hosts)? {
+        let outcome = entry.run(&mut self.machine, &mut hosts)?;
+        if entry.uses_settings() {
+            self.sync_message_settings();
+        }
+        if let Some(flow) = outcome {
             if let crate::dispatch::Flow::Runtime(request) = flow {
                 return Ok(self.handle_runtime(request, backend)?);
             }

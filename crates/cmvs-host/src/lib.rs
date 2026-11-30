@@ -269,10 +269,10 @@ mod player {
             match self
                 .session
                 .driver
-                .run_slice(
+                .run_slice_backend(
                     &mut self.session.runtime,
                     &mut FrameBudget::steps(4000),
-                    |runtime| runtime.tick(&mut self.backend),
+                    &mut self.backend,
                 )
                 .map_err(|e| PlayerError::Execution(e.into()))?
             {

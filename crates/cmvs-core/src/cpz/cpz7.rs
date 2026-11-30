@@ -86,6 +86,7 @@ pub struct Cpz7Index {
     lookup: LookupTable,
     pub(super) entry_keys: Vec<(u32, u32)>,
     keys: crypto::Keys,
+    cipher: crypto::ResourceCipher,
     pub(super) parameters: Cpz7Parameters,
     file_bytes: u64,
 }
@@ -256,6 +257,7 @@ impl Cpz7Index {
             entries,
             lookup,
             entry_keys,
+            cipher: crypto::ResourceCipher::for_cpz67(&keys),
             keys,
             parameters,
             file_bytes,
@@ -298,10 +300,15 @@ impl Cpz7Index {
         index: usize,
     ) -> Result<Vec<u8>, ArchiveError> {
         let (entry, mut bytes) = self.read_raw(reader, index)?;
-        if data_checksum(&bytes) != entry.checksum_raw {
+        let checksum = if self.layout.encryption_mode == 1 {
+            self.cipher
+                .decrypt_with_checksum(&mut bytes, self.resource_seed(index))
+        } else {
+            data_checksum(&bytes)
+        };
+        if checksum != entry.checksum_raw {
             return Err(FormatError("CPZ7 resource checksum mismatch").into());
         }
-        self.decrypt(index, &mut bytes);
         Ok(bytes)
     }
 
@@ -330,14 +337,17 @@ impl Cpz7Index {
         Ok((entry, bytes))
     }
 
-    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
+    fn resource_seed(&self, index: usize) -> u32 {
         let (directory_key, file_key) = self.entry_keys[index];
         let resource_key = (self.keys.key ^ directory_key.wrapping_add(file_key))
             .wrapping_add(self.layout.directory_count)
             ^ self.parameters.resource_seed_xor;
-        let seed = self.keys.seed ^ resource_key.wrapping_add(0xa3c61785);
+        self.keys.seed ^ resource_key.wrapping_add(0xa3c61785)
+    }
+
+    fn decrypt(&self, index: usize, bytes: &mut [u8]) {
         if self.layout.encryption_mode == 1 {
-            crypto::resource(bytes, &self.keys, seed);
+            self.cipher.decrypt(bytes, self.resource_seed(index));
         }
     }
 }

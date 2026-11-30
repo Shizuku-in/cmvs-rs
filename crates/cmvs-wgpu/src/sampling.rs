@@ -1,6 +1,6 @@
 //! Enhanced sprite filtering. Masks, video previews and exact draws keep their original texels.
 use super::*;
-use cmvs_core::render::scene_render::shader::ShaderDraw;
+use cmvs_core::render::scene_render::shader::COMPACT_FLOATS;
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 pub(super) struct Sampling {
@@ -9,12 +9,18 @@ pub(super) struct Sampling {
 }
 
 impl Sampling {
-    pub fn for_draw(draw: &ShaderDraw<'_>, logical: [u32; 2], render: [u32; 2]) -> Self {
-        let p = &draw.params;
-        if p[3] != 2.0 || draw.flags() & shader_flags::CVNS != 0 {
+    pub fn for_draw(
+        params: &[f32; COMPACT_FLOATS],
+        blend: ShaderBlend,
+        source: Option<&RgbaImage>,
+        logical: [u32; 2],
+        render: [u32; 2],
+    ) -> Self {
+        let flags = params[19] as u32;
+        if params[3] != 2.0 || flags & shader_flags::CVNS != 0 {
             return Self::default();
         }
-        let Some(image) = draw.textures[0] else {
+        let Some(image) = source else {
             return Self::default();
         };
         let [w, h] = [image.width(), image.height()];
@@ -22,15 +28,20 @@ impl Sampling {
         // Allocate a chain when the complete source is first drawn strongly minified.
         let mipmapped = image.frame_id().is_none()
             && w.max(h) >= 512
-            && p[4..8] == [0.0, 0.0, w as f32, h as f32]
+            && params[4..8] == [0.0, 0.0, w as f32, h as f32]
             && {
                 let sx = render[0] as f32 / logical[0] as f32;
                 let sy = render[1] as f32 / logical[1] as f32;
-                let edge = |i| f32::hypot((p[i] - p[8]) * sx, (p[i + 1] - p[9]) * sy);
+                let edge = |i| {
+                    f32::hypot(
+                        (params[i] - params[8]) * sx,
+                        (params[i + 1] - params[9]) * sy,
+                    )
+                };
                 edge(10) * 2.5 < w as f32 && edge(12) * 2.5 < h as f32
             };
         Self {
-            premultiplied: draw.blend != ShaderBlend::Replace,
+            premultiplied: blend != ShaderBlend::Replace && !image.is_opaque(),
             mipmapped,
         }
     }
@@ -50,39 +61,47 @@ impl Sampling {
     }
 }
 
-pub(super) struct Mipmaps(wgpu::RenderPipeline);
+pub(super) struct Mipmaps {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
 impl Mipmaps {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite mipmaps"),
             source: wgpu::ShaderSource::Wgsl(include_str!("mipmaps.wgsl").into()),
         });
-        Self(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("sprite mipmaps"),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
-                }),
-                multiview_mask: None,
-                cache: None,
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sprite mipmaps"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
             }),
-        )
+            multiview_mask: None,
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        Self { pipeline, layout }
     }
 
-    pub fn generate(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) {
         let view = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {
                 base_mip_level: level,
@@ -90,14 +109,12 @@ impl Mipmaps {
                 ..Default::default()
             })
         };
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let layout = self.0.get_bind_group_layout(0);
         let mut source = view(0);
         for level in 1..texture.mip_level_count() {
             let target = view(level);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("mipmap source"),
-                layout: &layout,
+                layout: &self.layout,
                 entries: &[wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&source),
@@ -116,13 +133,155 @@ impl Mipmaps {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.0);
+            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             source = target;
         }
+    }
+
+    pub fn generate(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.encode(device, &mut encoder, texture);
         queue.submit([encoder.finish()]);
+    }
+}
+
+/// GPU premultiplied box-area downsampler used when reading back high-resolution render targets
+/// at logical canvas dimensions.
+pub(super) struct Readback {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+impl Readback {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("readback downsample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("readback downsample"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("readback.wgsl").into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("readback downsample"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("readback downsample"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { layout, pipeline }
+    }
+
+    /// Encodes a premultiplied box-area downsample of `source` into a newly allocated
+    /// `dst_size` texture and returns that texture for subsequent `copy_texture_to_buffer`.
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        dst_size: [u32; 2],
+    ) -> wgpu::Texture {
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback dst size"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&dst_size[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&dst_size[1].to_le_bytes());
+        queue.write_buffer(&uniform, 0, &bytes);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("readback logical target"),
+            size: wgpu::Extent3d {
+                width: dst_size[0],
+                height: dst_size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("readback downsample"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("readback downsample"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        target
     }
 }
 

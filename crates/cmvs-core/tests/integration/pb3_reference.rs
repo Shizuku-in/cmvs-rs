@@ -428,6 +428,41 @@ fn registered_loader_caches_reference_bytes_and_defers_outer_insertion() {
 }
 
 #[test]
+fn decoded_overlay_hits_refill_and_touch_the_raw_reference_cache() {
+    use cmvs_core::{format::cpz::Cpz3Index, host::image::ImageArchives};
+    let root = crate::support::temp_dir::TempDir::new("overlay-alias");
+    let base = delta(1, 1, &[[1, 2, 3, 4]]);
+    let mut file = std::fs::File::create(root.join("images.cpz")).unwrap();
+    Cpz3Index::write(
+        &mut file,
+        &[
+            (b"base.pb3".to_vec(), base.clone()),
+            (b"top.pb3".to_vec(), patch(1, 1, b"base", &[0x80], &[])),
+            (b"other".to_vec(), base.clone()),
+            (b"third".to_vec(), base.clone()),
+        ],
+    )
+    .unwrap();
+    let paths = BTreeMap::from([((0x2011, 0), b"images.cpz".to_vec())]);
+    let mut archives = ImageArchives::new(&root).unwrap();
+    archives.set_decoded_cache_limit(1024);
+    image::load(&mut archives.with_paths(&paths), b"top.pb3").unwrap();
+    archives.set_raw_cache_limit(0);
+    archives.set_raw_cache_limit(2 * base.len());
+    let mut source = archives.with_paths(&paths);
+    image::load(&mut source, b"top.pb3").unwrap(); // Refill base after eviction.
+    source.cache_next_read().unwrap();
+    source.read(b"other").unwrap().unwrap();
+    image::load(&mut source, b"top.pb3").unwrap(); // Promote base ahead of other.
+    source.cache_next_read().unwrap();
+    source.read(b"third").unwrap().unwrap();
+    let empty = BTreeMap::new();
+    let mut source = archives.with_paths(&empty);
+    source.cache_next_read().unwrap();
+    assert_eq!(source.read(b"base.pb3").unwrap(), Some(base));
+}
+
+#[test]
 fn reference_failure_preserves_pending_vm_stack_results_and_previous_image() {
     use cmvs_core::{
         format::ps3::Script, render::scene::SceneHost, vm::machine::Machine, vm::machine::Step,

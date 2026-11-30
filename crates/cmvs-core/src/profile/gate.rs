@@ -76,6 +76,20 @@ impl fmt::Display for GateError {
 
 impl std::error::Error for GateError {}
 
+const MAX_FAST_TABLE: usize = 4096;
+const RECORDED_CONTRACTED: u8 = 1 << 0;
+const RECORDED_PRESUMED: u8 = 1 << 1;
+const RECORDED_ALLOWED: u8 = 1 << 2;
+
+#[derive(Debug, Clone, Copy)]
+struct FastGateEntry {
+    status: CommandStatus,
+    semantics: super::Semantics,
+    /// Bitmask of `RECORDED_*` flags indicating whether `command` has already been
+    /// inserted into `contracted`/`presumed`/`allowed`.
+    recorded_mask: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandGate {
     profile: Arc<EngineProfile>,
@@ -84,6 +98,8 @@ pub struct CommandGate {
     evidence: Vec<String>,
     block_unreviewed: bool,
     block_presumed: bool,
+    is_cvns: bool,
+    fast_table: Box<[FastGateEntry]>,
     allowed: BTreeSet<u16>,
     presumed: BTreeSet<u16>,
     contracted: BTreeSet<u16>,
@@ -109,20 +125,144 @@ impl CommandGate {
         pc: usize,
         command: u16,
     ) -> Result<super::ResolvedCommand, GateError> {
-        let first_unreviewed = self.check(vm, pc, command)?;
+        self.resolve_fast(vm, pc, command).map_err(|e| *e)
+    }
+
+    /// Fast O(1) resolution with boxed cold errors (fits in registers on 64-bit targets).
+    #[inline]
+    pub(crate) fn resolve_fast(
+        &mut self,
+        vm: &Machine,
+        pc: usize,
+        command: u16,
+    ) -> Result<super::ResolvedCommand, Box<GateError>> {
+        if !self.is_cvns
+            && command != 0x1d
+            && let Some(entry) = self.fast_table.get_mut(command as usize)
+        {
+            match entry.status {
+                CommandStatus::Base => {
+                    self.counts.base += 1;
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed: None,
+                    });
+                }
+                CommandStatus::Inherited => {
+                    self.counts.inherited += 1;
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed: None,
+                    });
+                }
+                CommandStatus::Reviewed => {
+                    self.counts.reviewed += 1;
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed: None,
+                    });
+                }
+                CommandStatus::ContractEquivalent => {
+                    self.counts.contract_equivalent += 1;
+                    if entry.recorded_mask & RECORDED_CONTRACTED == 0 {
+                        entry.recorded_mask |= RECORDED_CONTRACTED;
+                        self.contracted.insert(command);
+                    }
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed: None,
+                    });
+                }
+                CommandStatus::Presumed if !self.block_presumed => {
+                    self.counts.presumed += 1;
+                    if entry.recorded_mask & RECORDED_PRESUMED == 0 {
+                        entry.recorded_mask |= RECORDED_PRESUMED;
+                        self.presumed.insert(command);
+                    }
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed: None,
+                    });
+                }
+                CommandStatus::Unreviewed if !self.block_unreviewed => {
+                    self.counts.unreviewed += 1;
+                    let first_unreviewed = if entry.recorded_mask & RECORDED_ALLOWED == 0 {
+                        entry.recorded_mask |= RECORDED_ALLOWED;
+                        self.allowed.insert(command).then_some(command)
+                    } else {
+                        None
+                    };
+                    return Ok(super::ResolvedCommand {
+                        semantics: entry.semantics,
+                        first_unreviewed,
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.resolve_slow(vm, pc, command)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_slow(
+        &mut self,
+        vm: &Machine,
+        pc: usize,
+        command: u16,
+    ) -> Result<super::ResolvedCommand, Box<GateError>> {
+        let first_unreviewed = self.check(vm, pc, command).map_err(Box::new)?;
+        let semantics = self
+            .fast_table
+            .get(command as usize)
+            .map_or_else(|| self.profile.semantics(command), |entry| entry.semantics);
         Ok(super::ResolvedCommand {
-            semantics: self.profile.semantics(command),
+            semantics,
             first_unreviewed,
         })
     }
+
     pub fn new(selection: ProfileSelection<'_>) -> Self {
+        let profile = Arc::new(selection.profile.clone());
+        let is_cvns = profile.family == super::Family::Cvns;
+        let max_variant = profile
+            .variants()
+            .iter()
+            .map(|&(cmd, _)| cmd as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let len = profile
+            .statuses()
+            .len()
+            .max(max_variant)
+            .min(MAX_FAST_TABLE);
+        let mut fast_table = Vec::with_capacity(len);
+        for cmd in 0..len {
+            let status = profile
+                .statuses()
+                .get(cmd)
+                .copied()
+                .unwrap_or(CommandStatus::Absent);
+            fast_table.push(FastGateEntry {
+                status,
+                semantics: super::Semantics::Root,
+                recorded_mask: 0,
+            });
+        }
+        for &(cmd, variant) in profile.variants() {
+            if let Some(entry) = fast_table.get_mut(cmd as usize) {
+                entry.semantics = super::Semantics::Variant(variant);
+            }
+        }
         Self {
-            profile: Arc::new(selection.profile.clone()),
+            profile,
             record: selection.record.cloned(),
             basis: selection.basis,
             evidence: selection.evidence,
             block_unreviewed: false,
             block_presumed: false,
+            is_cvns,
+            fast_table: fast_table.into_boxed_slice(),
             allowed: BTreeSet::new(),
             presumed: BTreeSet::new(),
             contracted: BTreeSet::new(),
@@ -294,12 +434,26 @@ impl CommandGate {
             }
             CommandStatus::ContractEquivalent => {
                 self.counts.contract_equivalent += 1;
-                self.contracted.insert(command);
+                if let Some(entry) = self.fast_table.get_mut(command as usize) {
+                    if entry.recorded_mask & RECORDED_CONTRACTED == 0 {
+                        entry.recorded_mask |= RECORDED_CONTRACTED;
+                        self.contracted.insert(command);
+                    }
+                } else {
+                    self.contracted.insert(command);
+                }
                 Ok(None)
             }
             CommandStatus::Presumed if !self.block_presumed => {
                 self.counts.presumed += 1;
-                self.presumed.insert(command);
+                if let Some(entry) = self.fast_table.get_mut(command as usize) {
+                    if entry.recorded_mask & RECORDED_PRESUMED == 0 {
+                        entry.recorded_mask |= RECORDED_PRESUMED;
+                        self.presumed.insert(command);
+                    }
+                } else {
+                    self.presumed.insert(command);
+                }
                 Ok(None)
             }
             CommandStatus::Presumed => Err(error(GateErrorKind::Presumed)),
@@ -308,7 +462,16 @@ impl CommandGate {
             CommandStatus::Unreviewed if cvns => Err(error(GateErrorKind::Unmapped)),
             CommandStatus::Unreviewed if !self.block_unreviewed => {
                 self.counts.unreviewed += 1;
-                Ok(self.allowed.insert(command).then_some(command))
+                if let Some(entry) = self.fast_table.get_mut(command as usize) {
+                    if entry.recorded_mask & RECORDED_ALLOWED == 0 {
+                        entry.recorded_mask |= RECORDED_ALLOWED;
+                        Ok(self.allowed.insert(command).then_some(command))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(self.allowed.insert(command).then_some(command))
+                }
             }
             CommandStatus::Unreviewed => Err(error(GateErrorKind::Unreviewed)),
         }

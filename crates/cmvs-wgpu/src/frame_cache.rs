@@ -1,7 +1,10 @@
 //! Only the last completed composition is reusable. Shader parameters describe the
-//! actual draws (including mask coverage), and immutable textures already have keys.
+//! actual draws (including mask transition progress), and immutable textures already have keys.
 use super::*;
-use cmvs_core::render::raster::content_hash;
+use cmvs_core::render::{
+    raster::content_hash,
+    scene_render::shader::{COMPACT_FLOATS, shader_draw_compact},
+};
 
 #[derive(PartialEq, Eq)]
 pub(super) enum FrameKey {
@@ -16,17 +19,42 @@ pub(super) enum FrameKey {
     Movie(CacheKey, [u32; 2], ScaleFilter),
 }
 
-pub(super) fn draw_fingerprint(
+pub(super) struct PreparedScene {
+    pub draws: u128,
+    pub cvns_count: usize,
+    pub mask_count: usize,
+}
+
+/// Builds compact shader draws once while simultaneously hashing the frame fingerprint,
+/// avoiding a second `shader_draw` pass when the frame cache misses.
+pub(super) fn prepare_and_fingerprint(
     commands: &[Layer<'_>],
     size: [u32; 2],
+    prepared: &mut Vec<PreparedDraw>,
     bytes: &mut Vec<u8>,
-) -> u128 {
+) -> PreparedScene {
+    prepared.clear();
+    prepared.reserve(commands.len());
     bytes.clear();
+    bytes.reserve(commands.len().saturating_mul(144));
+    let mut cvns_count = 0usize;
+    let mut mask_count = 0usize;
+    let mut param_buf = [0u8; COMPACT_FLOATS * 4];
     for command in commands {
-        let draw = shader_draw(command, size);
+        let draw = shader_draw_compact(command, size);
+        if draw.flags() & shader_flags::CVNS != 0 {
+            cvns_count += 1;
+        }
         bytes.push(draw.blend as u8);
-        for value in draw.used_params() {
-            bytes.extend_from_slice(&value.to_le_bytes());
+        let used = draw.used_params();
+        for (dst, &value) in param_buf.as_chunks_mut::<4>().0.iter_mut().zip(used) {
+            *dst = value.to_le_bytes();
+        }
+        bytes.extend_from_slice(&param_buf[..used.len() * 4]);
+        if let Some(m) = draw.mask {
+            mask_count += 1;
+            bytes.push(u8::from(m.put));
+            bytes.extend_from_slice(&m.progress().to_le_bytes());
         }
         for image in draw.textures {
             match image.map(RgbaImage::cache_key) {
@@ -43,8 +71,28 @@ pub(super) fn draw_fingerprint(
                 }
             }
         }
+        prepared.push(PreparedDraw {
+            params: draw.params,
+            blend: draw.blend,
+            tex_slots: [0; 3],
+            mask_offset: 0,
+        });
     }
-    content_hash(bytes)
+    PreparedScene {
+        draws: content_hash(bytes),
+        cvns_count,
+        mask_count,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn draw_fingerprint(
+    commands: &[Layer<'_>],
+    size: [u32; 2],
+    bytes: &mut Vec<u8>,
+) -> u128 {
+    let mut prepared = Vec::new();
+    prepare_and_fingerprint(commands, size, &mut prepared, bytes).draws
 }
 
 #[cfg(test)]
