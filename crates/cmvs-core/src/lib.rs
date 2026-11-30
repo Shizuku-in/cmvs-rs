@@ -109,3 +109,22 @@ pub(crate) fn find_error_source<'a, T: std::error::Error + 'static>(
 ///
 /// This is an allocation policy, not an on-disk format limit or a process memory budget.
 pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// Internal kernel entry points used by `cmvs-bench`. Not part of the public API.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench_kernels {
+    use crate::{FormatError, render::raster::RgbaImage};
+
+    pub fn filter_color_pixels(src: &[u8], mode: u32, rgb: [u8; 3]) -> Vec<u8> {
+        crate::render::scene::filter_color_pixels(src, mode, rgb)
+    }
+
+    pub fn filter_rows(
+        image: &RgbaImage,
+        triangular: bool,
+        extra: u32,
+    ) -> Result<Vec<u8>, FormatError> {
+        crate::render::scene::filter_rows(image, triangular, extra)
+    }
+}

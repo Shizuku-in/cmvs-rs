@@ -481,6 +481,16 @@ unsafe fn premultiply_rgba_neon(src: &[u8], out: &mut [u8]) -> usize {
     i
 }
 
+/// Internal pixel-upload kernel entry points used by `cmvs-bench --features wgpu`.
+/// Not part of the public API.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench_kernels {
+    pub fn premultiply_rgba<'a>(src: &[u8], dst: &'a mut Vec<u8>) -> &'a [u8] {
+        crate::premultiply_rgba(src, dst)
+    }
+}
+
 struct Cached {
     target: Shared<Texture>,
     bytes: usize,

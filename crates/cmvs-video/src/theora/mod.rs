@@ -1,7 +1,7 @@
 //! Theora 3.2 YUV420 packet decoder, following the Xiph Theora I specification.
 //! Geometry, quantizers, entropy tables and frame storage are allocated at open.
 mod bits;
-mod dsp;
+pub(crate) mod dsp;
 mod geometry;
 mod headers;
 mod packet;

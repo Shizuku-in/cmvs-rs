@@ -91,7 +91,7 @@ pub struct ObjectImage {
 /// divided in wrapping 32-bit arithmetic as the original does. Sums over the strided
 /// samples come from prefix sums along the same stride, so the cost per pixel does not
 /// grow with the radius.
-fn filter_rows(
+pub(crate) fn filter_rows(
     image: &RgbaImage,
     triangular: bool,
     extra: u32,
@@ -287,7 +287,7 @@ impl ObjectImage {
     }
 }
 
-fn filter_color_pixels(src: &[u8], mode: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
+pub(crate) fn filter_color_pixels(src: &[u8], mode: u32, [r, g, b]: [u8; 3]) -> Vec<u8> {
     let mut dst = Vec::with_capacity(src.len());
     let done = match mode {
         2 => {

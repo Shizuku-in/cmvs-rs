@@ -11,6 +11,7 @@ description = "Platform-independent CMVS formats, VM, scene and backend contract
 default = ["std-fs"]
 std-fs = []
 encode = []
+bench = []
 
 [lints.rust]
 unsafe_code = "deny"

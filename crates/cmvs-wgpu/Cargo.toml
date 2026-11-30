@@ -19,6 +19,7 @@ wgpu.workspace = true
 
 [features]
 webgpu = ["wgpu/webgpu"]
+bench = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster.workspace = true

@@ -33,7 +33,7 @@ pub(super) fn intra_dc(dst: &mut [u8], stride: usize, dc: i16) {
 }
 
 #[inline]
-pub(super) fn inter_dc(
+pub(crate) fn inter_dc(
     dst: &mut [u8],
     stride: usize,
     first: &[u8],
@@ -55,7 +55,7 @@ pub(super) fn inter_dc(
 }
 
 #[inline]
-pub(super) fn intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8: i16) {
+pub(crate) fn intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8: i16) {
     let dst = &mut dst[..extent(stride)];
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is baseline; checked destination covers all 8 strided rows.
@@ -75,7 +75,7 @@ pub(super) fn intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8:
 }
 
 #[inline]
-pub(super) fn inter_sparse2(
+pub(crate) fn inter_sparse2(
     dst: &mut [u8],
     stride: usize,
     first: &[u8],
@@ -106,7 +106,7 @@ pub(super) fn inter_sparse2(
 }
 
 #[inline]
-pub(super) fn intra_sparse4(dst: &mut [u8], stride: usize, s: &[i16; 10]) {
+pub(crate) fn intra_sparse4(dst: &mut [u8], stride: usize, s: &[i16; 10]) {
     let dst = &mut dst[..extent(stride)];
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is baseline; checked destination covers all 8 strided rows.
@@ -123,7 +123,7 @@ pub(super) fn intra_sparse4(dst: &mut [u8], stride: usize, s: &[i16; 10]) {
 }
 
 #[inline]
-pub(super) fn inter_sparse4(
+pub(crate) fn inter_sparse4(
     dst: &mut [u8],
     stride: usize,
     first: &[u8],
@@ -149,7 +149,7 @@ pub(super) fn inter_sparse4(
 }
 
 #[inline]
-pub(super) fn intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
+pub(crate) fn intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
     let dst = &mut dst[..extent(stride)];
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is baseline; checked destination covers all 8 strided rows.
@@ -165,7 +165,7 @@ pub(super) fn intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
 }
 
 #[inline]
-pub(super) fn inter_full(
+pub(crate) fn inter_full(
     dst: &mut [u8],
     stride: usize,
     first: &[u8],
@@ -434,7 +434,7 @@ pub(super) fn average(dst: &mut [u8; 8], a: &[u8; 8], b: &[u8; 8]) {
 }
 
 #[inline]
-pub(super) fn filter_h(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
+pub(crate) fn filter_h(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
     let end = start
         .checked_add(
             stride
@@ -456,7 +456,7 @@ pub(super) fn filter_h(pixels: &mut [u8], start: usize, stride: usize, limit: u8
 }
 
 #[inline]
-pub(super) fn filter_v(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
+pub(crate) fn filter_v(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
     let end = start
         .checked_add(
             stride

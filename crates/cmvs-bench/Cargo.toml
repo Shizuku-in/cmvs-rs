@@ -14,7 +14,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+wgpu = ["dep:cmvs-wgpu"]
+
 [dependencies]
-cmvs-core = { workspace = true, default-features = true }
-cmvs-video.workspace = true
+cmvs-core = { workspace = true, default-features = true, features = ["bench"] }
+cmvs-video = { workspace = true, features = ["bench"] }
 cmvs-font = { workspace = true, default-features = true }
+cmvs-wgpu = { workspace = true, features = ["bench"], optional = true }

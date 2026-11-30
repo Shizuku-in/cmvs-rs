@@ -385,6 +385,7 @@ dependencies = [
  "cmvs-core",
  "cmvs-font",
  "cmvs-video",
+ "cmvs-wgpu",
 ]
 
 [[package]]

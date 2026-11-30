@@ -356,3 +356,86 @@ pub fn convert_yuv420_planar(
     }
     RgbaImage::new(width, height, rgba)
 }
+
+/// Internal DSP and YUV kernel entry points used by `cmvs-bench`. Not part of the public API.
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench_kernels {
+    pub fn yuv_convert_row(luma: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8], odd_left: bool) {
+        crate::yuv::convert_row(luma, cb, cr, out, odd_left);
+    }
+
+    pub fn yuv_convert_row_pair(
+        luma0: &[u8],
+        luma1: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        out0: &mut [u8],
+        out1: &mut [u8],
+        odd_left: bool,
+    ) {
+        crate::yuv::convert_row_pair(luma0, luma1, cb, cr, out0, out1, odd_left);
+    }
+
+    pub fn theora_inter_dc(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        dc: i16,
+    ) {
+        crate::theora::dsp::inter_dc(dst, stride, first, second, dc);
+    }
+
+    pub fn theora_intra_sparse2(dst: &mut [u8], stride: usize, c0: i16, c1: i16, c8: i16) {
+        crate::theora::dsp::intra_sparse2(dst, stride, c0, c1, c8);
+    }
+
+    pub fn theora_inter_sparse2(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        c0: i16,
+        c1: i16,
+        c8: i16,
+    ) {
+        crate::theora::dsp::inter_sparse2(dst, stride, first, second, c0, c1, c8);
+    }
+
+    pub fn theora_intra_sparse4(dst: &mut [u8], stride: usize, coeffs: &[i16; 10]) {
+        crate::theora::dsp::intra_sparse4(dst, stride, coeffs);
+    }
+
+    pub fn theora_inter_sparse4(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        coeffs: &[i16; 10],
+    ) {
+        crate::theora::dsp::inter_sparse4(dst, stride, first, second, coeffs);
+    }
+
+    pub fn theora_intra_full(dst: &mut [u8], stride: usize, coeffs: &[i16; 64]) {
+        crate::theora::dsp::intra_full(dst, stride, coeffs);
+    }
+
+    pub fn theora_inter_full(
+        dst: &mut [u8],
+        stride: usize,
+        first: &[u8],
+        second: Option<&[u8]>,
+        coeffs: &[i16; 64],
+    ) {
+        crate::theora::dsp::inter_full(dst, stride, first, second, coeffs);
+    }
+
+    pub fn theora_filter_h(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
+        crate::theora::dsp::filter_h(pixels, start, stride, limit);
+    }
+
+    pub fn theora_filter_v(pixels: &mut [u8], start: usize, stride: usize, limit: u8) {
+        crate::theora::dsp::filter_v(pixels, start, stride, limit);
+    }
+}
