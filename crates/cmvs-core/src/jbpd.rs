@@ -834,29 +834,55 @@ pub(crate) fn decode_masked_patch(
     base: &RgbaImage,
     band_rects: &[[u32; 4]],
 ) -> Result<RgbaImage, FormatError> {
+    let (bands, _) = decode_masked_patch_bands(
+        data,
+        mask,
+        (base.width(), base.height()),
+        Some(base.pixels()),
+        band_rects,
+    )?;
+    RgbaImage::new_patched_opaque(base.clone(), bands)
+}
+
+/// Decodes CMV9 dynamic MCUs directly into compact band buffers. When `base_pixels` is
+/// `Some`, static pixels inside each band rectangle are pre-populated from `base_pixels`;
+/// when `None`, callers copy static MCUs into the bands once base decoding finishes.
+pub(crate) fn decode_masked_patch_bands(
+    data: &[u8],
+    mask: &[u8],
+    base_dims: (u32, u32),
+    base_pixels: Option<&[u8]>,
+    band_rects: &[[u32; 4]],
+) -> Result<(Vec<crate::raster::FramePatchBand>, Vec<u16>), FormatError> {
     let mut parsed = parse_jbpd(
         data,
         Some(MaskedDecode {
             mask,
             static_blocks: false,
-            base_dims: Some((base.width(), base.height())),
+            base_dims: Some(base_dims),
         }),
         false,
     )?;
     let (w, h) = (parsed.w, parsed.h);
     let mcu_rows = h.div_ceil(16);
     let mut row_to_band = vec![u16::MAX; mcu_rows];
-    let base_pixels = base.pixels();
     let mut bands = Vec::with_capacity(band_rects.len());
     for (idx, &[bx, by, bw, bh]) in band_rects.iter().enumerate() {
         let (bx_u, by_u, bw_u, bh_u) = (bx as usize, by as usize, bw as usize, bh as usize);
+        if bx_u.checked_add(bw_u).is_none_or(|x1| x1 > w)
+            || by_u.checked_add(bh_u).is_none_or(|y1| y1 > h)
+        {
+            return Err(FormatError("CMV9 patch band outside frame dimensions"));
+        }
         let row_bytes = bw_u * 4;
         let mut pixels = vec![0u8; row_bytes * bh_u];
-        for y in 0..bh_u {
-            let src_off = ((by_u + y) * w + bx_u) * 4;
-            let dst_off = y * row_bytes;
-            pixels[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&base_pixels[src_off..src_off + row_bytes]);
+        if let Some(base_pixels) = base_pixels {
+            for y in 0..bh_u {
+                let src_off = ((by_u + y) * w + bx_u) * 4;
+                let dst_off = y * row_bytes;
+                pixels[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&base_pixels[src_off..src_off + row_bytes]);
+            }
         }
         let first_row = by_u / 16;
         let end_row = (by_u + bh_u).div_ceil(16).min(mcu_rows);
@@ -901,11 +927,22 @@ pub(crate) fn decode_masked_patch(
                 }
                 parsed.ac.check()?;
                 let band_idx = usize::from(row_to_band[my]);
-                let band = &mut bands[band_idx];
+                let band = bands
+                    .get_mut(band_idx)
+                    .ok_or(FormatError("CMV9 patch band missing for dynamic block"))?;
                 let x0 = tx + bx * 16;
+                let local_x = x0
+                    .checked_sub(band.x as usize)
+                    .ok_or(FormatError("CMV9 dynamic block outside patch band"))?;
+                let local_y = y0
+                    .checked_sub(band.y as usize)
+                    .ok_or(FormatError("CMV9 dynamic block outside patch band"))?;
+                if local_x >= band.width as usize || local_y >= band.height as usize {
+                    return Err(FormatError("CMV9 dynamic block outside patch band"));
+                }
                 render_mcu_into(
                     &samples,
-                    [x0 - band.x as usize, y0 - band.y as usize],
+                    [local_x, local_y],
                     0,
                     [band.width as usize, band.height as usize],
                     false,
@@ -914,7 +951,7 @@ pub(crate) fn decode_masked_patch(
             }
         }
     }
-    RgbaImage::new_patched_opaque(base.clone(), bands)
+    Ok((bands, row_to_band))
 }
 
 #[inline(always)]
@@ -1292,6 +1329,9 @@ fn decode_inner(
     // (avoiding per-frame 2.5–10 MiB alloc + memset across CMV6 video frames), stream each
     // 256px tile row directly into its disjoint RGBA slice, and zero each MCU in parallel on
     // workers right after rendering while it is still hot in L1 cache.
+    #[cfg(target_pointer_width = "32")]
+    const MAX_CACHED_JBPD_MCUS: usize = 2_048;
+    #[cfg(not(target_pointer_width = "32"))]
     const MAX_CACHED_JBPD_MCUS: usize = 8_192;
     std::thread_local! {
         // Android expands thread_local! via the fallback TLS initializer.

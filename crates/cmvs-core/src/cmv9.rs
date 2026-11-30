@@ -336,12 +336,112 @@ impl Cmv9Index {
         };
 
         let tile_rows = h.div_ceil(256);
+        let expected_dims = (self.width, self.height);
+
+        if let Some(layout) = &self.patch_layout {
+            if layout.mask.as_ref() != mask || layout.dimensions != [self.width, self.height] {
+                let base = self.decode_base_with_threads(data, threads)?;
+                let first = self.decode_with_base_threads(data, frame, &base, threads)?;
+                return Ok((base, first));
+            }
+            let mut base_pixels = vec![0u8; w * h * 4];
+            let mut base_band_errors = vec![Ok(()); tile_rows];
+            let mut base_phase1: Result<(), FormatError> = Ok(());
+
+            let frame_result = threads.bounded(1 + tile_rows).scope(|scope| {
+                let base_pixels_ref = base_pixels.as_mut_slice();
+                let base_band_errors_ref = base_band_errors.as_mut_slice();
+                let base_phase1_ref = &mut base_phase1;
+                scope.spawn(move |inner| {
+                    *base_phase1_ref = jbpd::decode_masked_in_scope(
+                        inner,
+                        base_jbpd,
+                        mask,
+                        true,
+                        expected_dims,
+                        base_pixels_ref,
+                        base_band_errors_ref,
+                    );
+                });
+                jbpd::decode_masked_patch_bands(
+                    frame_jbpd,
+                    mask,
+                    expected_dims,
+                    None,
+                    &layout.bands,
+                )
+            });
+
+            base_phase1?;
+            for err in base_band_errors {
+                err?;
+            }
+            let (mut bands, row_to_band) = frame_result?;
+
+            // Fill only static MCUs (mask bit == 1) that lie inside dirty patch bands.
+            let tile_cols = w.div_ceil(256);
+            let mut mcu_index = 0usize;
+            for tile_row in 0..tile_rows {
+                let ty = tile_row * 256;
+                let nr = (h - ty).min(256).div_ceil(16);
+                for tile_col in 0..tile_cols {
+                    let tx = tile_col * 256;
+                    let nc = (w - tx).min(256).div_ceil(16);
+                    for by in 0..nr {
+                        let y0 = ty + by * 16;
+                        let bh = (h - y0).min(16);
+                        let band_idx = usize::from(row_to_band[y0 / 16]);
+                        let Some(band) = bands.get_mut(band_idx) else {
+                            mcu_index += nc;
+                            continue;
+                        };
+                        let bx_lo = band.x as usize;
+                        let bx_hi = bx_lo + band.width as usize;
+                        let band_stride = band.width as usize * 4;
+                        let band_y_off = y0 - band.y as usize;
+                        let mut bx = 0usize;
+                        while bx < nc {
+                            let x0 = tx + bx * 16;
+                            if (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) == 0
+                                || x0 < bx_lo
+                                || x0 >= bx_hi
+                            {
+                                mcu_index += 1;
+                                bx += 1;
+                                continue;
+                            }
+                            let run_start = bx;
+                            while bx < nc
+                                && (mask[mcu_index / 8] & (128 >> (mcu_index % 8))) != 0
+                                && tx + bx * 16 < bx_hi
+                            {
+                                mcu_index += 1;
+                                bx += 1;
+                            }
+                            let rx0 = tx + run_start * 16;
+                            let rx1 = (tx + bx * 16).min(bx_hi);
+                            let row_bytes = (rx1 - rx0) * 4;
+                            for dy in 0..bh {
+                                let src_off = ((y0 + dy) * w + rx0) * 4;
+                                let dst_off = (band_y_off + dy) * band_stride + (rx0 - bx_lo) * 4;
+                                band.pixels[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&base_pixels[src_off..src_off + row_bytes]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let base = RgbaImage::new(self.width, self.height, base_pixels)?;
+            let first = RgbaImage::new_patched_opaque(base.clone(), bands)?;
+            return Ok((base, first));
+        }
+
         let mut base_pixels = vec![0u8; w * h * 4];
         let mut frame_pixels = vec![0u8; w * h * 4];
         let mut base_band_errors = vec![Ok(()); tile_rows];
         let mut frame_band_errors = vec![Ok(()); tile_rows];
         let mut base_phase1: Result<(), FormatError> = Ok(());
-        let expected_dims = (self.width, self.height);
 
         let frame_phase1 = threads.bounded(1 + 2 * tile_rows).scope(|scope| {
             let base_pixels_ref = base_pixels.as_mut_slice();
@@ -419,5 +519,178 @@ impl Cmv9Index {
         // Every MCU is either static (written by base with alpha=255) or dynamic (written by frame with alpha=255).
         let first = RgbaImage::new_opaque(self.width, self.height, frame_pixels)?;
         Ok((base, first))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cmv9Index;
+    use crate::image::DecodeThreads;
+
+    fn put_u32(buf: &mut [u8], at: usize, val: u32) {
+        buf[at..at + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn push_bits(bits: &mut Vec<u8>, n: u8, count: u8) {
+        for i in (0..count).rev() {
+            bits.push((n >> i) & 1);
+        }
+    }
+
+    fn push_dc_value(bits: &mut Vec<u8>, v: i16) {
+        let n = 16 - v.unsigned_abs().leading_zeros() as u8;
+        push_bits(bits, n, 4);
+        if n != 0 {
+            let raw = if v < 0 {
+                (i32::from(v) + (1 << n) - 1) as u16
+            } else {
+                v as u16
+            };
+            for i in (0..n).rev() {
+                bits.push(((raw >> i) & 1) as u8);
+            }
+        }
+    }
+
+    fn pack_bits(bits: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; bits.len().div_ceil(32) * 4];
+        for (i, &v) in bits.iter().enumerate() {
+            out[i / 8] |= v << (i % 8);
+        }
+        out
+    }
+
+    fn synthetic_jbpd(base: bool, width: u32, height: u32, mcu_lumas: &[i16]) -> Vec<u8> {
+        let mut dc_bits = Vec::new();
+        let mut prev = 0i16;
+        for &luma in mcu_lumas {
+            for v in [luma, luma, luma, luma, 0, 0] {
+                push_dc_value(&mut dc_bits, v - prev);
+                prev = v;
+            }
+        }
+        let dc = pack_bits(&dc_bits);
+        let ac = pack_bits(&vec![1u8; mcu_lumas.len() * 24]);
+        let mut b = vec![0u8; if base { 44 } else { 48 }];
+        b[..4].copy_from_slice(b"JBPD");
+        for (at, v) in [
+            (4, 44),
+            (8, 0x58c0_0002),
+            (16, width | (height << 16)),
+            (20, 24),
+            (28, dc.len() as u32),
+            (32, ac.len() as u32),
+            (36, (mcu_lumas.len() * 6) as u32),
+        ] {
+            put_u32(&mut b, at, v);
+        }
+        for _ in 0..32 {
+            b.extend(1u32.to_le_bytes());
+        }
+        b.extend([0; 16]);
+        b.extend([1; 128]);
+        let nr = height.div_ceil(16) as u8;
+        let nc = width.div_ceil(16) as u8;
+        b.extend([1, 1, 1, 0, nr, nc, 0, 0]);
+        b.extend(dc);
+        b.extend(ac);
+        b
+    }
+
+    /// 64x32 CMV9 (4x2 MCUs):
+    /// Row 0: [static, dynamic, static, dynamic] -> 1 band covering x=16..64 with a static hole at x=32..48
+    /// Row 1: [static, static, static, static]   -> completely static row outside bands
+    fn synthetic_cmv9_with_static_hole() -> Vec<u8> {
+        let mask_byte = 0b1010_1111u8;
+        let mut base = vec![0u8; 9];
+        base[4..8].copy_from_slice(&[4, 0, 2, 0]);
+        base[8] = mask_byte;
+        let base_jbpd = synthetic_jbpd(true, 64, 32, &[32, 64, 96, 128, 160, 192]);
+        base.extend(&base_jbpd);
+        let base_len = base.len() as u32;
+        put_u32(&mut base, 0, base_len);
+
+        let frame_jbpd = synthetic_jbpd(false, 64, 32, &[-64, 224]);
+        let header_size = 44 + 2 * 20;
+        let resource_offset = header_size + base.len();
+        let mut out = vec![0u8; header_size];
+        out[..4].copy_from_slice(b"CMV9");
+        for (at, v) in [
+            (4, resource_offset as u32),
+            (16, 1),
+            (20, 15),
+            (24, 1),
+            (28, 64),
+            (32, 32),
+            (36, 24),
+            (40, 0),
+        ] {
+            put_u32(&mut out, at, v);
+        }
+        for (n, v) in [0u32, frame_jbpd.len() as u32, 64 * 32 * 3, 2, 0]
+            .into_iter()
+            .enumerate()
+        {
+            put_u32(&mut out, 44 + n * 4, v);
+        }
+        put_u32(&mut out, 44 + 20, 1);
+        put_u32(&mut out, 44 + 20 + 16, frame_jbpd.len() as u32);
+        out.extend(&base);
+        out.extend(&frame_jbpd);
+        let total = out.len() as u32;
+        put_u32(&mut out, 8, total);
+        out
+    }
+
+    #[test]
+    fn parallel_first_frame_produces_compact_frame_patch_matching_sequential() {
+        let data = synthetic_cmv9_with_static_hole();
+        let index = Cmv9Index::parse(&data).unwrap();
+        let (seq_base, seq_first) = index
+            .decode_base_and_frame_threads(&data, 0, DecodeThreads::default())
+            .unwrap();
+        let (par_base, par_first) = index
+            .decode_base_and_frame_threads(
+                &data,
+                0,
+                DecodeThreads {
+                    extra: 2,
+                    on_start: None,
+                },
+            )
+            .unwrap();
+
+        let patch = par_first
+            .frame_patch()
+            .expect("parallel first frame uses FramePatch");
+        assert_eq!(patch.bands.len(), 1);
+        assert_eq!(
+            (
+                patch.bands[0].x,
+                patch.bands[0].y,
+                patch.bands[0].width,
+                patch.bands[0].height,
+                patch.bands[0].pixels.len(),
+            ),
+            (16, 0, 48, 16, 48 * 16 * 4)
+        );
+        assert_eq!(par_base.pixels(), seq_base.pixels());
+        assert_eq!(par_first.pixels(), seq_first.pixels());
+
+        // Mismatched mask on caller-supplied bytes still returns an explicit error.
+        let mut swapped = data.clone();
+        swapped[index.base_offset + 8] = 0b0101_1111;
+        assert!(
+            index
+                .decode_base_and_frame_threads(
+                    &swapped,
+                    0,
+                    DecodeThreads {
+                        extra: 2,
+                        on_start: None,
+                    },
+                )
+                .is_err()
+        );
     }
 }

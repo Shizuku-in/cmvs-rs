@@ -993,9 +993,9 @@ impl Renderer {
         );
         self.uploaded_bytes += image.pixels().len() as u64;
         // Release unusually large premultiply scratch spikes while keeping normal scene buffers warm.
-        if premultiply && self.upload_scratch.capacity() > (16 << 20) {
+        if premultiply && self.upload_scratch.capacity() > (4 << 20) {
             self.upload_scratch.clear();
-            self.upload_scratch.shrink_to(4 << 20);
+            self.upload_scratch.shrink_to(2 << 20);
         }
     }
     pub fn render(&mut self, frame: &RenderFrame<'_>) -> Result<GpuFrame> {
@@ -1522,8 +1522,8 @@ impl Renderer {
             self.frames.insert(patch.id, patch.frame);
         }
         self.patch_staging_bytes.clear();
-        if self.patch_staging_bytes.capacity() > (16 << 20) {
-            self.patch_staging_bytes.shrink_to(4 << 20);
+        if self.patch_staging_bytes.capacity() > (4 << 20) {
+            self.patch_staging_bytes.shrink_to(2 << 20);
         }
         draws.clear();
         self.draws_scratch = draws;

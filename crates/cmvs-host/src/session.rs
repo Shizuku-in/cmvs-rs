@@ -62,8 +62,8 @@ impl Default for MovieConfig {
         #[cfg(not(target_arch = "wasm32"))]
         {
             Self::Prefetch {
-                budget_bytes: 64 << 20,
-                max_frames: 48,
+                budget_bytes: 24 << 20,
+                max_frames: 16,
                 on_thread_start: || {},
             }
         }
@@ -104,13 +104,29 @@ pub struct SessionConfig {
     pub image_decode_threads: Option<DecodeThreads>,
     /// Optional compressed image archive cache budget in bytes.
     pub raw_image_cache: Option<usize>,
-    /// Optional decoded RGBA image cache budget in bytes.
+    /// Decoded RGBA image cache budget in bytes (`None` selects a resolution-scaled default
+    /// via [`SessionConfig::default_decoded_cache_for_screen`]; `Some(0)` disables caching).
     pub decoded_image_cache: Option<usize>,
     /// How `key.cfg` bindings are loaded.
     pub key_bindings: KeyBindingPolicy,
 }
 
 impl SessionConfig {
+    /// Default decoded-image cache budget scaled to the game's logical canvas area:
+    /// - `<= 800x600`: `64 MiB` (pairs with `16 MiB` scene cache)
+    /// - `<= 1280x720`: `128 MiB` (pairs with `32 MiB` scene cache)
+    /// - `> 1280x720` (e.g. `1080p`): `160 MiB` (pairs with `40 MiB` scene cache)
+    pub const fn default_decoded_cache_for_screen(screen: [u32; 2]) -> usize {
+        let pixels = (screen[0] as u64).saturating_mul(screen[1] as u64);
+        if pixels <= 800 * 600 {
+            64 << 20
+        } else if pixels <= 1280 * 720 {
+            128 << 20
+        } else {
+            160 << 20
+        }
+    }
+
     /// Portable single-threaded defaults suitable for `wasm32` browsers and deterministic tests
     /// (no OS wall clock, no worker threads, synchronous Theora decoder, 64 MiB image cache).
     pub fn single_threaded() -> Self {
@@ -150,7 +166,7 @@ impl Default for SessionConfig {
                 random_seed: Some(cmvs_core::host::random::host_time_seed()),
                 movie: MovieConfig::default(),
                 image_decode_threads: Some(DecodeThreads::host()),
-                decoded_image_cache: Some(256 << 20),
+                decoded_image_cache: None,
                 ..Self::single_threaded()
             }
         }
@@ -295,9 +311,10 @@ impl GameBootstrap {
         if let Some(bytes) = config.raw_image_cache {
             runtime.set_raw_image_cache(bytes);
         }
-        if let Some(bytes) = config.decoded_image_cache {
-            runtime.set_decoded_image_cache(bytes);
-        }
+        let decoded_cache = config.decoded_image_cache.unwrap_or_else(|| {
+            SessionConfig::default_decoded_cache_for_screen(runtime.screen_size())
+        });
+        runtime.set_decoded_image_cache(decoded_cache);
         if config.save_clock {
             runtime.set_save_clock(Box::new(utc_save_time));
         }
@@ -413,5 +430,45 @@ impl HostSession {
         E: From<FormatError>,
     {
         with_gpu_target(&self.runtime, Some(&mut self.font), linear, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MovieConfig, SessionConfig};
+
+    #[test]
+    fn default_decoded_cache_scales_with_logical_resolution() {
+        assert_eq!(
+            SessionConfig::default_decoded_cache_for_screen([640, 480]),
+            64 << 20
+        );
+        assert_eq!(
+            SessionConfig::default_decoded_cache_for_screen([800, 600]),
+            64 << 20
+        );
+        assert_eq!(
+            SessionConfig::default_decoded_cache_for_screen([1280, 720]),
+            128 << 20
+        );
+        assert_eq!(
+            SessionConfig::default_decoded_cache_for_screen([1920, 1080]),
+            160 << 20
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_defaults_use_compact_prefetch_and_adaptive_image_cache() {
+        let config = SessionConfig::default();
+        assert_eq!(config.decoded_image_cache, None);
+        assert!(matches!(
+            config.movie,
+            MovieConfig::Prefetch {
+                budget_bytes,
+                max_frames: 16,
+                ..
+            } if budget_bytes == (24 << 20)
+        ));
     }
 }

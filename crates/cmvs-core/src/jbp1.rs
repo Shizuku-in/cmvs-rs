@@ -978,7 +978,10 @@ pub(crate) fn decode_with(data: &[u8], threads: DecodeThreads) -> Result<Jbp1, F
     // (avoiding ~6.3 MiB alloc + main-thread memset per 1080p image), stream each horizontal
     // MCU-row band directly into its disjoint RGBA slice, and zero each MCU in parallel on
     // workers right after rendering while it is still hot in L1 cache.
-    const MAX_CACHED_JBP1_MCUS: usize = 16_384;
+    #[cfg(target_pointer_width = "32")]
+    const MAX_CACHED_JBP1_MCUS: usize = 2_048;
+    #[cfg(not(target_pointer_width = "32"))]
+    const MAX_CACHED_JBP1_MCUS: usize = 12_288;
     std::thread_local! {
         // Android expands thread_local! via the fallback TLS initializer.
         #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
