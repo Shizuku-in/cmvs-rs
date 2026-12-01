@@ -217,7 +217,7 @@ impl SpriteAtlas {
         if flags & (shader_flags::CVNS | shader_flags::WRAP | shader_flags::MASK) != 0 {
             return false;
         }
-        if image.frame_id().is_some() {
+        if image.frame_id().is_some() || image.is_transient() {
             return false;
         }
         let (w, h) = (image.width(), image.height());
@@ -245,7 +245,7 @@ impl SpriteAtlas {
         uploaded_bytes: &mut u64,
     ) -> Option<(Shared<Texture>, u32, u32)> {
         let key = image.cache_key();
-        let premultiply = sampling.premultiplied && !image.is_opaque();
+        let premultiply = sampling.premultiplied && !image.is_premultiplied_identity();
         let pool = if premultiply {
             &mut self.premul
         } else {

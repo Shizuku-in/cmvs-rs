@@ -8,7 +8,7 @@ use crate::{
     host::image::ImageSource,
     host::input::ActionInput,
     render::fade::SkipGate,
-    render::raster::RgbaImage,
+    render::raster::{CacheKey, RgbaImage, content_hash},
     vm::bytecode::DecodeError,
     vm::dispatch::{Call, Flow},
     vm::evaluate::error,
@@ -83,42 +83,234 @@ fn fit(draw: &mut DrawState, old: &ObjectImage, new: &ObjectImage) {
     }
 }
 
+fn common_identity(old: &RgbaImage, new: &RgbaImage) -> Option<u128> {
+    let old_key = old.existing_cache_key()?;
+    let new_key = new.existing_cache_key()?;
+    let mut buf = [0u8; 58];
+    buf[..8].copy_from_slice(b"common\0\0");
+    let write_key = |dst: &mut [u8], key: CacheKey| match key {
+        CacheKey::Content(digest, w, h) => {
+            dst[0] = 0;
+            dst[1..17].copy_from_slice(&digest.to_le_bytes());
+            dst[17..21].copy_from_slice(&w.to_le_bytes());
+            dst[21..25].copy_from_slice(&h.to_le_bytes());
+        }
+        CacheKey::Frame(id) => {
+            dst[0] = 1;
+            dst[1..9].copy_from_slice(&id.to_le_bytes());
+        }
+    };
+    write_key(&mut buf[8..33], old_key);
+    write_key(&mut buf[33..58], new_key);
+    Some(content_hash(&buf))
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn common_span_avx2(old: &[u8], new: &[u8], out: *mut u8) -> (usize, bool) {
+    use std::arch::x86_64::*;
+    let chunks = old.len() / 32;
+    let full_alpha = _mm256_set1_epi32(0xff);
+    let mut all_opaque = _mm256_set1_epi32(-1);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 32 <= old.len() == new.len()` and `out` has capacity for `old.len()` bytes.
+        unsafe {
+            let va = _mm256_loadu_si256(old.as_ptr().add(i).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(new.as_ptr().add(i).cast::<__m256i>());
+            let alpha = _mm256_srli_epi32::<24>(_mm256_and_si256(va, vb));
+            let mask = _mm256_cmpeq_epi32(alpha, full_alpha);
+            all_opaque = _mm256_and_si256(all_opaque, mask);
+            _mm256_storeu_si256(out.add(i).cast::<__m256i>(), _mm256_and_si256(vb, mask));
+        }
+        i += 32;
+    }
+    (i, _mm256_movemask_epi8(all_opaque) == -1)
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "sse2")]
+unsafe fn common_span_sse2(old: &[u8], new: &[u8], out: *mut u8) -> (usize, bool) {
+    use std::arch::x86_64::*;
+    let chunks = old.len() / 16;
+    let full_alpha = _mm_set1_epi32(0xff);
+    let mut all_opaque = _mm_set1_epi32(-1);
+    let mut i = 0usize;
+    for _ in 0..chunks {
+        // SAFETY: `i + 16 <= old.len() == new.len()` and `out` has capacity for `old.len()` bytes.
+        unsafe {
+            let va = _mm_loadu_si128(old.as_ptr().add(i).cast::<__m128i>());
+            let vb = _mm_loadu_si128(new.as_ptr().add(i).cast::<__m128i>());
+            let alpha = _mm_srli_epi32::<24>(_mm_and_si128(va, vb));
+            let mask = _mm_cmpeq_epi32(alpha, full_alpha);
+            all_opaque = _mm_and_si128(all_opaque, mask);
+            _mm_storeu_si128(out.add(i).cast::<__m128i>(), _mm_and_si128(vb, mask));
+        }
+        i += 16;
+    }
+    (i, _mm_movemask_epi8(all_opaque) == 0xffff)
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn common_span_neon(old: &[u8], new: &[u8], out: *mut u8) -> (usize, bool) {
+    use std::arch::aarch64::*;
+    let full_alpha = vdupq_n_u32(0xff);
+    let mut all_opaque = vdupq_n_u32(u32::MAX);
+    let mut i = 0usize;
+    let len = old.len();
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= old.len() == new.len()` and `out` has capacity for `len` bytes.
+        unsafe {
+            let va0 = vreinterpretq_u32_u8(vld1q_u8(old.as_ptr().add(i)));
+            let vb0 = vreinterpretq_u32_u8(vld1q_u8(new.as_ptr().add(i)));
+            let va1 = vreinterpretq_u32_u8(vld1q_u8(old.as_ptr().add(i + 16)));
+            let vb1 = vreinterpretq_u32_u8(vld1q_u8(new.as_ptr().add(i + 16)));
+            let mask0 = vceqq_u32(vshrq_n_u32::<24>(vandq_u32(va0, vb0)), full_alpha);
+            let mask1 = vceqq_u32(vshrq_n_u32::<24>(vandq_u32(va1, vb1)), full_alpha);
+            all_opaque = vandq_u32(all_opaque, vandq_u32(mask0, mask1));
+            vst1q_u8(out.add(i), vreinterpretq_u8_u32(vandq_u32(vb0, mask0)));
+            vst1q_u8(out.add(i + 16), vreinterpretq_u8_u32(vandq_u32(vb1, mask1)));
+        }
+        i += 32;
+    }
+    if i + 16 <= len {
+        // SAFETY: `i + 16 <= old.len() == new.len()` and `out` has capacity for `len` bytes.
+        unsafe {
+            let va = vreinterpretq_u32_u8(vld1q_u8(old.as_ptr().add(i)));
+            let vb = vreinterpretq_u32_u8(vld1q_u8(new.as_ptr().add(i)));
+            let mask = vceqq_u32(vshrq_n_u32::<24>(vandq_u32(va, vb)), full_alpha);
+            all_opaque = vandq_u32(all_opaque, mask);
+            vst1q_u8(out.add(i), vreinterpretq_u8_u32(vandq_u32(vb, mask)));
+        }
+        i += 16;
+    }
+    (i, vminvq_u32(all_opaque) == u32::MAX)
+}
+
+fn append_common_span(old: &[u8], new: &[u8], dst: &mut Vec<u8>) -> bool {
+    debug_assert_eq!(old.len(), new.len());
+    debug_assert!(dst.capacity() - dst.len() >= old.len());
+    let mut all_opaque = true;
+    let done = {
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        {
+            if old.len() >= 16 {
+                let start = dst.len();
+                // SAFETY: caller reserved at least `old.len()` spare bytes; AVX2/SSE2 write
+                // `done` initialized bytes before `set_len`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let ptr = dst.as_mut_ptr().add(start);
+                    let mut done = 0usize;
+                    if is_x86_feature_detected!("avx2") && old.len() >= 32 {
+                        let (n, opaque) = common_span_avx2(old, new, ptr);
+                        done = n;
+                        all_opaque &= opaque;
+                    }
+                    if old.len() - done >= 16 {
+                        let (n, opaque) =
+                            common_span_sse2(&old[done..], &new[done..], ptr.add(done));
+                        done += n;
+                        all_opaque &= opaque;
+                    }
+                    dst.set_len(start + done);
+                    done
+                }
+            } else {
+                0
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            if old.len() >= 16 {
+                let start = dst.len();
+                // SAFETY: NEON is baseline on AArch64; caller reserved at least `old.len()` spare bytes.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let (done, opaque) = common_span_neon(old, new, dst.as_mut_ptr().add(start));
+                    all_opaque &= opaque;
+                    dst.set_len(start + done);
+                    done
+                }
+            } else {
+                0
+            }
+        }
+        #[cfg(not(all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            0
+        }
+    };
+    for (a, b) in old[done..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(new[done..].as_chunks::<4>().0)
+    {
+        if a[3] == 255 && b[3] == 255 {
+            dst.extend_from_slice(b);
+        } else {
+            all_opaque = false;
+            dst.extend_from_slice(&[0, 0, 0, 0]);
+        }
+    }
+    all_opaque
+}
+
+pub(crate) fn common_image_pixels(old: &RgbaImage, new: &RgbaImage) -> (u32, u32, Vec<u8>, bool) {
+    let width = old.width().min(new.width());
+    let height = old.height().min(new.height());
+    let total_bytes = (u64::from(width) * u64::from(height) * 4) as usize;
+    let mut pixels = Vec::with_capacity(total_bytes);
+    let old_pixels = old.pixels();
+    let new_pixels = new.pixels();
+    let all_opaque = if old.width() == new.width() {
+        append_common_span(
+            &old_pixels[..total_bytes],
+            &new_pixels[..total_bytes],
+            &mut pixels,
+        )
+    } else {
+        let old_x = ((old.width() - width) >> 1) as usize;
+        let new_x = ((new.width() - width) >> 1) as usize;
+        let (row, old_width, new_width) = (
+            width as usize * 4,
+            old.width() as usize,
+            new.width() as usize,
+        );
+        let mut opaque = true;
+        for y in 0..height as usize {
+            let old_row = &old_pixels[(y * old_width + old_x) * 4..][..row];
+            let new_row = &new_pixels[(y * new_width + new_x) * 4..][..row];
+            opaque &= append_common_span(old_row, new_row, &mut pixels);
+        }
+        opaque
+    };
+    (width, height, pixels, all_opaque)
+}
+
 /// 0x140032d70: common area has min dimensions, centered horizontally, top-aligned.
 /// Keep the NEW pixel only where both images are fully opaque; other RGB is irrelevant.
 fn common_image(
     old: &ObjectImage,
     new: &ObjectImage,
 ) -> Result<ObjectImage, Box<dyn Error + Send + Sync>> {
-    let width = old.pixels.width().min(new.pixels.width());
-    let height = old.pixels.height().min(new.pixels.height());
-    let mut pixels = vec![0; (u64::from(width) * u64::from(height) * 4) as usize];
-    let old_x = ((old.pixels.width() - width) >> 1) as usize;
-    let new_x = ((new.pixels.width() - width) >> 1) as usize;
-    let (row, old_width, new_width) = (
-        width as usize * 4,
-        old.pixels.width() as usize,
-        new.pixels.width() as usize,
-    );
-    for y in 0..height as usize {
-        let old_row = &old.pixels.pixels()[(y * old_width + old_x) * 4..][..row];
-        let new_row = &new.pixels.pixels()[(y * new_width + new_x) * 4..][..row];
-        let out = &mut pixels[y * row..][..row];
-        for ((target, a), b) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(old_row.as_chunks::<4>().0)
-            .zip(new_row.as_chunks::<4>().0)
-        {
-            if a[3] == 255 && b[3] == 255 {
-                *target = *b;
-            }
-        }
+    let (width, height, pixels, all_opaque) = common_image_pixels(&old.pixels, &new.pixels);
+    let pixels = RgbaImage::new_common(width, height, pixels, all_opaque)?;
+    if let Some(identity) = common_identity(&old.pixels, &new.pixels) {
+        pixels.identify_content(identity);
     }
     Ok(ObjectImage {
         filter: None,
         name: Vec::new(),
-        pixels: RgbaImage::new(width, height, pixels)?,
+        pixels,
         alpha: true,
         surface: false,
     })
@@ -460,8 +652,96 @@ mod tests {
         let common = common_image(&old, &new).unwrap();
         assert_eq!((common.pixels.width(), common.pixels.height()), (2, 1));
         assert_eq!(common.pixels.pixels(), &[20, 21, 22, 255, 0, 0, 0, 0]);
+        assert!(!common.pixels.is_opaque());
+        assert!(common.pixels.is_premultiplied_identity());
+        assert!(common.pixels.is_transient());
         let reverse = common_image(&new, &old).unwrap();
         assert_eq!(reverse.pixels.pixels(), &[1, 2, 3, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn common_image_simd_matches_scalar_across_widths_and_sets_fast_identity() {
+        // Use coprime alpha cycles (`old`: len 3, `new`: len 5) that both include 255 frequently
+        // so every SIMD vector mixes retained opaque lanes (255, 255) with rejected neighbors.
+        let old_alphas = [255u8, 254, 0];
+        let new_alphas = [255u8, 255, 128, 254, 1];
+        for width in [1u32, 3, 4, 7, 8, 9, 15, 16, 17, 33, 65] {
+            for height in [1u32, 3] {
+                let make = |seed: u8, w: u32, alphas: &[u8], force_opaque: bool| {
+                    let mut px = Vec::with_capacity((w * height * 4) as usize);
+                    for y in 0..height as usize {
+                        for x in 0..w as usize {
+                            let i = y * w as usize + x;
+                            let a = if force_opaque {
+                                255
+                            } else {
+                                alphas[(x + y) % alphas.len()]
+                            };
+                            px.extend_from_slice(&[
+                                (i as u8).wrapping_mul(13).wrapping_add(seed),
+                                (i as u8).wrapping_mul(29).wrapping_add(seed),
+                                (i as u8).wrapping_mul(43).wrapping_add(seed),
+                                a,
+                            ]);
+                        }
+                    }
+                    image(w, height, px)
+                };
+                for (extra_w, force_opaque) in [(0, false), (0, true), (6, false)] {
+                    let old = make(3, width + extra_w, &old_alphas, force_opaque);
+                    let new = make(11, width, &new_alphas, force_opaque);
+                    let common = common_image(&old, &new).unwrap();
+                    let old_x = ((old.pixels.width() - width) >> 1) as usize;
+                    let mut expected = vec![0u8; (width * height * 4) as usize];
+                    let mut expected_opaque = true;
+                    let mut retained = 0usize;
+                    let mut cleared = 0usize;
+                    for y in 0..height as usize {
+                        for x in 0..width as usize {
+                            let ao = (y * old.pixels.width() as usize + old_x + x) * 4;
+                            let bo = (y * width as usize + x) * 4;
+                            let a = &old.pixels.pixels()[ao..ao + 4];
+                            let b = &new.pixels.pixels()[bo..bo + 4];
+                            if a[3] == 255 && b[3] == 255 {
+                                expected[bo..bo + 4].copy_from_slice(b);
+                                retained += 1;
+                            } else {
+                                expected_opaque = false;
+                                cleared += 1;
+                            }
+                        }
+                    }
+                    if !force_opaque && width >= 16 {
+                        assert!(
+                            retained > 0 && cleared > 0,
+                            "width={width} extra_w={extra_w}: expected mixed retained ({retained}) and cleared ({cleared}) SIMD lanes"
+                        );
+                    }
+                    assert_eq!(common.pixels.pixels(), expected.as_slice());
+                    assert_eq!(common.pixels.is_opaque(), expected_opaque);
+                    assert!(common.pixels.is_premultiplied_identity());
+                    assert!(common.pixels.is_transient());
+                    // Unidentified inputs (e.g. CPU-only host with decoded cache disabled) must
+                    // NOT be eagerly hashed; `common`'s digest remains lazy until requested.
+                    assert!(old.pixels.existing_cache_key().is_none());
+                    assert!(new.pixels.existing_cache_key().is_none());
+                    assert!(common.pixels.existing_cache_key().is_none());
+
+                    // When both sources already carry identities (normal decoded-cache path),
+                    // `common` derives a deterministic fast identity without hashing its pixels.
+                    old.pixels.identify_content(u128::from(width) * 101 + 1);
+                    new.pixels.identify_content(u128::from(width) * 101 + 2);
+                    let identified = common_image(&old, &new).unwrap();
+                    let again = common_image(&old, &new).unwrap();
+                    assert!(identified.pixels.existing_cache_key().is_some());
+                    assert_eq!(identified.pixels.cache_key(), again.pixels.cache_key());
+                    assert_ne!(
+                        identified.pixels.content_digest(),
+                        content_hash(identified.pixels.pixels())
+                    );
+                }
+            }
+        }
     }
 
     #[test]

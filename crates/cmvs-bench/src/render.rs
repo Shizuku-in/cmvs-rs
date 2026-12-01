@@ -8,7 +8,7 @@ use crate::{
     measure,
 };
 use cmvs_core::{
-    bench_kernels::{filter_color_pixels, filter_rows},
+    bench_kernels::{common_image_pixels, filter_color_pixels, filter_rows},
     host::input::ActionInput,
     profile::Semantics,
     render::{
@@ -101,8 +101,8 @@ pub fn run(
         }
     }
 
-    // 2. Scene object color filter (modes 2 & 17) and horizontal triangular blur (mode 256)
-    if matches("scene_filter_color") || matches("scene_filter_blur") {
+    // 2. Scene object color filter (modes 2 & 17), common_image overlap, and horizontal blur
+    if matches("scene_filter_color") || matches("scene_filter_blur") || matches("common_image") {
         let (w, h) = if mode == BenchMode::Smoke {
             (64u32, 64u32)
         } else {
@@ -110,6 +110,24 @@ pub fn run(
         };
         let img = synthetic_rgba_sprite(w, h);
         let frame_bytes = u64::from(w) * u64::from(h) * 4;
+
+        if matches("common_image") {
+            let (pw, ph) = if mode == BenchMode::Smoke {
+                (64u32, 64u32)
+            } else {
+                (784u32, 1536u32)
+            };
+            let old_img = synthetic_rgba_sprite(pw, ph);
+            let new_img = synthetic_rgba_sprite(pw, ph);
+            let bytes = u64::from(pw) * u64::from(ph) * 4;
+            let (cw, ch, out, _) = common_image_pixels(&old_img, &new_img);
+            assert_eq!((cw, ch, out.len() as u64), (pw, ph, bytes));
+            let iters = if mode == BenchMode::Smoke { 4 } else { 300 };
+            results.push(measure("common_image", iters, Some((bytes, "B")), || {
+                let out = common_image_pixels(black_box(&old_img), black_box(&new_img));
+                black_box(out);
+            }));
+        }
 
         if matches("scene_filter_color") {
             let src = img.pixels();

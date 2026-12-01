@@ -24,6 +24,7 @@ enum FastForwardKey: UInt32 {
     @ObservationIgnored private var scaledCpuCanvas = false
     private var clock: CADisplayLink?
     @ObservationIgnored private var tickInFlight = false
+    @ObservationIgnored private var pendingTickTime: CFTimeInterval?
     private var previous: CFTimeInterval?
     private var frames = 0
     @ObservationIgnored private var measuringPerformance = false
@@ -212,6 +213,7 @@ enum FastForwardKey: UInt32 {
 
     private func syncActivity() {
         let paused = self.paused
+        pendingTickTime = nil
         previous = nil
         sampleStart = nil
         framesPerSecond = nil
@@ -278,8 +280,15 @@ enum FastForwardKey: UInt32 {
         }
     #endif
     @objc func step(_ link: CADisplayLink) {
-        guard ready, !closed, !paused, !tickInFlight else { return }
-        let time = link.timestamp
+        tick(at: link.timestamp)
+    }
+    private func tick(at time: CFTimeInterval) {
+        guard ready, !closed, !paused else { return }
+        if tickInFlight {
+            // Keep the latest refresh so a small overrun needn't cost another full interval.
+            pendingTickTime = time
+            return
+        }
         let start = previous ?? time - 0.016
         previous = start
         let delta = UInt32(min(250, max(0, (time - start) * 1000)))
@@ -305,6 +314,10 @@ enum FastForwardKey: UInt32 {
                                            status: .init(rawValue: status) ?? .failed, input: input))
                 }
                 do { try self.complete(result.get(), at: time) } catch { self.fail(error) }
+                if let pending = self.pendingTickTime {
+                    self.pendingTickTime = nil
+                    self.tick(at: pending)
+                }
             }
         }
     }

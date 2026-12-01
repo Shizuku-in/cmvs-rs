@@ -28,9 +28,17 @@ const CACHE_LIMIT: usize = 128 * 1024 * 1024;
 /// static images. Each player shows one frame (three scene slots and the full-screen
 /// player), which leaves room for images that stopped players retain.
 const FRAME_TEXTURES: usize = 8;
+/// Short-lived transition overlap textures (`0x22c4` common area) live in a dedicated
+/// recycled pool bounded by both entry count and bytes so rapid portrait changes never evict
+/// persistent static assets or retain unbounded VRAM.
+const TRANSIENT_TEXTURES: usize = 8;
+const TRANSIENT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
 /// Internal wgpu-only shader flag (above `cmvs_core::render::scene_render::shader::flags`):
 /// filter RGB as opaque without alpha premultiplication for `ShaderBlend::Replace`.
 const FLAG_OPAQUE_FILTER: u32 = 128;
+/// Internal wgpu-only shader flag: source texture is known fully opaque (`alpha == 255`),
+/// allowing translucent AA/bicubic pipelines to skip transparent-margin early-out probes.
+const FLAG_SOURCE_OPAQUE: u32 = 256;
 
 /// An immutable submitted frame. Readback is performed only on demand and always
 /// returns the logical canvas dimensions (downsampling high-resolution renders).
@@ -658,14 +666,21 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     bindings: bindings::DrawBindings,
     scaling: Option<present::Scaling>,
-    pipelines: [wgpu::RenderPipeline; 3],
+    /// Specialized scene render pipelines sharing `layout` and vertex layout:
+    /// - `0..3`: exact/full fallback (`scene.wgsl::fs`) for Replace, Alpha, Additive
+    /// - `3..6`: unmasked non-wrapped high-res bicubic (`scene_fast.wgsl::fs_bicubic_*`)
+    /// - `6..9`: unmasked non-wrapped AA (`scene_fast.wgsl::fs_aa_*`)
+    pipelines: [wgpu::RenderPipeline; 9],
     cache: FastHashMap<(CacheKey, Sampling), Cached>,
     mipmaps: Option<Mipmaps>,
     readback: Option<Arc<Readback>>,
     cache_bytes: usize,
     frames: FastHashMap<(u64, bool), Cached>,
+    transient: FastHashMap<(CacheKey, Sampling), Cached>,
+    transient_bytes: usize,
     canvases: TexturePool,
     movie_textures: TexturePool,
+    transient_textures: TexturePool,
     white: Shared<Texture>,
     clock: u64,
     frame_start: u64,
@@ -702,6 +717,13 @@ impl Renderer {
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<(Self, wgpu::Adapter)> {
+        Self::new_async_with_options(instance, surface, true).await
+    }
+    async fn new_async_with_options(
+        instance: &wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        allow_f16: bool,
+    ) -> Result<(Self, wgpu::Adapter)> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 compatible_surface: surface,
@@ -714,9 +736,16 @@ impl Renderer {
         required_limits.max_inter_stage_shader_variables = required_limits
             .max_inter_stage_shader_variables
             .min(adapter.limits().max_inter_stage_shader_variables);
+        let use_f16 = allow_f16 && adapter.features().contains(wgpu::Features::SHADER_F16);
+        let required_features = if use_f16 {
+            wgpu::Features::SHADER_F16
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("CMVS GPU"),
+                required_features,
                 required_limits,
                 ..Default::default()
             })
@@ -779,59 +808,81 @@ impl Renderer {
             label: Some("CMVS scene"),
             source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
         });
+        let fast_prefix = if use_f16 {
+            "enable f16;\nalias F = f16;\n"
+        } else {
+            "alias F = f32;\n"
+        };
+        let fast_source = format!("{fast_prefix}{}", include_str!("scene_fast.wgsl"));
+        let fast_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("CMVS scene fast"),
+            source: wgpu::ShaderSource::Wgsl(fast_source.into()),
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipelines = std::array::from_fn(|mode| {
-            let blend = match mode {
-                0 => None,
-                1 => Some(wgpu::BlendState::ALPHA_BLENDING),
-                _ => Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
+        let make_pipeline =
+            |label: &str, module: &wgpu::ShaderModule, entry: &str, blend_mode: usize| {
+                let blend = match blend_mode {
+                    0 => None,
+                    1 => Some(wgpu::BlendState::ALPHA_BLENDING),
+                    _ => Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent::REPLACE,
+                    }),
+                };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: bindings::INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &bindings::INSTANCE_ATTRIBUTES,
+                        })],
                     },
-                    alpha: wgpu::BlendComponent::REPLACE,
-                }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            blend,
+                            write_mask: wgpu::ColorWrites::RED
+                                | wgpu::ColorWrites::GREEN
+                                | wgpu::ColorWrites::BLUE,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
             };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("CMVS blend"),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: bindings::INSTANCE_BYTES,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &bindings::INSTANCE_ATTRIBUTES,
-                    })],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend,
-                        write_mask: wgpu::ColorWrites::RED
-                            | wgpu::ColorWrites::GREEN
-                            | wgpu::ColorWrites::BLUE,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        });
+        let pipelines = [
+            make_pipeline("CMVS replace", &shader, "fs", 0),
+            make_pipeline("CMVS alpha", &shader, "fs", 1),
+            make_pipeline("CMVS additive", &shader, "fs", 2),
+            make_pipeline("CMVS bicubic opaque", &fast_shader, "fs_bicubic_opaque", 0),
+            make_pipeline("CMVS bicubic alpha", &fast_shader, "fs_bicubic_alpha", 1),
+            make_pipeline("CMVS bicubic additive", &fast_shader, "fs_bicubic_alpha", 2),
+            make_pipeline("CMVS AA opaque", &fast_shader, "fs_aa_opaque", 0),
+            make_pipeline("CMVS AA alpha", &fast_shader, "fs_aa_alpha", 1),
+            make_pipeline("CMVS AA additive", &fast_shader, "fs_aa_alpha", 2),
+        ];
         let white = Texture::new(
             &device,
             [1, 1],
@@ -860,6 +911,8 @@ impl Renderer {
             readback: None,
             cache_bytes: 0,
             frames: FastHashMap::default(),
+            transient: FastHashMap::default(),
+            transient_bytes: 0,
             canvases: TexturePool::new(
                 4,
                 128 << 20,
@@ -870,6 +923,13 @@ impl Renderer {
             movie_textures: TexturePool::new(
                 FRAME_TEXTURES,
                 128 << 20,
+                wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+            ),
+            transient_textures: TexturePool::new(
+                TRANSIENT_TEXTURES,
+                TRANSIENT_BYTES_LIMIT as u64,
                 wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC,
@@ -955,6 +1015,9 @@ impl Renderer {
             return self.frame_texture((id, sampling.premultiplied), image, staging_limit);
         }
         let key = (key, sampling);
+        if image.is_transient() {
+            return Ok(self.transient_texture(key, image, staging_limit.is_some()));
+        }
         self.clock += 1;
         if let Some(cached) = self.cache.get_mut(&key) {
             cached.used = self.clock;
@@ -986,6 +1049,61 @@ impl Renderer {
             self.cache_bytes += bytes;
         }
         Ok(texture)
+    }
+    fn transient_texture(
+        &mut self,
+        key: (CacheKey, Sampling),
+        image: &RgbaImage,
+        defer_mipmaps: bool,
+    ) -> Shared<Texture> {
+        self.clock += 1;
+        if let Some(cached) = self.transient.get_mut(&key) {
+            cached.used = self.clock;
+            return Shared::clone(&cached.target);
+        }
+        let [w, h] = [image.width(), image.height()];
+        let sampling = key.1;
+        let bytes = sampling.texture_bytes(w, h);
+        while self.transient.len() >= TRANSIENT_TEXTURES
+            || self.transient_bytes + bytes > TRANSIENT_BYTES_LIMIT
+        {
+            let Some(oldest) = self
+                .transient
+                .iter()
+                .filter(|(_, c)| c.used <= self.frame_start)
+                .min_by_key(|(_, c)| c.used)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            self.transient_bytes -= self
+                .transient
+                .remove(&oldest)
+                .expect("transient entry")
+                .bytes;
+        }
+        let texture = if sampling.levels([w, h]) == 1 {
+            let texture = self.transient_textures.acquire(&self.device, [w, h]);
+            self.write_image(&texture, image, sampling.premultiplied);
+            texture
+        } else {
+            self.upload(image, sampling, defer_mipmaps)
+        };
+        if bytes <= TRANSIENT_BYTES_LIMIT
+            && self.transient_bytes + bytes <= TRANSIENT_BYTES_LIMIT
+            && self.transient.len() < TRANSIENT_TEXTURES
+        {
+            self.transient.insert(
+                key,
+                Cached {
+                    target: Shared::clone(&texture),
+                    bytes,
+                    used: self.clock,
+                },
+            );
+            self.transient_bytes += bytes;
+        }
+        texture
     }
     fn frame_texture(
         &mut self,
@@ -1129,7 +1247,7 @@ impl Renderer {
     }
     fn write_image(&mut self, target: &Texture, image: &RgbaImage, premultiplied: bool) {
         let [w, h] = [image.width(), image.height()];
-        let premultiply = premultiplied && !image.is_opaque();
+        let premultiply = premultiplied && !image.is_premultiplied_identity();
         let pixels = if premultiply {
             let bytes = premultiply_rgba(image.pixels(), &mut self.upload_scratch);
             self.upload_scratch_retention.record(bytes.len());
@@ -1177,18 +1295,119 @@ impl Renderer {
             draws: summary.draws,
         };
         let result = self.reuse_or_render(key, |renderer| {
-            renderer.compose_prepared(
-                size,
-                clear,
-                frame.commands(),
-                &mut prepared,
-                summary.cvns_count,
-                summary.mask_count,
-            )
+            renderer
+                .compose_prepared(
+                    size,
+                    clear,
+                    frame.commands(),
+                    &mut prepared,
+                    summary.cvns_count,
+                    summary.mask_count,
+                    None,
+                )
+                .map(|(frame, _)| frame)
         });
         prepared.clear();
         self.prepared_scratch = prepared;
         result
+    }
+
+    /// Renders `frame` and presents it to `presenter` in a single GPU command submission when
+    /// the scene changes, avoiding inter-encoder bubbles between offscreen composition and
+    /// presentation scaling. Unchanged frames reuse the cached composition and skip surface
+    /// acquisition unless `presenter` was invalidated or resized.
+    pub fn render_and_present(
+        &mut self,
+        presenter: &mut Presenter,
+        frame: &RenderFrame<'_>,
+        size: [u32; 2],
+        aspect_mode: u32,
+        filter: impl Into<ScaleFilter>,
+        preview: bool,
+    ) -> Result<(GpuFrame, bool)> {
+        self.check()?;
+        let filter = filter.into();
+        if let Some(image) = frame.precomposited() {
+            self.last_composition = None;
+            let gpu_frame = self.render_precomposited(image)?;
+            let presented = presenter.present_if_changed(
+                self,
+                &gpu_frame,
+                size,
+                aspect_mode,
+                filter,
+                preview,
+            )?;
+            return Ok((gpu_frame, presented));
+        }
+        if frame.cvns_source_exceeds(self.device.limits().max_texture_dimension_2d) {
+            self.last_composition = None;
+            let gpu_frame = self.render_precomposited(&frame.render_cpu()?)?;
+            let presented = presenter.present_if_changed(
+                self,
+                &gpu_frame,
+                size,
+                aspect_mode,
+                filter,
+                preview,
+            )?;
+            return Ok((gpu_frame, presented));
+        }
+        let logical = frame.dimensions();
+        let clear = frame.clear_color();
+        let mut prepared = std::mem::take(&mut self.prepared_scratch);
+        let summary = frame_cache::prepare_and_fingerprint(
+            frame.commands(),
+            logical,
+            &mut prepared,
+            &mut self.draw_bytes,
+        );
+        let key = FrameKey::Scene {
+            size: logical,
+            clear,
+            render_size: self.resolved_render_size(logical),
+            aa: self.anti_aliasing,
+            scale: self.render_scale,
+            draws: summary.draws,
+        };
+        if let Some((previous, cached)) = &self.last_composition
+            && previous == &key
+        {
+            let gpu_frame = cached.clone();
+            self.finish_scratch_frame();
+            prepared.clear();
+            self.prepared_scratch = prepared;
+            let presented = presenter.present_if_changed(
+                self,
+                &gpu_frame,
+                size,
+                aspect_mode,
+                filter,
+                preview,
+            )?;
+            return Ok((gpu_frame, presented));
+        }
+        self.last_composition = None;
+        let settings = present::Output {
+            size,
+            aspect_mode,
+            filter,
+            preview,
+        };
+        let result = self.compose_prepared(
+            logical,
+            clear,
+            frame.commands(),
+            &mut prepared,
+            summary.cvns_count,
+            summary.mask_count,
+            Some((presenter, settings)),
+        );
+        prepared.clear();
+        self.prepared_scratch = prepared;
+        let (gpu_frame, presented) = result?;
+        self.last_composition = Some((key, gpu_frame.clone()));
+        Ok((gpu_frame, presented))
     }
 
     fn reuse_or_render(
@@ -1299,13 +1518,23 @@ impl Renderer {
                 mask_offset: 0,
             });
         }
-        let result =
-            self.compose_prepared(size, clear, commands, &mut prepared, cvns_count, mask_count);
+        let result = self
+            .compose_prepared(
+                size,
+                clear,
+                commands,
+                &mut prepared,
+                cvns_count,
+                mask_count,
+                None,
+            )
+            .map(|(frame, _)| frame);
         prepared.clear();
         self.prepared_scratch = prepared;
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compose_prepared(
         &mut self,
         size: [u32; 2],
@@ -1314,7 +1543,8 @@ impl Renderer {
         prepared: &mut [PreparedDraw],
         cvns_count: usize,
         mask_count: usize,
-    ) -> Result<GpuFrame> {
+        mut present: Option<(&mut Presenter, present::Output)>,
+    ) -> Result<(GpuFrame, bool)> {
         self.check()?;
         if size.contains(&0)
             || size
@@ -1379,6 +1609,14 @@ impl Renderer {
                 }
             }
             let (textures, mask) = layer_resources(command);
+            if flags & shader_flags::CVNS == 0
+                && draw.blend != ShaderBlend::Replace
+                && draw.params[3] > 1.5
+                && textures[0].is_some_and(RgbaImage::is_opaque)
+            {
+                flags |= FLAG_SOURCE_OPAQUE;
+                draw.params[19] = flags as f32;
+            }
             if let Some(m) = mask {
                 draw.mask_offset = self.bindings.write_mask(mask_index, m);
                 mask_index += 1;
@@ -1450,6 +1688,7 @@ impl Renderer {
                 }
                 let hit = match cache_key {
                     CacheKey::Frame(id) => self.frames.get_mut(&(id, mode.premultiplied)),
+                    other if image.is_transient() => self.transient.get_mut(&(other, mode)),
                     other => self.cache.get_mut(&(other, mode)),
                 };
                 if let Some(cached) = hit {
@@ -1526,12 +1765,29 @@ impl Renderer {
             shared_params[21] = render_size[1] as f32;
             self.bindings.write(0, &shared_params);
         }
+        const SPECIAL_FLAGS: u32 = shader_flags::SOLID
+            | shader_flags::MASK
+            | shader_flags::SCREEN
+            | shader_flags::WRAP
+            | shader_flags::CVNS;
         let mut next_cvns_slot = 1usize;
         for (index, draw) in prepared.iter().enumerate() {
-            let mode = match draw.blend {
+            let blend_idx = match draw.blend {
                 ShaderBlend::Replace => 0,
                 ShaderBlend::Alpha => 1,
                 ShaderBlend::Additive => 2,
+            };
+            let flags = draw.flags();
+            let mode = if flags & SPECIAL_FLAGS == 0 {
+                if draw.params[3] > 2.5 {
+                    3 + blend_idx
+                } else if draw.params[3] > 1.5 {
+                    6 + blend_idx
+                } else {
+                    blend_idx
+                }
+            } else {
+                blend_idx
             };
             self.bindings.write_instance(index, &draw.params);
             let param_offset = if draw.flags() & shader_flags::CVNS != 0 {
@@ -1678,6 +1934,35 @@ impl Renderer {
             }
         }
         self.bindings.upload(&self.queue);
+        let readback = if high_res {
+            let device = &self.device;
+            Some(Arc::clone(
+                self.readback
+                    .get_or_insert_with(|| Arc::new(Readback::new(device))),
+            ))
+        } else {
+            None
+        };
+        let gpu_frame = GpuFrame {
+            target,
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            size: render_size,
+            logical_size: size,
+            readback,
+        };
+        let (acquired, present_err) = if let Some((presenter, settings)) = present.as_mut() {
+            match presenter.acquire_surface(self, size, *settings) {
+                Ok(Some(acquired)) => {
+                    presenter.encode_acquired(self, &mut encoder, &gpu_frame, &acquired);
+                    (Some(acquired), None)
+                }
+                Ok(None) => (None, None),
+                Err(err) => (None, Some(err)),
+            }
+        } else {
+            (None, None)
+        };
         self.queue.submit([encoder.finish()]);
         for patch in self.pending_patches.drain(..) {
             self.frames.insert(patch.id, patch.frame);
@@ -1703,28 +1988,35 @@ impl Renderer {
                 .expect("frame entry");
             self.frames.remove(&oldest);
         }
+        while self.transient.len() > TRANSIENT_TEXTURES
+            || self.transient_bytes > TRANSIENT_BYTES_LIMIT
+        {
+            let oldest = self
+                .transient
+                .iter()
+                .min_by_key(|(_, c)| c.used)
+                .map(|(key, _)| *key)
+                .expect("transient entry");
+            self.transient_bytes -= self
+                .transient
+                .remove(&oldest)
+                .expect("transient entry")
+                .bytes;
+        }
         self.bindings.prune_expired();
         if let Some(scaling) = &mut self.scaling {
             scaling.prune();
         }
-        self.check()?;
-        let readback = if high_res {
-            let device = &self.device;
-            Some(Arc::clone(
-                self.readback
-                    .get_or_insert_with(|| Arc::new(Readback::new(device))),
-            ))
+        if let Some(err) = present_err {
+            return Err(err);
+        }
+        let presented = if let (Some((presenter, _)), Some(acquired)) = (present, acquired) {
+            presenter.finish_acquired(self, &gpu_frame, acquired)?
         } else {
-            None
+            false
         };
-        Ok(GpuFrame {
-            target,
-            device: self.device.clone(),
-            queue: self.queue.clone(),
-            size: render_size,
-            logical_size: size,
-            readback,
-        })
+        self.check()?;
+        Ok((gpu_frame, presented))
     }
 }
 
@@ -2932,6 +3224,618 @@ mod tests {
                 );
             }
         }
+        gpu.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn fast_f16_and_f32_pipelines_match_exact_bicubic_and_share_cache() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
+        let (mut gpu_f16, _) = Renderer::new(&instance, None).unwrap();
+        let (mut gpu_f32, _) =
+            pollster::block_on(Renderer::new_async_with_options(&instance, None, false)).unwrap();
+        for gpu in [&mut gpu_f16, &mut gpu_f32] {
+            gpu.set_anti_aliasing(true);
+            gpu.set_render_scale(RenderScale::X2);
+        }
+
+        // Textured opaque BG + translucent sprite with wide transparent padding and sharp edge.
+        let mut bg_px = Vec::with_capacity(32 * 16 * 4);
+        for y in 0..16u8 {
+            for x in 0..32u8 {
+                bg_px.extend_from_slice(&[x * 7, y * 15, (x ^ y) * 8, 255]);
+            }
+        }
+        let bg = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(32, 16, bg_px).unwrap(),
+        };
+        let mut sprite_px = vec![0u8; 24 * 16 * 4];
+        for y in 4..12usize {
+            for x in 6..18usize {
+                let off = (y * 24 + x) * 4;
+                let a = if x == 6 || x == 17 || y == 4 || y == 11 {
+                    128
+                } else {
+                    255
+                };
+                sprite_px[off..off + 4].copy_from_slice(&[(x * 13) as u8, (y * 19) as u8, 220, a]);
+            }
+        }
+        let sprite = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: true,
+            surface: false,
+            pixels: RgbaImage::new(24, 16, sprite_px).unwrap(),
+        };
+        let white_mask = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(1, 1, vec![255, 255, 255, 255]).unwrap(),
+        };
+
+        // 1. High-res Layer::Image (filter_mode == 3.0) and Layer::Projected (2.0) share ONE
+        // premultiplied cache entry per sprite (no duplicate GPU upload on stationary <-> moving).
+        let image_layers = [
+            Layer::Image {
+                image: &bg,
+                rect: [0, 0, 32, 16],
+                corner: [0, 0],
+                alpha: 255,
+                mask: None,
+                screen_mask: None,
+                blend: Blend::Replace,
+            },
+            Layer::Image {
+                image: &sprite,
+                rect: [0, 0, 24, 16],
+                corner: [4, 0],
+                alpha: 200,
+                mask: None,
+                screen_mask: None,
+                blend: Blend::Alpha,
+            },
+            Layer::Image {
+                image: &sprite,
+                rect: [0, 0, 24, 16],
+                corner: [8, 0],
+                alpha: 0, // Zero draw_alpha must discard cleanly without tinting output.
+                mask: None,
+                screen_mask: None,
+                blend: Blend::Alpha,
+            },
+        ];
+        let projected_layers = [
+            Layer::Projected {
+                image: &bg,
+                rect: [0, 0, 32, 16],
+                quad: [-0.5, -0.5, 31.5, 15.5],
+                alpha: 255,
+                blend: Blend::Replace,
+            },
+            Layer::Projected {
+                image: &sprite,
+                rect: [0, 0, 24, 16],
+                quad: [3.5, -0.5, 27.5, 15.5],
+                alpha: 200,
+                blend: Blend::Alpha,
+            },
+        ];
+        // Reference layers route through exact 16-tap f32 `scene.wgsl` via an opaque 1x1 screen_mask.
+        let reference_layers = [
+            Layer::Image {
+                image: &bg,
+                rect: [0, 0, 32, 16],
+                corner: [0, 0],
+                alpha: 255,
+                mask: None,
+                screen_mask: Some(&white_mask),
+                blend: Blend::Replace,
+            },
+            Layer::Image {
+                image: &sprite,
+                rect: [0, 0, 24, 16],
+                corner: [4, 0],
+                alpha: 200,
+                mask: None,
+                screen_mask: Some(&white_mask),
+                blend: Blend::Alpha,
+            },
+        ];
+
+        let img_f16 = gpu_f16
+            .compose([32, 16], [0, 0, 0, 255], &image_layers)
+            .unwrap()
+            .read_native()
+            .unwrap();
+        let uploads_after_image = gpu_f16.uploaded_bytes;
+        let cache_after_image = gpu_f16.cache.len();
+        let proj_f16 = gpu_f16
+            .compose([32, 16], [0, 0, 0, 255], &projected_layers)
+            .unwrap()
+            .read_native()
+            .unwrap();
+        assert_eq!(
+            gpu_f16.cache.len(),
+            cache_after_image,
+            "Layer::Image (3.0) and Layer::Projected (2.0) must share one cached texture"
+        );
+        assert_eq!(
+            gpu_f16.uploaded_bytes, uploads_after_image,
+            "switching between stationary and projected must not re-upload portraits"
+        );
+
+        let img_f32 = gpu_f32
+            .compose([32, 16], [0, 0, 0, 255], &image_layers)
+            .unwrap()
+            .read_native()
+            .unwrap();
+        let proj_f32 = gpu_f32
+            .compose([32, 16], [0, 0, 0, 255], &projected_layers)
+            .unwrap()
+            .read_native()
+            .unwrap();
+        let ref_exact = gpu_f32
+            .compose([32, 16], [0, 0, 0, 255], &reference_layers)
+            .unwrap()
+            .read_native()
+            .unwrap();
+
+        for (label, a, b, limit) in [
+            ("image f16 vs f32", &img_f16, &img_f32, 1u8),
+            ("projected f16 vs f32", &proj_f16, &proj_f32, 1u8),
+            (
+                "fast 12-tap f16 vs exact 16-tap f32",
+                &img_f16,
+                &ref_exact,
+                1u8,
+            ),
+        ] {
+            let mut sum = 0u64;
+            for (i, (&x, &y)) in a.pixels().iter().zip(b.pixels()).enumerate() {
+                let d = x.abs_diff(y);
+                sum += u64::from(d);
+                assert!(
+                    d <= limit,
+                    "{label}: byte {i} differed by >{limit} LSB ({x} vs {y})"
+                );
+            }
+            let mean = sum as f64 / a.pixels().len() as f64;
+            assert!(mean < 0.2, "{label}: mean diff {mean} too high");
+        }
+
+        // 2. Adversarial 1.5x half-texel offset case (`f = (0.5, 0.5)`): embed a 4x4 opaque
+        // footprint at [1..=4, 1..=4] inside a 6x6 image with the four outer corners at 0,
+        // one center texel (2, 2) at 239, and the rest at 255. At 1.5x (9x9), pixel (4, 4)
+        // samples exact `uv = (3.0, 3.0)` (`base = (2, 2)`, `f = (0.5, 0.5)`). Dropping corners
+        // would produce 250 (+4 LSB); exact 12-tap Catmull-Rom AR matches 246 (<= 1 LSB).
+        let mut corner_px = vec![255u8; 6 * 6 * 4];
+        for (x, y) in [(1usize, 1usize), (4, 1), (1, 4), (4, 4)] {
+            let off = (y * 6 + x) * 4;
+            corner_px[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        corner_px[(2 * 6 + 2) * 4..(2 * 6 + 2) * 4 + 4].copy_from_slice(&[239, 239, 239, 255]);
+        let corner_img = ObjectImage {
+            name: Vec::new(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(6, 6, corner_px).unwrap(),
+        };
+        for gpu in [&mut gpu_f16, &mut gpu_f32] {
+            gpu.set_render_scale(RenderScale::Auto);
+            gpu.set_viewport_size(Some([9, 9]));
+        }
+        let fast_15x = gpu_f16
+            .compose(
+                [6, 6],
+                [0, 0, 0, 255],
+                &[Layer::Image {
+                    image: &corner_img,
+                    rect: [0, 0, 6, 6],
+                    corner: [0, 0],
+                    alpha: 255,
+                    mask: None,
+                    screen_mask: None,
+                    blend: Blend::Replace,
+                }],
+            )
+            .unwrap()
+            .read_native()
+            .unwrap();
+        let exact_15x = gpu_f32
+            .compose(
+                [6, 6],
+                [0, 0, 0, 255],
+                &[Layer::Image {
+                    image: &corner_img,
+                    rect: [0, 0, 6, 6],
+                    corner: [0, 0],
+                    alpha: 255,
+                    mask: None,
+                    screen_mask: Some(&white_mask),
+                    blend: Blend::Replace,
+                }],
+            )
+            .unwrap()
+            .read_native()
+            .unwrap();
+        assert_eq!([fast_15x.width(), fast_15x.height()], [9, 9]);
+        for (i, (&a, &b)) in fast_15x.pixels().iter().zip(exact_15x.pixels()).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 1,
+                "1.5x corners-zero byte {i}: fast={a} vs exact={b}"
+            );
+        }
+        let center_fast = fast_15x.pixels()[(4 * 9 + 4) * 4];
+        let center_exact = exact_15x.pixels()[(4 * 9 + 4) * 4];
+        assert_eq!(center_exact, 246);
+        assert!(
+            center_fast.abs_diff(246) <= 1,
+            "expected exact Catmull-Rom 246 at 1.5x f=(0.5, 0.5), got {center_fast}"
+        );
+        gpu_f16.check().unwrap();
+        gpu_f32.check().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter; run explicitly"]
+    fn transient_common_images_use_recycled_pool_without_evicting_static_cache() {
+        use cmvs_core::{
+            format::ps3::Script,
+            profile::Semantics,
+            render::{scene::SceneHost, scene_render::prepare_scene},
+            vm::{
+                dispatch::{self, Hosts, ImageHosts},
+                machine::{Machine, Step},
+            },
+        };
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
+        let (mut gpu, _) = Renderer::new(&instance, None).unwrap();
+        gpu.set_anti_aliasing(true);
+        gpu.set_render_scale(RenderScale::X2);
+
+        let persistent = ObjectImage {
+            name: b"bg".to_vec(),
+            filter: None,
+            alpha: false,
+            surface: false,
+            pixels: RgbaImage::new(160, 16, [20, 40, 80, 255].repeat(160 * 16)).unwrap(),
+        };
+        let _ = gpu
+            .compose(
+                [160, 16],
+                [0, 0, 0, 255],
+                &[Layer::Image {
+                    image: &persistent,
+                    rect: [0, 0, 160, 16],
+                    corner: [0, 0],
+                    alpha: 255,
+                    mask: None,
+                    screen_mask: None,
+                    blend: Blend::Replace,
+                }],
+            )
+            .unwrap();
+        assert_eq!(gpu.cache.len(), 1);
+        // Simulate static cache near CACHE_LIMIT; transient common_images must never evict it.
+        gpu.cache.values_mut().next().unwrap().bytes = CACHE_LIMIT - 4;
+        gpu.cache_bytes = CACHE_LIMIT - 4;
+        let persistent_key = *gpu.cache.keys().next().unwrap();
+
+        // Build a minimal PS2A script that creates slot 0 with `a.msk` and runs `0x22c4` -> `b.msk`.
+        let push = |code: &mut Vec<u8>, command: u16, words: &[u32]| {
+            for &word in words.iter().rev() {
+                code.extend(0x0440u16.to_le_bytes());
+                code.extend(4u16.to_le_bytes());
+                code.extend(word.to_le_bytes());
+            }
+            code.extend(command.to_le_bytes());
+        };
+        let text = b"a.msk\0b.msk\0";
+        let mut code = Vec::new();
+        push(&mut code, 0x2020, &[0]);
+        push(&mut code, 0x2030, &[0, 0]);
+        push(&mut code, 0x2040, &[0]);
+        push(&mut code, 0x2044, &[0, u32::MAX, 0, 0, 160, 16]);
+        push(&mut code, 0x22c4, &[0, 6, 300, 0]);
+        let mut inner = 0u32.to_le_bytes().to_vec();
+        inner.extend_from_slice(&code);
+        inner.extend_from_slice(text);
+        let mut raw = b"PS2A".to_vec();
+        for word in [
+            48u32,
+            0,
+            0,
+            1,
+            code.len() as u32,
+            0,
+            text.len() as u32,
+            0,
+            0,
+            inner.len() as u32,
+            0,
+        ] {
+            raw.extend(word.to_le_bytes());
+        }
+        raw.extend(inner.iter().map(|b| b.rotate_left(1).wrapping_add(124)));
+        let script = Script::decode(&raw).unwrap();
+        let make_msk = |val: u8| {
+            let mut m = Vec::with_capacity(16 + 160 * 16);
+            m.extend_from_slice(b"MSK0");
+            m.extend_from_slice(&16u32.to_le_bytes());
+            m.extend_from_slice(&160u32.to_le_bytes());
+            m.extend_from_slice(&16u32.to_le_bytes());
+            m.resize(16 + 160 * 16, val);
+            m
+        };
+        struct MemImages(Vec<(Vec<u8>, Vec<u8>)>);
+        impl cmvs_core::host::image::ImageSource for MemImages {
+            fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>> {
+                Ok(self
+                    .0
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == name)
+                    .map(|(_, v)| v.clone()))
+            }
+        }
+        let mut files = MemImages(vec![
+            (b"a.msk".to_vec(), make_msk(100)),
+            (b"b.msk".to_vec(), make_msk(200)),
+        ]);
+        let mut vm = Machine::new(&script).unwrap();
+        let mut scene = SceneHost::default();
+        while vm.pc() < code.len() {
+            let op = loop {
+                if let Step::System { command, .. } = vm.step().unwrap() {
+                    break command;
+                }
+            };
+            let mut hosts = if matches!(op, 0x030 | 0x2c4) {
+                Hosts {
+                    images: Some(ImageHosts {
+                        scene: &mut scene,
+                        source: &mut files,
+                        change_images: true,
+                    }),
+                    ..Hosts::default()
+                }
+            } else {
+                Hosts {
+                    scene: Some(&mut scene),
+                    ..Hosts::default()
+                }
+            };
+            dispatch::run(Semantics::Root, &mut vm, &mut hosts).unwrap();
+        }
+        scene.advance_frame(150);
+        let frame = prepare_scene(&scene, None, &[], 160, 16).unwrap();
+        let rendered = gpu.render(&frame).unwrap().read().unwrap();
+        assert_eq!([rendered.width(), rendered.height()], [160, 16]);
+        // `common` image from `0x22c4` lives in `gpu.transient` and did NOT evict `persistent`!
+        assert_eq!(gpu.transient.len(), 1);
+        // `a.msk` and `b.msk` are static and may evict `persistent` if full; verify `common` itself
+        // stays in `gpu.transient` and never consumes `gpu.cache_bytes`.
+        let transient_cache_bytes = gpu.cache_bytes;
+        let _ = persistent_key;
+        assert!(transient_cache_bytes <= CACHE_LIMIT);
+        // Now refill `gpu.cache` near CACHE_LIMIT with `persistent` and render ONLY the transient
+        // common image to prove a transient upload never triggers static-cache eviction.
+        gpu.cache.clear();
+        gpu.cache_bytes = 0;
+        let _ = gpu
+            .compose(
+                [160, 16],
+                [0, 0, 0, 255],
+                &[Layer::Image {
+                    image: &persistent,
+                    rect: [0, 0, 160, 16],
+                    corner: [0, 0],
+                    alpha: 255,
+                    mask: None,
+                    screen_mask: None,
+                    blend: Blend::Replace,
+                }],
+            )
+            .unwrap();
+        gpu.cache.values_mut().next().unwrap().bytes = CACHE_LIMIT - 4;
+        gpu.cache_bytes = CACHE_LIMIT - 4;
+        let persistent_key = *gpu.cache.keys().next().unwrap();
+        gpu.transient.clear();
+        gpu.transient_bytes = 0;
+        let common_obj = scene.objects()[&0]
+            .change
+            .as_ref()
+            .unwrap()
+            .common
+            .image
+            .as_ref()
+            .unwrap();
+        assert!(common_obj.pixels.is_transient());
+        assert!(common_obj.pixels.is_premultiplied_identity());
+        let _ = gpu
+            .compose(
+                [160, 16],
+                [0, 0, 0, 255],
+                &[Layer::Image {
+                    image: common_obj,
+                    rect: [0, 0, 160, 16],
+                    corner: [0, 0],
+                    alpha: 255,
+                    mask: None,
+                    screen_mask: None,
+                    blend: Blend::Alpha,
+                }],
+            )
+            .unwrap();
+        assert_eq!(gpu.transient.len(), 1);
+        assert_eq!(gpu.transient_bytes, 160 * 16 * 4);
+        assert!(
+            gpu.cache.contains_key(&persistent_key),
+            "transient common_image must not evict persistent static textures"
+        );
+
+        // Build a second distinct transient common_image (512x512) to verify:
+        // 1) Transient byte-budget eviction when prior entries exceed TRANSIENT_BYTES_LIMIT, and
+        // 2) Minified full-source transient overlaps preserve mipmap chains in `gpu.transient`
+        //    without entering `gpu.cache`.
+        let make_msk_sized = |w: u32, h: u32, val: u8| {
+            let mut m = Vec::with_capacity(16 + (w * h) as usize);
+            m.extend_from_slice(b"MSK0");
+            m.extend_from_slice(&16u32.to_le_bytes());
+            m.extend_from_slice(&w.to_le_bytes());
+            m.extend_from_slice(&h.to_le_bytes());
+            m.resize(16 + (w * h) as usize, val);
+            m
+        };
+        let mut big_code = Vec::new();
+        push(&mut big_code, 0x2020, &[0]);
+        push(&mut big_code, 0x2030, &[0, 0]);
+        push(&mut big_code, 0x2040, &[0]);
+        push(&mut big_code, 0x2044, &[0, u32::MAX, 0, 0, 512, 512]);
+        push(&mut big_code, 0x22c4, &[0, 6, 300, 0]);
+        let mut big_inner = 0u32.to_le_bytes().to_vec();
+        big_inner.extend_from_slice(&big_code);
+        big_inner.extend_from_slice(text);
+        let mut big_raw = b"PS2A".to_vec();
+        for word in [
+            48u32,
+            0,
+            0,
+            1,
+            big_code.len() as u32,
+            0,
+            text.len() as u32,
+            0,
+            0,
+            big_inner.len() as u32,
+            0,
+        ] {
+            big_raw.extend(word.to_le_bytes());
+        }
+        big_raw.extend(big_inner.iter().map(|b| b.rotate_left(1).wrapping_add(124)));
+        let big_script = Script::decode(&big_raw).unwrap();
+        let mut big_files = MemImages(vec![
+            (b"a.msk".to_vec(), make_msk_sized(512, 512, 90)),
+            (b"b.msk".to_vec(), make_msk_sized(512, 512, 180)),
+        ]);
+        let mut big_vm = Machine::new(&big_script).unwrap();
+        let mut big_scene = SceneHost::default();
+        while big_vm.pc() < big_code.len() {
+            let op = loop {
+                if let Step::System { command, .. } = big_vm.step().unwrap() {
+                    break command;
+                }
+            };
+            let mut hosts = if matches!(op, 0x030 | 0x2c4) {
+                Hosts {
+                    images: Some(ImageHosts {
+                        scene: &mut big_scene,
+                        source: &mut big_files,
+                        change_images: true,
+                    }),
+                    ..Hosts::default()
+                }
+            } else {
+                Hosts {
+                    scene: Some(&mut big_scene),
+                    ..Hosts::default()
+                }
+            };
+            dispatch::run(Semantics::Root, &mut big_vm, &mut hosts).unwrap();
+        }
+        let big_common = big_scene.objects()[&0]
+            .change
+            .as_ref()
+            .unwrap()
+            .common
+            .image
+            .as_ref()
+            .unwrap();
+        assert!(big_common.pixels.is_transient());
+
+        // Inflate the previous transient entry near TRANSIENT_BYTES_LIMIT so the new 512x512
+        // mipmapped transient texture must evict it by byte budget (not count).
+        gpu.transient.values_mut().next().unwrap().bytes = TRANSIENT_BYTES_LIMIT - 4;
+        gpu.transient_bytes = TRANSIENT_BYTES_LIMIT - 4;
+        gpu.set_render_scale(RenderScale::Original);
+        let _ = gpu
+            .compose(
+                [8, 8],
+                [0, 0, 0, 255],
+                &[Layer::Projected {
+                    image: big_common,
+                    rect: [0, 0, 512, 512],
+                    quad: [-0.5, -0.5, 7.5, 7.5],
+                    alpha: 255,
+                    blend: Blend::Alpha,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            gpu.transient.len(),
+            1,
+            "byte budget must evict older transient overlap texture"
+        );
+        assert!(gpu.transient_bytes <= TRANSIENT_BYTES_LIMIT);
+        assert_eq!(
+            gpu.transient
+                .values()
+                .next()
+                .unwrap()
+                .target
+                .texture
+                .mip_level_count(),
+            10,
+            "minified full-source transient overlap must keep its mipmap chain"
+        );
+        assert!(
+            gpu.cache.contains_key(&persistent_key) && gpu.cache.len() == 1,
+            "mipmapped transient overlap must stay out of persistent static cache"
+        );
+
+        // Same-frame over-budget transient draw must not be retained past the submission.
+        gpu.transient.values_mut().next().unwrap().bytes = TRANSIENT_BYTES_LIMIT - 4;
+        gpu.transient_bytes = TRANSIENT_BYTES_LIMIT - 4;
+        let _ = gpu
+            .compose(
+                [160, 16],
+                [0, 0, 0, 255],
+                &[
+                    Layer::Projected {
+                        image: big_common,
+                        rect: [0, 0, 512, 512],
+                        quad: [-0.5, -0.5, 7.5, 7.5],
+                        alpha: 255,
+                        blend: Blend::Alpha,
+                    },
+                    Layer::Image {
+                        image: common_obj,
+                        rect: [0, 0, 160, 16],
+                        corner: [0, 0],
+                        alpha: 255,
+                        mask: None,
+                        screen_mask: None,
+                        blend: Blend::Alpha,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            gpu.transient.len(),
+            1,
+            "over-budget transient texture in the same frame must not be retained"
+        );
+        assert!(gpu.transient_bytes <= TRANSIENT_BYTES_LIMIT);
         gpu.check().unwrap();
     }
 }

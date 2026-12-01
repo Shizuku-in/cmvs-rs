@@ -127,4 +127,8 @@ pub mod bench_kernels {
     ) -> Result<Vec<u8>, FormatError> {
         crate::render::scene::filter_rows(image, triangular, extra)
     }
+
+    pub fn common_image_pixels(old: &RgbaImage, new: &RgbaImage) -> (u32, u32, Vec<u8>, bool) {
+        crate::render::scene::change::common_image_pixels(old, new)
+    }
 }

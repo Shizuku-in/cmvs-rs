@@ -185,3 +185,19 @@ fn screen_color(at: vec4<f32>) -> vec4<f32> {
     let linear = select(pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045));
     return vec4<f32>(linear, 1.0);
 }
+
+// Lightweight 1:1 presentation blit for non-preview frames when source dimensions already
+// match the presentation viewport (e.g. RenderScale::Auto / "Match Screen").
+// The render pass clears letterbox margins to black and clips via set_viewport so `at`
+// always lands strictly within the source texture bounds.
+@fragment fn fs_blit(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(image, vec2<i32>(at.xy) - p.rect.xy, 0);
+    return vec4<f32>(c.rgb * c.a, 1.0);
+}
+
+@fragment fn fs_blit_srgb(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(image, vec2<i32>(at.xy) - p.rect.xy, 0);
+    let rgb = c.rgb * c.a;
+    let linear = select(pow((rgb + 0.055) / 1.055, vec3<f32>(2.4)), rgb / 12.92, rgb <= vec3<f32>(0.04045));
+    return vec4<f32>(linear, 1.0);
+}

@@ -48,6 +48,7 @@ const ALL_BENCHMARKS: &[&str] = &[
     "premultiply_rgba_sprite",
     #[cfg(feature = "wgpu")]
     "premultiply_rgba_blend",
+    "common_image",
     "scene_filter_color",
     "scene_filter_blur",
     "scale_filter_mitchell",

@@ -261,10 +261,10 @@ impl Player {
             }
         });
         let display = self.backend.display;
-        let outcome = s.driver.run_slice(
+        let outcome = s.driver.run_slice_backend(
             &mut s.runtime,
             &mut FrameBudget::time(Duration::from_millis(8)),
-            |rt| rt.tick(&mut self.backend),
+            &mut self.backend,
         )?;
         if display != self.backend.display
             && let Some(metal) = &mut self.metal

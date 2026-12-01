@@ -17,7 +17,7 @@ impl Sampling {
         render: [u32; 2],
     ) -> Self {
         let flags = params[19] as u32;
-        if params[3] != 2.0 || flags & shader_flags::CVNS != 0 {
+        if params[3] < 1.5 || flags & shader_flags::CVNS != 0 {
             return Self::default();
         }
         let Some(image) = source else {
@@ -26,7 +26,8 @@ impl Sampling {
         let [w, h] = [image.width(), image.height()];
         // A cropped atlas must never sample smaller levels containing adjacent cells.
         // Allocate a chain when the complete source is first drawn strongly minified.
-        let mipmapped = image.frame_id().is_none()
+        let mipmapped = params[3] < 2.5
+            && image.frame_id().is_none()
             && w.max(h) >= 512
             && params[4..8] == [0.0, 0.0, w as f32, h as f32]
             && {
@@ -41,7 +42,7 @@ impl Sampling {
                 edge(10) * 2.5 < w as f32 && edge(12) * 2.5 < h as f32
             };
         Self {
-            premultiplied: blend != ShaderBlend::Replace && !image.is_opaque(),
+            premultiplied: blend != ShaderBlend::Replace && !image.is_premultiplied_identity(),
             mipmapped,
         }
     }

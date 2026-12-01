@@ -54,6 +54,12 @@ struct ImageData {
     storage: PixelStorage,
     content_digest: OnceLock<u128>,
     opaque: OnceLock<bool>,
+    /// `true` when straight RGBA bytes are already bit-identical to premultiplied RGBA
+    /// (every pixel has `alpha == 255`, or `alpha == 0` with `rgb == [0, 0, 0]`).
+    premultiplied_identity: bool,
+    /// `true` for short-lived transition overlap images that should not evict persistent
+    /// assets from GPU static texture caches.
+    transient: bool,
 }
 
 /// Immutable top-down RGBA pixels with straight (unpremultiplied) alpha.
@@ -142,6 +148,19 @@ impl RgbaImage {
         }
     }
 
+    /// Returns the image's cache key only if already known (a frame ID or a previously
+    /// populated content digest), without scanning pixels to compute a new digest.
+    pub(crate) fn existing_cache_key(&self) -> Option<CacheKey> {
+        match self.frame {
+            Some(frame) => Some(CacheKey::Frame(frame)),
+            None => self
+                .data
+                .content_digest
+                .get()
+                .map(|&digest| CacheKey::Content(digest, self.width, self.height)),
+        }
+    }
+
     /// Create an image from exactly `width * height * 4` bytes.
     ///
     /// Rejects zero dimensions, incorrect byte lengths, and images exceeding
@@ -155,7 +174,7 @@ impl RgbaImage {
     /// # Ok::<(), cmvs_core::FormatError>(())
     /// ```
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, FormatError> {
-        Self::new_with_opaque(width, height, pixels, OnceLock::new())
+        Self::new_with_flags(width, height, pixels, OnceLock::new(), false, false)
     }
     /// Creates an image known to have `alpha == 255` on every pixel, skipping the lazy
     /// opacity scan on first [`Self::is_opaque`] query.
@@ -166,8 +185,38 @@ impl RgbaImage {
     ) -> Result<Self, FormatError> {
         let opaque = OnceLock::new();
         let _ = opaque.set(true);
-        let image = Self::new_with_opaque(width, height, pixels, opaque)?;
+        let image = Self::new_with_flags(width, height, pixels, opaque, true, false)?;
         debug_assert!(
+            image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255)
+        );
+        Ok(image)
+    }
+    /// Creates a short-lived transition common-area image whose pixels are strictly binary-alpha
+    /// (`[r, g, b, 255]` or `[0, 0, 0, 0]`), so straight and premultiplied encodings are identical.
+    pub(crate) fn new_common(
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        all_opaque: bool,
+    ) -> Result<Self, FormatError> {
+        let opaque = OnceLock::new();
+        let _ = opaque.set(all_opaque);
+        let image = Self::new_with_flags(width, height, pixels, opaque, true, true)?;
+        debug_assert!(
+            image
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] == 255 || *p == [0, 0, 0, 0])
+        );
+        debug_assert_eq!(
+            all_opaque,
             image
                 .pixels()
                 .as_chunks::<4>()
@@ -218,6 +267,8 @@ impl RgbaImage {
                 },
                 content_digest: OnceLock::new(),
                 opaque,
+                premultiplied_identity: true,
+                transient: false,
             }),
             frame: None,
         })
@@ -232,11 +283,13 @@ impl RgbaImage {
         }
     }
 
-    fn new_with_opaque(
+    fn new_with_flags(
         width: u32,
         height: u32,
         pixels: Vec<u8>,
         opaque: OnceLock<bool>,
+        premultiplied_identity: bool,
+        transient: bool,
     ) -> Result<Self, FormatError> {
         let size = (u64::from(width) * u64::from(height))
             .checked_mul(4)
@@ -251,6 +304,8 @@ impl RgbaImage {
                 storage: PixelStorage::Full(pixels),
                 content_digest: OnceLock::new(),
                 opaque,
+                premultiplied_identity,
+                transient,
             }),
             frame: None,
         })
@@ -295,6 +350,18 @@ impl RgbaImage {
             .data
             .opaque
             .get_or_init(|| self.pixels().as_chunks::<4>().0.iter().all(|p| p[3] == 255))
+    }
+    /// Returns whether this image's straight RGBA bytes are already bit-identical to its
+    /// premultiplied RGBA bytes (either fully opaque, or known binary-alpha with zeroed RGB
+    /// where transparent).
+    pub fn is_premultiplied_identity(&self) -> bool {
+        self.data.premultiplied_identity || self.is_opaque()
+    }
+    /// Returns whether this image is a short-lived transition overlap image (e.g. `0x22c4`
+    /// common area) that GPU backends can keep in a recycled transient pool instead of evicting
+    /// persistent static assets.
+    pub fn is_transient(&self) -> bool {
+        self.data.transient
     }
     /// Nearest-neighbor, centered aspect fit over 0x00RRGGBB; not CMVS scene blending.
     pub fn draw_fit(&self, target: &mut [u32], width: u32, height: u32) -> Result<(), FormatError> {
@@ -620,7 +687,7 @@ fn composite(target: &mut u32, pixel: [u8; 4]) {
     *target = channel(0, 16) | channel(1, 8) | channel(2, 0);
 }
 
-const CRC32_TABLE: [u32; 256] = {
+static CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut n = 0usize;
     while n < 256 {

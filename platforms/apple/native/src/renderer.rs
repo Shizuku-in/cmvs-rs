@@ -66,22 +66,48 @@ impl Metal {
         session
             .font
             .set_raster_scale(RenderScale::font_scale(logical, render_size));
-        let frame = session.with_gpu_target(linear, |target| match target {
-            GpuTarget::Movie {
-                image,
-                size,
-                render_mode,
-            } => self.renderer.render_image(image, size, render_mode),
-            GpuTarget::Scene(frame) => self.renderer.render(&frame),
-        })?;
         if self.presenter.lost {
             self.presenter = (self.rebuild)(&self.renderer)?;
         }
         if session.runtime.capture_due() {
             self.presenter.invalidate();
         }
-        self.presenter
-            .present_if_changed(&self.renderer, &frame, size, mode, filter, false)?;
+        let frame = session.with_gpu_target(linear, |target| -> Result<GpuFrame> {
+            match target {
+                GpuTarget::Movie {
+                    image,
+                    size: movie_size,
+                    render_mode,
+                } => {
+                    let frame = self.renderer.render_image(image, movie_size, render_mode)?;
+                    self.presenter.present_if_changed(
+                        &self.renderer,
+                        &frame,
+                        size,
+                        mode,
+                        filter,
+                        false,
+                    )?;
+                    Ok(frame)
+                }
+                GpuTarget::Scene(frame) => {
+                    let (gpu_frame, _) = self.renderer.render_and_present(
+                        &mut self.presenter,
+                        &frame,
+                        size,
+                        mode,
+                        filter,
+                        false,
+                    )?;
+                    Ok(gpu_frame)
+                }
+            }
+        })?;
+        if self.presenter.lost {
+            self.presenter = (self.rebuild)(&self.renderer)?;
+            self.presenter
+                .present_if_changed(&self.renderer, &frame, size, mode, filter, false)?;
+        }
         Ok(Frame::Metal(frame))
     }
 }

@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{collections::BTreeMap, error::Error};
 mod animation;
-mod change;
+pub(crate) mod change;
 mod child_slots;
 pub mod cvns;
 pub(crate) mod effects;
