@@ -223,7 +223,8 @@ fn div255(x: f32) -> f32 {
     }
     var alpha = select(div255(texel.a * draw_alpha + 127.0), texel.a * draw_alpha / 255.0, aa);
     if ((flags & 4u)!=0u) {
-        let green=u32(load(mask,vec2<i32>(floor(in.uv)),false).g);
+        let scale = vec2<f32>(textureDimensions(mask)) / vec2<f32>(textureDimensions(image));
+        let green = u32(load(mask, vec2<i32>(floor(in.uv * scale)), false).g);
         let cov = mask_lut.v[green/4u][green%4u];
         alpha = select(round(alpha * cov), alpha * cov, aa);
     }

@@ -120,7 +120,7 @@
 "The comment has too many characters." = "The comment has too many characters.";
 "Some characters cannot be encoded in %@." = "Some characters cannot be encoded in %@.";
 "The encoded comment exceeds the byte limit." = "The encoded comment exceeds the byte limit.";
-"Font must be at most 32 MiB." = "Font must be at most 32 MiB.";
+"Font must be at most 256 MiB." = "Font must be at most 256 MiB.";
 "Invalid OpenType font." = "Invalid OpenType font.";
 "Select a font in Fonts before playing." = "Select a font in Fonts before playing.";
 "Choose the individual game folder." = "Choose the individual game folder.";

@@ -2170,7 +2170,7 @@ mod tests {
                     // The full coverage table must work at a nonzero dynamic offset.
                     Layer::Image {
                         image: &masked_source,
-                        rect: [0, 0, 3, 1],
+                        rect: [3, 0, 3, 1],
                         corner: [0, 0],
                         alpha: 180,
                         mask: Some(&transition),
@@ -2183,7 +2183,8 @@ mod tests {
             .read()
             .unwrap();
         for x in 0..3usize {
-            let green = mask_image.pixels.pixels()[x * 4 + 1];
+            // Source columns 3..6 of 9 all sample the middle mask column.
+            let green = 128;
             let alpha = (u32::from(image.pixels.pixels()[x * 4 + 3]) * 180 + 127) / 255;
             let alpha = (alpha as f32 * transition.coverage(green)).round() as u32;
             let screen_green = [0u32, 64, 192][x];

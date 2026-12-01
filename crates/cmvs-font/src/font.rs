@@ -26,7 +26,7 @@ use std::{
     },
 };
 
-const MAX_FONT: usize = 32 * 1024 * 1024;
+use crate::MAX_FONT_BYTES;
 
 #[derive(Clone)]
 struct CachedGlyphScene {
@@ -887,13 +887,13 @@ impl FontRenderer {
     pub fn read(path: &Path, face: u32) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         File::open(path)?
-            .take(MAX_FONT as u64 + 1)
+            .take(MAX_FONT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         Ok(Self::from_bytes(bytes, face)?)
     }
     pub fn from_bytes(bytes: Vec<u8>, face: u32) -> Result<Self, FormatError> {
-        if bytes.len() > MAX_FONT {
-            return Err(FormatError("font exceeds 32 MiB research limit"));
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FormatError("font exceeds 256 MiB limit"));
         }
         let font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
@@ -915,8 +915,8 @@ impl FontRenderer {
     }
     /// Adds a font for characters the selected face and the default font lack.
     pub fn add_fallback(&self, bytes: Vec<u8>, face: u32) -> Result<(), FormatError> {
-        if bytes.len() > MAX_FONT {
-            return Err(FormatError("font exceeds 32 MiB research limit"));
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FormatError("font exceeds 256 MiB limit"));
         }
         let font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
@@ -1058,7 +1058,7 @@ impl FontRenderer {
     ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         File::open(path)?
-            .take(MAX_FONT as u64 + 1)
+            .take(MAX_FONT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         // An imported font is named in the game's face field only when it fits there.
         let encoder = codec(self.encoding)?;

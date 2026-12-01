@@ -680,32 +680,52 @@ pub enum MovieAudioClock {
     Ended,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RecordingAudio {
-    requests: Vec<AudioRequest>,
+    requests: Option<Vec<AudioRequest>>,
 }
-impl RecordingAudio {
-    pub fn requests(&self) -> &[AudioRequest] {
-        &self.requests
-    }
-    fn record(&mut self, request: AudioRequest) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if self.requests.len() >= 4096 {
-            return Err("recorded audio requests exceed research limit".into());
+
+impl Default for RecordingAudio {
+    fn default() -> Self {
+        Self {
+            requests: Some(Vec::new()),
         }
-        self.requests.push(request);
+    }
+}
+
+impl RecordingAudio {
+    /// Creates a silent audio backend that discards requests.
+    pub fn without_recording() -> Self {
+        Self { requests: None }
+    }
+
+    pub fn requests(&self) -> &[AudioRequest] {
+        self.requests.as_deref().unwrap_or_default()
+    }
+
+    fn record(
+        &mut self,
+        request: impl FnOnce() -> AudioRequest,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if let Some(requests) = &mut self.requests {
+            if requests.len() >= 4096 {
+                return Err("recorded audio requests exceed research limit".into());
+            }
+            requests.push(request());
+        }
         Ok(())
     }
 }
 impl AudioBackend for RecordingAudio {
     fn set_mixer_gain(&mut self, gain: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetMixerGain { gain })
+        self.record(|| AudioRequest::SetMixerGain { gain })
     }
     fn set_se_gain(
         &mut self,
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetSeGain {
+        self.record(|| AudioRequest::SetSeGain {
             channel,
             multiplier,
         })
@@ -716,34 +736,34 @@ impl AudioBackend for RecordingAudio {
         looped: bool,
         volume: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::PlayPreloaded {
+        self.record(|| AudioRequest::PlayPreloaded {
             slot,
             looped,
             volume,
         })
     }
     fn stop_preloaded(&mut self, slot: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopPreloaded { slot })
+        self.record(|| AudioRequest::StopPreloaded { slot })
     }
     fn set_preloaded_volume(
         &mut self,
         slot: u8,
         volume: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetPreloadedVolume { slot, volume })
+        self.record(|| AudioRequest::SetPreloadedVolume { slot, volume })
     }
     fn preload(&mut self, slot: u8, name: &[u8]) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::Preload {
+        self.record(|| AudioRequest::Preload {
             slot,
             name: name.to_vec(),
         })?;
         Ok(false)
     }
     fn release_preloaded(&mut self, slot: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::ReleasePreloaded { slot })
+        self.record(|| AudioRequest::ReleasePreloaded { slot })
     }
     fn set_output_enabled(&mut self, enabled: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetOutputEnabled { enabled })
+        self.record(|| AudioRequest::SetOutputEnabled { enabled })
     }
 
     fn fade_out_voice(
@@ -751,19 +771,19 @@ impl AudioBackend for RecordingAudio {
         channel: u8,
         fade_ms: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::FadeOutVoice { channel, fade_ms })
+        self.record(|| AudioRequest::FadeOutVoice { channel, fade_ms })
     }
     fn configure_voice_ducking(
         &mut self,
         settings: VoiceDuckingSettings,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::ConfigureVoiceDucking { settings })
+        self.record(|| AudioRequest::ConfigureVoiceDucking { settings })
     }
     fn configure_se(
         &mut self,
         channels: &[Option<SePlayback>; SE_CHANNELS],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::ConfigureSe {
+        self.record(|| AudioRequest::ConfigureSe {
             channels: channels.clone(),
         })
     }
@@ -771,65 +791,65 @@ impl AudioBackend for RecordingAudio {
         &mut self,
         channels: &[Option<u32>; 15],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetVolumes {
+        self.record(|| AudioRequest::SetVolumes {
             channels: *channels,
         })
     }
     fn play(&mut self, request: &AudioRequest) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.record(request.clone())?;
+        self.record(|| request.clone())?;
         Ok(false)
     }
     fn start(&mut self, channel: u8, looped: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StartSe { channel, looped })
+        self.record(|| AudioRequest::StartSe { channel, looped })
     }
     fn restart_se(
         &mut self,
         channel: u8,
         looped: bool,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::RestartSe { channel, looped })
+        self.record(|| AudioRequest::RestartSe { channel, looped })
     }
     fn stop(&mut self, channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopSe { channel })
+        self.record(|| AudioRequest::StopSe { channel })
     }
     fn stop_channel15(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopChannel15)
+        self.record(|| AudioRequest::StopChannel15)
     }
     fn fade_out_se(
         &mut self,
         channel: u8,
         fade_ms: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::FadeOutSe { channel, fade_ms })
+        self.record(|| AudioRequest::FadeOutSe { channel, fade_ms })
     }
     fn stop_voice(&mut self, channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopVoice { channel })
+        self.record(|| AudioRequest::StopVoice { channel })
     }
     fn play_voice(&mut self, request: &AudioRequest) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.record(request.clone())?;
+        self.record(|| request.clone())?;
         Ok(false)
     }
     fn play_bgm(&mut self, request: &AudioRequest) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(request.clone())
+        self.record(|| request.clone())
     }
     fn fade_out_bgm(
         &mut self,
         channel: u8,
         fade_ms: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::FadeOutBgm { channel, fade_ms })
+        self.record(|| AudioRequest::FadeOutBgm { channel, fade_ms })
     }
     fn stop_bgm(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopBgm)
+        self.record(|| AudioRequest::StopBgm)
     }
     fn play_movie_audio(
         &mut self,
         request: &AudioRequest,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(request.clone())
+        self.record(|| request.clone())
     }
     fn stop_movie_audio(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopMovieAudio)
+        self.record(|| AudioRequest::StopMovieAudio)
     }
     /// Nothing is ever loaded (play reports failure), so every slot is empty.
     fn se_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
@@ -862,7 +882,7 @@ impl AudioBackend for RecordingAudio {
         else {
             return Err("expected PlayBgm".into());
         };
-        self.record(AudioRequest::PlayBgmLoopFrom {
+        self.record(|| AudioRequest::PlayBgmLoopFrom {
             channel: *channel,
             previous: *previous,
             primary: primary.clone(),
@@ -875,40 +895,40 @@ impl AudioBackend for RecordingAudio {
         })
     }
     fn pause_se(&mut self, channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::PauseSe { channel })
+        self.record(|| AudioRequest::PauseSe { channel })
     }
     fn set_se_pan(&mut self, channel: u8, pan: i32) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetSePan { channel, pan })
+        self.record(|| AudioRequest::SetSePan { channel, pan })
     }
     fn start_voice(
         &mut self,
         channel: u8,
         looped: bool,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StartVoice { channel, looped })
+        self.record(|| AudioRequest::StartVoice { channel, looped })
     }
     fn set_voice_gain(
         &mut self,
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetVoiceGain {
+        self.record(|| AudioRequest::SetVoiceGain {
             channel,
             multiplier,
         })
     }
     fn set_voice_pan(&mut self, channel: u8, pan: i32) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetVoicePan { channel, pan })
+        self.record(|| AudioRequest::SetVoicePan { channel, pan })
     }
     fn play_aux_se(
         &mut self,
         request: &AudioRequest,
     ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        self.record(request.clone())?;
+        self.record(|| request.clone())?;
         Ok(false)
     }
     fn stop_aux_se(&mut self, channel: u8) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::StopAuxSe { channel })
+        self.record(|| AudioRequest::StopAuxSe { channel })
     }
     fn aux_se_position(&self, _channel: u8) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
         Ok(None)
@@ -918,7 +938,7 @@ impl AudioBackend for RecordingAudio {
         channel: u8,
         multiplier: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::SetAuxSeGain {
+        self.record(|| AudioRequest::SetAuxSeGain {
             channel,
             multiplier,
         })
@@ -930,7 +950,7 @@ impl AudioBackend for RecordingAudio {
         voice: Option<u32>,
         aux: Option<u32>,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        self.record(AudioRequest::UpdateCvnsVolumes {
+        self.record(|| AudioRequest::UpdateCvnsVolumes {
             bgm,
             se: se.to_vec(),
             voice,
@@ -2977,6 +2997,15 @@ mod lifecycle_tests {
     use crate::vm::machine::Machine;
 
     #[test]
+    fn silent_audio_discards_requests_past_the_recording_limit() {
+        let mut backend = RecordingAudio::without_recording();
+        for _ in 0..4097 {
+            backend.stop_bgm().unwrap();
+        }
+        assert!(backend.requests().is_empty());
+    }
+
+    #[test]
     fn cvns_snapshot_restores_aux_gains_and_accepts_legacy_records() {
         let mut host = AudioHost::default();
         host.enable_cvns();
@@ -3075,7 +3104,7 @@ mod lifecycle_tests {
         host.played[1] = 256;
         let before = host.saved_channels();
         let mut full = RecordingAudio {
-            requests: vec![AudioRequest::StopBgm; 4096],
+            requests: Some(vec![AudioRequest::StopBgm; 4096]),
         };
         assert!(
             host.set_se_gain(&mut Call::new(&mut vm, pc, 0xb8), &mut full)
@@ -3127,7 +3156,7 @@ mod lifecycle_tests {
         host.bgm.primary = b"bgm".to_vec();
         host.bgm.playing = true;
         let mut full = RecordingAudio {
-            requests: vec![AudioRequest::StopBgm; 4090],
+            requests: Some(vec![AudioRequest::StopBgm; 4090]),
         };
         assert!(host.stop_for_lifecycle(&mut full, true).is_err());
         assert_eq!(host.bgm.primary, b"bgm");

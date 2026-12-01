@@ -120,7 +120,7 @@
 "The comment has too many characters." = "コメントの文字数が上限を超えています。";
 "Some characters cannot be encoded in %@." = "%@ で表現できない文字が含まれています。";
 "The encoded comment exceeds the byte limit." = "エンコード後のバイト数が上限を超えています。";
-"Font must be at most 32 MiB." = "空でない 32 MiB 以下のフォントを選んでください。";
+"Font must be at most 256 MiB." = "空でない 256 MiB 以下のフォントを選んでください。";
 "Invalid OpenType font." = "有効な OpenType フォントではありません。";
 "Select a font in Fonts before playing." = "起動する前に「フォント」で書体を選んでください。";
 "Choose the individual game folder." = "個別のゲームフォルダを選択してください。";

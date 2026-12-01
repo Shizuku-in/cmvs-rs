@@ -63,7 +63,8 @@ void main() {
         }
         float alpha = div255(texel.a * p.v[0].z + 127.0);
         if ((flags & 4u) != 0u) {
-            uint green = uint(load(mask, ivec2(floor(inUv))).g);
+            vec2 scale = vec2(textureSize(mask, 0)) / vec2(textureSize(image, 0));
+            uint green = uint(load(mask, ivec2(floor(inUv * scale))).g);
             alpha = roundEven(alpha * p.v[6u + green / 4u][green % 4u]);
         }
         if ((flags & 8u) != 0u) {

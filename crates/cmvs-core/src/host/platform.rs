@@ -381,9 +381,9 @@ pub fn supported_render_mode(
     })
 }
 /// Headless backend that records requests and accepts explicit dialog answers and frames.
-#[derive(Default)]
 pub struct RecordingBackend {
     screen_size: crate::render::viewport::ScreenSize,
+    record: bool,
     requests: Vec<PlatformRequest>,
     bytes: usize,
     fullscreen: bool,
@@ -395,13 +395,46 @@ pub struct RecordingBackend {
     window_size: Option<[u32; 2]>,
     font_answers: std::collections::VecDeque<Option<Vec<u8>>>,
     font_dialogs: Vec<Vec<u8>>,
+    font_dialog_count: usize,
     text_answers: std::collections::VecDeque<Option<Vec<u8>>>,
     text_dialogs: Vec<TextDialogRequest>,
     message_answers: std::collections::VecDeque<bool>,
     default_message_answer: Option<bool>,
     message_dialogs: Vec<MessageDialogRequest>,
 }
+impl Default for RecordingBackend {
+    fn default() -> Self {
+        Self {
+            screen_size: Default::default(),
+            record: true,
+            requests: Vec::new(),
+            bytes: 0,
+            fullscreen: false,
+            aspect_mode: None,
+            aspect_scaling: None,
+            device_frame: None,
+            render_mode: 0,
+            high_quality_scaling: false,
+            window_size: None,
+            font_answers: Default::default(),
+            font_dialogs: Vec::new(),
+            font_dialog_count: 0,
+            text_answers: Default::default(),
+            text_dialogs: Vec::new(),
+            message_answers: Default::default(),
+            default_message_answer: None,
+            message_dialogs: Vec::new(),
+        }
+    }
+}
 impl RecordingBackend {
+    /// Headless backend with the same state and dialog answers, but no request or dialog history.
+    pub fn without_recording() -> Self {
+        Self {
+            record: false,
+            ..Self::default()
+        }
+    }
     pub fn set_screen_size(&mut self, size: crate::render::viewport::ScreenSize) {
         self.screen_size = size;
     }
@@ -432,6 +465,10 @@ impl RecordingBackend {
     pub fn font_dialogs(&self) -> &[Vec<u8>] {
         &self.font_dialogs
     }
+    /// Number of font dialogs handled so far, even when request recording is disabled.
+    pub fn font_dialog_count(&self) -> usize {
+        self.font_dialog_count
+    }
     pub fn answer_message_dialog(&mut self, accepted: bool) {
         self.message_answers.push_back(accepted);
     }
@@ -447,7 +484,7 @@ impl PlatformBackend for RecordingBackend {
         &mut self,
         request: &MessageDialogRequest,
     ) -> Result<MessageDialogResult, Box<dyn Error + Send + Sync>> {
-        if self.message_dialogs.len() >= 4096 {
+        if self.record && self.message_dialogs.len() >= 4096 {
             return Err("recorded message dialogs exceed research limits".into());
         }
         let accepted = self
@@ -455,7 +492,9 @@ impl PlatformBackend for RecordingBackend {
             .pop_front()
             .or(self.default_message_answer)
             .ok_or("recording backend has no scripted message dialog answer")?;
-        self.message_dialogs.push(request.clone());
+        if self.record {
+            self.message_dialogs.push(request.clone());
+        }
         Ok(if accepted {
             MessageDialogResult::Accepted
         } else {
@@ -466,14 +505,16 @@ impl PlatformBackend for RecordingBackend {
         &mut self,
         request: &TextDialogRequest,
     ) -> Result<TextDialogResult, Box<dyn Error + Send + Sync>> {
-        if self.text_dialogs.len() >= 4096 {
+        if self.record && self.text_dialogs.len() >= 4096 {
             return Err("recorded text dialogs exceed research limits".into());
         }
         let answer = self
             .text_answers
             .pop_front()
             .ok_or("recording backend has no scripted text dialog answer")?;
-        self.text_dialogs.push(request.clone());
+        if self.record {
+            self.text_dialogs.push(request.clone());
+        }
         Ok(match answer {
             Some(text) => TextDialogResult::Accepted(text),
             None => TextDialogResult::Cancelled,
@@ -530,14 +571,17 @@ impl PlatformBackend for RecordingBackend {
         &mut self,
         current: &[u8],
     ) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
-        if self.font_dialogs.len() >= 4096 {
+        if self.record && self.font_dialogs.len() >= 4096 {
             return Err("recorded font dialogs exceed research limits".into());
         }
         let answer = self
             .font_answers
             .pop_front()
             .ok_or("recording backend has no scripted font dialog answer")?;
-        self.font_dialogs.push(current.to_vec());
+        self.font_dialog_count += 1;
+        if self.record {
+            self.font_dialogs.push(current.to_vec());
+        }
         Ok(answer)
     }
     fn pixel_shader_major(&self) -> Result<u8, Box<dyn Error + Send + Sync>> {
@@ -567,23 +611,26 @@ impl PlatformBackend for RecordingBackend {
         if matches!(request, PlatformRequest::RenderMode(mode) if *mode > max_render_mode) {
             return Err("unsupported render mode".into());
         }
-        let size = match request {
-            PlatformRequest::FullscreenMonitor(_)
-            | PlatformRequest::Fullscreen(_)
-            | PlatformRequest::AspectMode(_)
-            | PlatformRequest::AspectScaling(_)
-            | PlatformRequest::RenderMode(_)
-            | PlatformRequest::WindowSize(_) => 0,
-            PlatformRequest::Title(bytes) => bytes.len(),
-            PlatformRequest::Cursor { bitmap, .. } => {
-                bitmap.as_ref().map_or(0, |b| b.width() * b.height() * 4)
+        if self.record {
+            let size = match request {
+                PlatformRequest::FullscreenMonitor(_)
+                | PlatformRequest::Fullscreen(_)
+                | PlatformRequest::AspectMode(_)
+                | PlatformRequest::AspectScaling(_)
+                | PlatformRequest::RenderMode(_)
+                | PlatformRequest::WindowSize(_) => 0,
+                PlatformRequest::Title(bytes) => bytes.len(),
+                PlatformRequest::Cursor { bitmap, .. } => {
+                    bitmap.as_ref().map_or(0, |b| b.width() * b.height() * 4)
+                }
+                PlatformRequest::Icon { bytes, .. } => bytes.len(),
+            };
+            if self.requests.len() >= 4096 || size > MAX_PAYLOAD - self.bytes {
+                return Err("recorded platform requests exceed research limits".into());
             }
-            PlatformRequest::Icon { bytes, .. } => bytes.len(),
-        };
-        if self.requests.len() >= 4096 || size > MAX_PAYLOAD - self.bytes {
-            return Err("recorded platform requests exceed research limits".into());
+            self.requests.push(request.clone());
+            self.bytes += size;
         }
-        self.requests.push(request.clone());
         if let PlatformRequest::Fullscreen(value) = request {
             self.fullscreen = *value;
         }
@@ -599,7 +646,6 @@ impl PlatformBackend for RecordingBackend {
         if let PlatformRequest::WindowSize(value) = request {
             self.window_size = Some(*value);
         }
-        self.bytes += size;
         Ok(())
     }
 }
@@ -1377,5 +1423,30 @@ mod tests {
                 assert_eq!(vm.state().system_integer(0), Some(expected));
             });
         }
+    }
+
+    #[test]
+    fn without_recording_discards_requests_and_dialogs_past_the_limit() {
+        let mut backend = RecordingBackend::without_recording();
+        backend.set_default_message_answer(Some(false));
+        let msg = MessageDialogRequest {
+            kind: MessageDialogKind::Alert,
+            caption: Vec::new(),
+            text: Vec::new(),
+        };
+        for _ in 0..4097 {
+            backend.apply(&PlatformRequest::Fullscreen(true)).unwrap();
+            assert_eq!(
+                backend.poll_message_dialog(&msg).unwrap(),
+                MessageDialogResult::Cancelled
+            );
+            backend.answer_font_dialog(None);
+            assert_eq!(backend.choose_font(b"face").unwrap(), None);
+        }
+        assert!(backend.fullscreen().unwrap());
+        assert_eq!(backend.font_dialog_count(), 4097);
+        assert!(backend.requests().is_empty());
+        assert!(backend.message_dialogs().is_empty());
+        assert!(backend.font_dialogs().is_empty());
     }
 }

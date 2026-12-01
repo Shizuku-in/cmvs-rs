@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-const MAX_FONT: usize = 32 * 1024 * 1024;
+use crate::MAX_FONT_BYTES;
 const MAX_FONT_FILES: usize = 8192;
 const MAX_MISSING_FACES: usize = 1024;
 const FACE_NOT_FOUND: FormatError =
@@ -247,9 +247,12 @@ impl FontLibrary {
                 .ok_or(FormatError("font directory unavailable"))?;
             let mut bytes = Vec::new();
             File::open(directory.join(std::str::from_utf8(face).expect("ASCII handle")))
-                .and_then(|file| file.take((MAX_FONT + 5) as u64).read_to_end(&mut bytes))
+                .and_then(|file| {
+                    file.take((MAX_FONT_BYTES + 5) as u64)
+                        .read_to_end(&mut bytes)
+                })
                 .map_err(|_| FormatError("cannot read imported font"))?;
-            if bytes.len() < 4 || bytes.len() > MAX_FONT + 4 || imported_key(&bytes) != face {
+            if bytes.len() < 4 || bytes.len() > MAX_FONT_BYTES + 4 || imported_key(&bytes) != face {
                 return Err(FormatError("invalid imported font data"));
             }
             let index = u32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
@@ -303,8 +306,8 @@ impl FontLibrary {
     }
     /// Keep an immutable font copy so game saves can resolve the same face later.
     pub fn import_file(&mut self, bytes: Vec<u8>, index: u32) -> Result<Vec<u8>, FormatError> {
-        if bytes.len() > MAX_FONT {
-            return Err(FormatError("font exceeds 32 MiB research limit"));
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FormatError("font exceeds 256 MiB limit"));
         }
         let font = Arc::new(
             FontVec::try_from_vec_and_index(bytes.clone(), index)
@@ -322,7 +325,10 @@ impl FontLibrary {
         if path.exists() {
             let mut existing = Vec::new();
             File::open(&path)
-                .and_then(|file| file.take((MAX_FONT + 5) as u64).read_to_end(&mut existing))
+                .and_then(|file| {
+                    file.take((MAX_FONT_BYTES + 5) as u64)
+                        .read_to_end(&mut existing)
+                })
                 .map_err(|_| FormatError("cannot check imported font"))?;
             if existing != stored {
                 return Err(FormatError("stored font handle conflict"));
@@ -425,10 +431,10 @@ impl FontLibrary {
 fn read_font(path: &Path, index: u32) -> Result<Arc<FontVec>, FormatError> {
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_FONT as u64 + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(MAX_FONT_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|_| FormatError("located font file cannot be read"))?;
-    if bytes.len() > MAX_FONT {
-        return Err(FormatError("font exceeds 32 MiB research limit"));
+    if bytes.len() > MAX_FONT_BYTES {
+        return Err(FormatError("font exceeds 256 MiB limit"));
     }
     FontVec::try_from_vec_and_index(bytes, index)
         .map(Arc::new)

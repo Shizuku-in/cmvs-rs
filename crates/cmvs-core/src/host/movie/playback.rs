@@ -68,11 +68,36 @@ impl MoviePlayback {
             let position = now.wrapping_sub(self.last_tick) % period;
             return Ok(position.wrapping_mul(rate) / 1000 / time);
         }
-        self.elapsed = self.elapsed.wrapping_add(if self.mode == 10 {
-            now.wrapping_sub(self.last_tick)
-        } else {
-            now.wrapping_sub(self.last_tick).min(1000)
-        });
+        if self.mode == 10 {
+            self.elapsed = self.elapsed.wrapping_add(now.wrapping_sub(self.last_tick));
+            self.last_tick = now;
+            let steps = self.elapsed.wrapping_mul(rate) / 1000 / time;
+            self.elapsed = self
+                .elapsed
+                .wrapping_sub(1000u32.wrapping_mul(steps).wrapping_mul(time) / rate);
+            if steps == 0 {
+                return Ok(frame);
+            }
+            let end = self.segments[self.current].end;
+            if frame >= end {
+                self.active = false;
+                self.paused = true;
+                return Ok(frame);
+            }
+            if self.stop_frame != 0 && frame <= self.stop_frame && self.stop_frame < end {
+                return Ok(frame + steps.min(self.stop_frame - frame));
+            }
+            let to_end = end - frame;
+            if steps > to_end {
+                self.active = false;
+                self.paused = true;
+                return Ok(end);
+            }
+            return Ok(frame + steps);
+        }
+        self.elapsed = self
+            .elapsed
+            .wrapping_add(now.wrapping_sub(self.last_tick).min(1000));
         self.last_tick = now;
         let steps = self.elapsed.wrapping_mul(rate) / 1000 / time;
         if steps > 65536 {
@@ -85,13 +110,7 @@ impl MoviePlayback {
         for _ in 0..steps {
             let key = self.segments[self.current];
             if target < key.end {
-                if self.mode != 10 || self.stop_frame == 0 || target != self.stop_frame {
-                    target = target.wrapping_add(1);
-                }
-            } else if self.mode == 10 {
-                self.active = false;
-                self.paused = true;
-                break;
+                target = target.wrapping_add(1);
             } else if let Some(next) = self.pending.take() {
                 self.current = next;
                 let start = self.segments[next].start;
@@ -435,6 +454,24 @@ mod tests {
         assert_eq!(p.advance(2000, 2, [0, 15, 1]).unwrap(), 2);
         p.stop_frame = 0;
         assert_eq!(p.advance(2067, 2, [0, 15, 1]).unwrap(), 3);
+    }
+    #[test]
+    fn mode_ten_advances_large_time_jumps_without_a_step_cap() {
+        // 1 hour at 60 fps = 216,000 steps (> 65,536).
+        let mut p = MoviePlayback::new(0, 30);
+        p.mode = 10;
+        p.active = true;
+        assert_eq!(p.advance(3_600_000, 0, [0, 60, 1]).unwrap(), 30);
+        assert!(!p.active);
+        assert!(p.paused);
+
+        let mut held = MoviePlayback::new(0, 30);
+        held.mode = 10;
+        held.stop_frame = 5;
+        held.active = true;
+        assert_eq!(held.advance(3_600_000, 0, [0, 60, 1]).unwrap(), 5);
+        assert!(held.active);
+        assert!(!held.paused);
     }
     #[test]
     fn frame_clock_wrap_clamp_and_fractional_remainder_match_unsigned_arithmetic() {

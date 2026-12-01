@@ -419,7 +419,7 @@ fn external_route_saves_every_snapshot_and_plays_on_after_loads() {
     run.set_record_text(true);
     let bindings = KeyBindings::parse(&fs::read_to_string(root.join("key.cfg")).unwrap()).unwrap();
     let mut codes = CodeInput::default();
-    let mut backend = RecordingBackend::default();
+    let mut backend = RecordingBackend::without_recording();
     let (mut phase, mut point) = (0, [-1, -1]);
     let (mut choices, mut choice_idle, mut choice_step) = (0, None::<u32>, 0);
     let (mut yields, mut last_input, mut system_saved) = (0u64, 0u64, false);
@@ -432,13 +432,7 @@ fn external_route_saves_every_snapshot_and_plays_on_after_loads() {
             run.steps()
         )
     };
-    for iteration in 0..1_000_000_000u64 {
-        // The recording backends keep at most 4096 requests; every load sets the title.
-        if iteration % 100_000 == 0 {
-            run.set_audio_backend(Box::new(cmvs_core::host::audio::RecordingAudio::default()))
-                .unwrap();
-            backend = RecordingBackend::default();
-        }
+    for _ in 0..1_000_000_000u64 {
         let at_title = run.machine().current_name() == b"menu.ps3" && run.machine().pc() == 0x38f00;
         if at_title && system_saved {
             println!(

@@ -1,6 +1,6 @@
 use crate::Result;
 use cmvs_core::format::digest::{sha256, to_hex};
-use cmvs_font::font::FontRenderer;
+use cmvs_font::{MAX_FONT_BYTES, font::FontRenderer};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -9,16 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_FONT: usize = 32 << 20;
 pub const MAX_REFERENCE: u64 = 4096;
 
 pub fn read_file(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_FONT as u64 + 1)
+        .take(MAX_FONT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FONT {
-        return Err("font exceeds 32 MiB research limit".into());
+    if bytes.len() > MAX_FONT_BYTES {
+        return Err("font exceeds 256 MiB limit".into());
     }
     Ok(bytes)
 }

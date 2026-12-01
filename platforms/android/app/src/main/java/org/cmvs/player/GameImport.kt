@@ -124,7 +124,7 @@ internal object GameImport {
         val path = "fonts/font-${UUID.randomUUID()}"
         val file = File(context.filesDir, path)
         try {
-            copy(context, uri, file, cancelled, 32L * 1024 * 1024)
+            copy(context, uri, file, cancelled, 256L * 1024 * 1024)
             return Imported(path, name(context, uri))
         } catch (e: Exception) {
             remove(file)
@@ -152,7 +152,7 @@ internal object GameImport {
                     if (count == -1) break
                     check(cancelled)
                     total += count
-                    if (total > limit) throw IOException("字体文件不能超过 32 MiB")
+                    if (total > limit) throw IOException("字体文件不能超过 256 MiB")
                     if (target.parentFile!!.usableSpace < count + 16L * 1024 * 1024) throw IOException("存储空间不足")
                     output.write(buffer, 0, count)
                 }

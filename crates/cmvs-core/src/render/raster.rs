@@ -366,8 +366,7 @@ impl RgbaImage {
     /// Nearest-neighbor, centered aspect fit over 0x00RRGGBB; not CMVS scene blending.
     pub fn draw_fit(&self, target: &mut [u32], width: u32, height: u32) -> Result<(), FormatError> {
         let size = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || size > MAX_PAYLOAD as u64 / 4 || size != target.len() as u64
-        {
+        if width == 0 || height == 0 || size != target.len() as u64 {
             return Err(FormatError("invalid preview surface dimensions"));
         }
         let mut w = u64::from(width);

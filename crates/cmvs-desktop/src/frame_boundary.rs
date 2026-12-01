@@ -41,7 +41,7 @@ mod external {
         run.set_glyph_metrics(font.metrics());
         let bindings = KeyBindings::parse(&std::fs::read_to_string(root.join("key.cfg"))?)?;
         let mut codes = CodeInput::default();
-        let mut backend = RecordingBackend::default();
+        let mut backend = RecordingBackend::without_recording();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle().with_env());
         let (mut gpu, adapter) = Renderer::new(&instance, None)?;
@@ -50,11 +50,7 @@ mod external {
         let (mut loaded, mut click_frame, mut point, mut checked, mut partial, mut old_errors) =
             (false, 0u32, [-1, -1], 0u32, 0u32, 0u32);
         let mut menu_frames = 0;
-        for iteration in 0u64..8_000_000 {
-            if iteration.is_multiple_of(100_000) {
-                run.set_audio_backend(Box::new(cmvs_core::host::audio::RecordingAudio::default()))?;
-                backend = RecordingBackend::default();
-            }
+        for _ in 0u64..8_000_000 {
             if !loaded
                 && run.machine().current_name() == b"menu.ps3"
                 && run.machine().pc() == 0x38f00

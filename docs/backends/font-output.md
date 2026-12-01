@@ -2,7 +2,7 @@
 
 `cmvs-font` 负责字体文件、名称解析、字形度量、光栅化与缓存；`cmvs-core` 负责脚本排版、换行、注音、逐字显现和等待。桌面通过 `--font <字体文件>` 启用绘制，TTC 集合可用 `--font-face <索引>` 选择，默认 0。完整命令见[运行指南](../guides/running.md)。
 
-字体文件最大 32 MiB。`--font-face` 不能单独使用，`--font` 与 `--record-text` 互斥；后者只生成字形记录。不提供两者时保留文字输出屏障。支持 Shift-JIS、GBK 和 UTF-8，编码必须与引擎扫描、字体度量一致，见[文本编码](text-encoding.md)。
+字体文件最大 256 MiB。`--font-face` 不能单独使用，`--font` 与 `--record-text` 互斥；后者只生成字形记录。不提供两者时保留文字输出屏障。支持 Shift-JIS、GBK 和 UTF-8，编码必须与引擎扫描、字体度量一致，见[文本编码](text-encoding.md)。
 
 ## 合成
 

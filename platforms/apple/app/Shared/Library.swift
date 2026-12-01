@@ -158,7 +158,7 @@ struct FontFace: Identifiable, Codable, Hashable {
 
     static func read(_ url: URL, file: String, system: Bool = false, using api: Bridge = Bridge()) throws -> [Self] {
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size > 0, size <= 32 << 20 else { throw PlayerError("Font must be at most 32 MiB.") }
+        guard size > 0, size <= 256 << 20 else { throw PlayerError("Font must be at most 256 MiB.") }
         let entries = try Inspected.read(url, using: api)
         let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] ?? []
         var byName = [String: CTFont]()
@@ -454,9 +454,9 @@ func scoped<T>(_ url: URL, _ action: () throws -> T) rethrows -> T {
         try scoped(source) {
             let input = try FileHandle(forReadingFrom: source)
             defer { try? input.close() }
-            let limit = 32 << 20
+            let limit = 256 << 20
             let data = try input.read(upToCount: limit + 1) ?? Data()
-            guard !data.isEmpty, data.count <= limit else { throw PlayerError("Font must be at most 32 MiB.") }
+            guard !data.isEmpty, data.count <= limit else { throw PlayerError("Font must be at most 256 MiB.") }
             var compared = Set<String>()
             for face in existing where face.bytes == data.count && compared.insert(face.file).inserted {
                 if (try? Data(contentsOf: face.url)) == data { return existing.filter { $0.file == face.file } }

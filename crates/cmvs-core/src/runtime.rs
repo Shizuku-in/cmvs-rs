@@ -43,7 +43,7 @@
 //! for decoded full-screen movies. A complete player with fonts and frame composition
 //! is available through `cmvs-host::Player`.
 //! Configure font metrics, audio output, and MGV decoding before commands need them.
-//! The default audio backend records requests without playing them.
+//! The default audio backend silently discards requests.
 //!
 //! # Stops and errors
 //!
@@ -401,7 +401,7 @@ pub enum SaveStorage {
 
 /// Initialization choices applied before the first VM step.
 ///
-/// Defaults use Shift-JIS, read-only save access, recording audio, and snapshot capture.
+/// Defaults use Shift-JIS, read-only save access, silent audio, and snapshot capture.
 /// Hosts install audio, font metrics, and MGV decoders separately, or use `cmvs-host::Player`
 /// for a player that configures those services.
 #[derive(Default)]
@@ -557,7 +557,7 @@ impl Runtime {
     /// Create a session using Shift-JIS text and the identified game's profile.
     ///
     /// `root` is the game directory and `virtual_tick` initializes the callback clock.
-    /// Uses recording audio and [`SnapshotPolicy::Capture`]. Configure output services
+    /// Uses silent audio and [`SnapshotPolicy::Capture`]. Configure output services
     /// and a writable save profile before ticking. Returns errors from script
     /// validation, configuration, or resource initialization.
     /// Use [`Self::with_options`] to select save storage and other initialization choices.
@@ -700,10 +700,10 @@ impl Runtime {
             // Explicit research seed, like the virtual tick; the original seeds from timeGetTime.
             random: CrtRandom::new(0),
             audio,
-            audio_backend: Box::new(RecordingAudio::default()),
+            audio_backend: Box::new(RecordingAudio::without_recording()),
             steps: 0,
             since_yield: 0,
-            yield_watchdog: 1_000_000,
+            yield_watchdog: u64::MAX,
             host_capture: false,
             capture_due: false,
             main_barrier: false,
@@ -1258,11 +1258,12 @@ impl Runtime {
         self.system_output = Some(SystemOutput::Profile(profile));
         Ok(())
     }
-    /// Limit VM steps between yields; the default is 1,000,000.
+    /// Limit VM steps between yields; disabled by default (`u64::MAX`).
     ///
     /// Once the limit is reached, [`Self::tick`] returns an error without stepping.
-    /// This host watchdog does not limit total session steps. Hosts must also use
-    /// a per-frame instruction budget to keep their event loop responsive.
+    /// This opt-in watchdog does not limit total session steps. Interactive hosts
+    /// should use a per-frame instruction budget ([`FrameBudget`]) instead, since
+    /// backlog jumps can legitimately replay whole chapters before yielding.
     pub fn set_yield_watchdog(&mut self, steps: u64) {
         self.yield_watchdog = steps;
     }

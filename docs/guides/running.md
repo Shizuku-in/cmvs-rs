@@ -24,7 +24,7 @@ cargo run --offline --release --features desktop --bin cmvs-desktop -- \
 | GPU 渲染 | `wgpu-renderer` | `--renderer wgpu` |
 | 原生音频与 GPU | `wgpu-renderer,audio-output` | `--renderer wgpu --audio native` |
 
-默认记录音频请求并使用 CPU 渲染。设备要求和后端限制见[音频输出](../backends/audio-output.md)与 [wgpu 后端](../backends/wgpu.md)。
+桌面播放器默认静音，使用 CPU 渲染。设备要求和后端限制见[音频输出](../backends/audio-output.md)与 [wgpu 后端](../backends/wgpu.md)。
 
 ## 独立用户目录
 

@@ -368,18 +368,19 @@ fn creation_rejects_missing_objects_masks_and_arguments_transactionally() {
 }
 
 #[test]
-fn render_rejects_masks_on_cropped_images() {
+fn cropped_mask_uses_the_source_offset_through_completion() {
     let mut code = vec![];
     object(&mut code, 3);
-    command(&mut code, 0x2044, &[3, u32::MAX, 0, 0, 1, 1]);
+    command(&mut code, 0x2044, &[3, u32::MAX, 1, 0, 1, 1]);
     transition(&mut code, 3, 100, 1);
     let script = script(&code);
     let mut vm = Machine::new(&script).unwrap();
     let mut scene = SceneHost::default();
     run(&mut vm, &mut scene, 6);
-    assert!(scene_render::render(&scene, 2, 1).is_err());
-    scene.advance_frame(100);
-    assert!(scene_render::render(&scene, 2, 1).is_ok());
+    scene.advance_frame(75);
+    assert_eq!(alphas(&scene), [128, 0]);
+    scene.advance_frame(25);
+    assert_eq!(alphas(&scene), [255, 0]);
 }
 
 /// 0x2234: the +4648 channel with the same arguments as 0x222a.

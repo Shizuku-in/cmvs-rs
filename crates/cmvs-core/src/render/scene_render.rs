@@ -216,23 +216,6 @@ fn order(words: &[u32; 22]) -> f32 {
     words[10] as i32 as f32
 }
 
-/// The transition samples the second texture at the source image's texel coordinates.
-fn check_mask_rect(
-    image: &ObjectImage,
-    rect: [i64; 4],
-    mask: &MaskTransition,
-) -> Result<(), FormatError> {
-    let [w, h] = [image.pixels.width(), image.pixels.height()];
-    if rect != [0, 0, i64::from(w), i64::from(h)]
-        || [mask.mask.pixels.width(), mask.mask.pixels.height()] != [w, h]
-    {
-        return Err(FormatError(
-            "mask transition on a cropped or differently sized image is not verified",
-        ));
-    }
-    Ok(())
-}
-
 /// Builds an image layer, or None when the object draws nothing (empty rect, zero alpha).
 fn image_layer<'a>(
     image: &'a ObjectImage,
@@ -246,9 +229,6 @@ fn image_layer<'a>(
     let [sx, sy, w, h] = [2, 3, 4, 5].map(|i| i64::from(words[i] as i16));
     if w <= 0 || h <= 0 || alpha <= 0 {
         return Ok(None);
-    }
-    if let Some(mask) = mask {
-        check_mask_rect(image, [sx, sy, w, h], mask)?;
     }
     let scale = [words[18], words[19]].map(f32::from_bits);
     // 0x140022500 divides the signed hundredths by 100.0f; only a zero angle skips rotation.
@@ -659,9 +639,6 @@ fn projected_layer<'a>(
         return Ok(None);
     }
     let mask = slot.and_then(|slot| scene.mask_on(slot));
-    if let Some(mask) = mask {
-        check_mask_rect(image, [sx, sy, w, h], mask)?;
-    }
     let blend = blend(words, image, i64::from(alpha), mask.is_some())?;
     let blend = if mask.is_none() && draw.texture_subtract != 0 {
         blend.subtract_white()
@@ -1554,14 +1531,36 @@ fn put(target: &mut [u8], source: [u8; 3], alpha: u32, blend: Blend) {
     }
 }
 
-fn transition_alpha(mask: &MaskTransition, [tx, ty]: [f32; 2], alpha: u32) -> u32 {
-    // Like the shared GPU shader, point-sample the mask at floor(source UV).
-    let mw = i64::from(mask.mask.pixels.width());
-    let mh = i64::from(mask.mask.pixels.height());
-    let mx = ((tx + 0.5).floor() as i64).clamp(0, mw - 1);
-    let my = ((ty + 0.5).floor() as i64).clamp(0, mh - 1);
-    let green = mask.mask.pixels.pixels()[((my * mw + mx) * 4 + 1) as usize];
-    (alpha as f32 * mask.coverage(green)).round() as u32
+/// Samples the mask at the source image's normalized UV, including the crop offset.
+struct TransitionSampler<'a> {
+    pixels: &'a [u8],
+    size: [usize; 2],
+    scale: [f32; 2],
+    coverage: [f32; 256],
+}
+
+impl<'a> TransitionSampler<'a> {
+    fn new(image: &ObjectImage, mask: &'a MaskTransition) -> Self {
+        let texture = &mask.mask.pixels;
+        let mut coverage = [0.0; 256];
+        mask.fill_coverage(&mut coverage);
+        Self {
+            pixels: texture.pixels(),
+            size: [texture.width() as usize, texture.height() as usize],
+            // Chrono Clock 0x1400201ea..0x140020222 copies the same UV to both texture stages.
+            scale: [
+                texture.width() as f32 / image.pixels.width() as f32,
+                texture.height() as f32 / image.pixels.height() as f32,
+            ],
+            coverage,
+        }
+    }
+
+    fn alpha(&self, uv: [f32; 2], alpha: u32) -> u32 {
+        let [x, y] = [0, 1].map(|i| ((uv[i] * self.scale[i]) as usize).min(self.size[i] - 1));
+        let green = self.pixels[(y * self.size[0] + x) * 4 + 1];
+        (alpha as f32 * self.coverage[usize::from(green)]).round() as u32
+    }
 }
 
 /// Bilinear sampling (cmvs.cfg TEXTURE_MIN/MAG_FILTER = 1 selects D3DTEXF_LINEAR in
@@ -1579,6 +1578,7 @@ fn draw_projected<const WRAP: bool>(
     shading: (Blend, Option<&MaskTransition>),
 ) {
     let (blend, mask) = shading;
+    let mask = mask.map(|m| TransitionSampler::new(image, m));
     let step = [w as f32 / (right - left), h as f32 / (bottom - top)];
     let span = |from: f32, to: f32, limit: u32| {
         let limit = limit as f32;
@@ -1595,7 +1595,9 @@ fn draw_projected<const WRAP: bool>(
             let tx = sx as f32 + (x as f32 - left) * step[0] - 0.5;
             let texel = bilinear_address::<WRAP>(image, tx, ty);
             let alpha = (u32::from(texel[3]) * opacity + 127) / 255;
-            let alpha = mask.map_or(alpha, |mask| transition_alpha(mask, [tx, ty], alpha));
+            let alpha = mask
+                .as_ref()
+                .map_or(alpha, |mask| mask.alpha([tx + 0.5, ty + 0.5], alpha));
             let dst = ((y * i64::from(width) + x) * 4) as usize;
             put(
                 &mut pixels[dst..dst + 3],
@@ -1647,6 +1649,7 @@ fn draw_rotated(
     opacity: u32,
     (blend, mask): (Blend, Option<&MaskTransition>),
 ) {
+    let mask = mask.map(|m| TransitionSampler::new(image, m));
     let [u0, v0, u1, v1] = [sx, sy, sx + w, sy + h].map(f64::from);
     let texture = [[u0, v0], [u1, v0], [u0, v1], [u1, v1]];
     let point = corners.map(|[x, y]| [f64::from(x), f64::from(y)]);
@@ -1697,7 +1700,9 @@ fn draw_rotated(
                 });
                 let texel = bilinear(image, tx, ty);
                 let alpha = (u32::from(texel[3]) * opacity + 127) / 255;
-                let alpha = mask.map_or(alpha, |mask| transition_alpha(mask, [tx, ty], alpha));
+                let alpha = mask
+                    .as_ref()
+                    .map_or(alpha, |mask| mask.alpha([tx + 0.5, ty + 0.5], alpha));
                 let dst = ((y * i64::from(width) + x) * 4) as usize;
                 put(
                     &mut pixels[dst..dst + 3],
@@ -2022,12 +2027,7 @@ fn draw(pixels: &mut [u8], width: u32, height: u32, layer: Layer<'_>) {
             return;
         }
     }
-    // Shader factor per mask green byte; the float result is rounded into the 8-bit alpha,
-    // so pixels approximate rather than match the device's blending.
-    let shade = mask.map(|mask| {
-        let coverage: [f32; 256] = std::array::from_fn(|green| mask.coverage(green as u8));
-        (mask.mask.pixels.pixels(), coverage)
-    });
+    let mask = mask.map(|m| TransitionSampler::new(image, m));
     for y in top.max(0)..(top + h).min(i64::from(height)) {
         for x in left.max(0)..(left + w).min(i64::from(width)) {
             // Scene queues set D3DTADDRESS_CLAMP. Preserve the quad and clamp its
@@ -2038,9 +2038,11 @@ fn draw(pixels: &mut [u8], width: u32, height: u32, layer: Layer<'_>) {
             let dst = ((y * i64::from(width) + x) * 4) as usize;
             let p = &image.pixels.pixels()[src..src + 4];
             let mut alpha = (u32::from(p[3]) * opacity + 127) / 255;
-            if let Some((texture, coverage)) = &shade {
-                // Same size and coordinates as the image, so the same texel.
-                alpha = (alpha as f32 * coverage[usize::from(texture[src + 1])]).round() as u32;
+            if let Some(mask) = &mask {
+                alpha = mask.alpha(
+                    [(sx + x - left) as f32 + 0.5, (sy + y - top) as f32 + 0.5],
+                    alpha,
+                );
             }
             if let Some(texture) = screen_mask {
                 alpha = screen_mask_alpha(texture, [width, height], [x, y], alpha);
@@ -2739,7 +2741,7 @@ mod scale_tests {
     #[test]
     fn logical_mask_scales_geometry_and_keeps_source_space_mask_samples() {
         let image = ObjectImage {
-            pixels: RgbaImage::new(2, 1, [255, 0, 0, 255].repeat(2)).unwrap(),
+            pixels: RgbaImage::new(4, 1, [255, 0, 0, 255].repeat(4)).unwrap(),
             ..image()
         };
         let mask = MaskTransition {
@@ -2754,7 +2756,7 @@ mod scale_tests {
             },
         };
         let mut words = DrawState::default().words;
-        words[4..6].copy_from_slice(&[2, 1]);
+        words[2..6].copy_from_slice(&[1, 0, 2, 1]);
         let layer = image_layer(&image, &words, [0, 0], 180, Some(&mask), None, 2.0)
             .unwrap()
             .unwrap();

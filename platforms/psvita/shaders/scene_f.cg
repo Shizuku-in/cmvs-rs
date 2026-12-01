@@ -52,7 +52,8 @@ float4 main(
     float alpha = div255(texel.a * v[0].z + 127.0);
     if (has(flags, 4.0)) {
         // Coverage per green value: entry g is component g % 4 of v[6 + g / 4].
-        float green = load(mask, dims[0].zw, floor(uv), wrap).g;
+        float2 scale = dims[0].zw / dims[0].xy;
+        float green = load(mask, dims[0].zw, floor(uv * scale), wrap).g;
         float entry = floor(green / 4.0 + 0.1);
         float lane = green - entry * 4.0;
         float4 pick = float4(lane == 0.0, lane == 1.0, lane == 2.0, lane == 3.0);

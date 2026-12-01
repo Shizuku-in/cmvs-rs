@@ -120,7 +120,7 @@
 "The comment has too many characters." = "注释超出字数限制。";
 "Some characters cannot be encoded in %@." = "%@ 无法表示注释中的部分字符。";
 "The encoded comment exceeds the byte limit." = "编码后的注释超出字节数限制。";
-"Font must be at most 32 MiB." = "字体文件不能为空或超过 32 MiB。";
+"Font must be at most 256 MiB." = "字体文件不能为空或超过 256 MiB。";
 "Invalid OpenType font." = "无效的 OpenType 字体。";
 "Select a font in Fonts before playing." = "请先在「字体」页选择字体，再启动游戏。";
 "Choose the individual game folder." = "请选择单个游戏的根目录。";

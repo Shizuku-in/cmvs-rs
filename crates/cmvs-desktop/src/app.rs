@@ -294,9 +294,6 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        if u64::from(size.width) * u64::from(size.height) > 16 * 1024 * 1024 {
-            return Err("desktop surface exceeds research pixel limit".into());
-        }
         let (aspect_mode, filter) = if self.preview_image.is_some() {
             (1, ScaleFilter::Nearest)
         } else {
@@ -379,8 +376,8 @@ impl App {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        if u64::from(size.width) * u64::from(size.height) > 16 * 1024 * 1024 {
-            return Err("desktop surface exceeds research pixel limit".into());
+        if u64::from(size.width) * u64::from(size.height) > 64 * 1024 * 1024 {
+            return Err("desktop software surface exceeds pixel limit".into());
         }
         let surface = self.surface.as_mut().ok_or("no surface")?;
         surface.resize(w, h).map_err(|e| e.to_string())?;

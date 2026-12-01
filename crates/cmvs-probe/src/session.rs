@@ -1,5 +1,5 @@
-//! One headless run with fixed seed, virtual frame time, recording backends and an isolated
-//! user directory. The game root is only read.
+//! One headless run with a fixed seed, virtual frame time and an isolated user directory.
+//! The game root is only read.
 use crate::{
     device::{Action, Device, Frame},
     json::Json,
@@ -8,10 +8,9 @@ use crate::{
     target::{Target, cap},
 };
 use cmvs_core::{
-    format::digest::Sha256, host::audio::RecordingAudio, host::input::CodeInput,
-    host::input::KeyBindings, host::platform::RecordingBackend, profile::GateErrorKind,
-    runtime::Runtime, runtime::RuntimeEvent, runtime::RuntimeOptions, runtime::SaveStorage,
-    runtime::SnapshotPolicy,
+    format::digest::Sha256, host::input::CodeInput, host::input::KeyBindings,
+    host::platform::RecordingBackend, profile::GateErrorKind, runtime::Runtime,
+    runtime::RuntimeEvent, runtime::RuntimeOptions, runtime::SaveStorage, runtime::SnapshotPolicy,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -222,7 +221,7 @@ impl<'a> Session<'a> {
             }
         }
         run.set_random_seed(options.seed);
-        let mut backend = RecordingBackend::default();
+        let mut backend = RecordingBackend::without_recording();
         backend.set_screen_size(
             cmvs_core::render::viewport::ScreenSize::new(run.screen_size())
                 .map_err(|e| e.to_string())?,
@@ -439,8 +438,8 @@ impl<'a> Session<'a> {
                     return Err(self.stop(stop));
                 }
             };
-            if self.backend.font_dialogs().len() > self.dialogs {
-                self.dialogs = self.backend.font_dialogs().len();
+            if self.backend.font_dialog_count() > self.dialogs {
+                self.dialogs = self.backend.font_dialog_count();
                 self.backend.answer_font_dialog(None);
                 self.event("font-dialog-cancelled", Json::Null);
             }
@@ -481,13 +480,6 @@ impl<'a> Session<'a> {
             }
         }
         self.yields += 1;
-        // The recording backend keeps a bounded request log; a fresh one per hundred frames
-        // keeps long runs under its limit. Audio state itself lives in the core host.
-        if self.yields.is_multiple_of(100) {
-            self.run
-                .set_audio_backend(Box::new(RecordingAudio::default()))
-                .map_err(|e| Stop::Error(e.to_string()))?;
-        }
         let advanced = if self.render_frames {
             self.run.advance_playback(self.frame_ms)
         } else {

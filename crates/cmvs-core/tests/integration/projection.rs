@@ -456,14 +456,10 @@ fn unverified_projection_paths_fail_explicitly() {
     projected(&mut base, 1, 0, [0.0, 0.0, 10.0], 10.0);
     let (scene, _) = build(&base);
     assert!(scene_render::render(&scene, 8, 4).is_err());
-    let variants: [&[(u16, &[u32])]; 4] = [
+    let variants: [&[(u16, &[u32])]; 3] = [
         &[(0x205f, &[0, 1])],
         &[(0x209c, &[0, 1])],
         &[(0x2022, &[1, 0]), (0x2040, &[1])],
-        &[
-            (0x2044, &[1, u32::MAX, 0, 0, 1, 1]),
-            (0x222a, &[12, 1, 100, 50, 1]),
-        ],
     ];
     for extra in variants {
         let mut code = base.clone();
