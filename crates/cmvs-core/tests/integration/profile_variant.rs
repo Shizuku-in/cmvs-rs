@@ -171,10 +171,21 @@ fn inspected_early_queries_use_the_down_edge_and_extra_actions_can_be_consumed()
 #[test]
 fn font_cells_bindings_are_limited_to_the_inspected_commands() {
     let remake = Registry::builtin().profile("cmvs-20221105").unwrap();
+    assert_eq!(
+        remake.semantics(0x2a2),
+        Semantics::Variant(VariantId::FallingBillboards)
+    );
     for command in [0x2a8, 0x2ae] {
         assert_eq!(
             remake.semantics(command),
             Semantics::Variant(VariantId::Fragments)
+        );
+    }
+    let seishunf = Registry::builtin().profile("cmvs-20190405").unwrap();
+    for command in [0x2a6, 0x330, 0x331, 0x332] {
+        assert_eq!(
+            seishunf.semantics(command),
+            Semantics::Variant(VariantId::CollisionParticles)
         );
     }
     for (id, hash) in [

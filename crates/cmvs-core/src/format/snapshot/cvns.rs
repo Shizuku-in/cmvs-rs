@@ -282,6 +282,11 @@ fn charge_pixels(budget: &mut usize, width: u32, height: u32) -> Result<usize, F
         .checked_mul(height as usize)
         .and_then(|p| p.checked_mul(4))
         .ok_or(FormatError("CVNS snapshot image byte size overflow"))?;
+    if bytes > crate::MAX_PAYLOAD {
+        return Err(FormatError(
+            "CVNS snapshot image exceeds single-image limit",
+        ));
+    }
     *budget = budget
         .checked_sub(bytes)
         .ok_or(FormatError("CVNS snapshot image allocation exceeds budget"))?;
@@ -2398,5 +2403,52 @@ mod tests {
         let mut bad = encoded.clone();
         bad[0] ^= 0xff;
         assert!(CvnsSnapshot::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn cvns_restore_enforces_per_image_cap_while_allowing_multilayer_budget() {
+        use super::super::RESTORE_PIXELS;
+
+        struct NoImages;
+        impl ImageSource for NoImages {
+            fn read(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+                panic!("blank CVNS layer must not read external assets");
+            }
+        }
+
+        // A single 8192x4096 blank layer is 128 MiB: under RESTORE_PIXELS (256 MiB)
+        // and MAX_DIM (16384), but above MAX_PAYLOAD (64 MiB). It must fail before
+        // allocating any pixel buffer.
+        let oversized = SavedCvnsLayer {
+            source: SavedLayerPixels::BlankFill {
+                width: 8192,
+                height: 4096,
+                color: 0x0011_2233,
+            },
+            dx: 0,
+            dy: 0,
+            use_alpha: false,
+            filter_mode: 0,
+            filter_arg: 0,
+            monochrome: 0,
+            hsl_from: 0,
+            hsl_to: 0,
+            rgb_mul: 0,
+        };
+        let mut budget = RESTORE_PIXELS;
+        assert!(oversized.load(&mut NoImages, &mut budget, false).is_err());
+        assert_eq!(budget, RESTORE_PIXELS);
+        assert!(CvnsImageLayer::empty_rgba(8192, 4096, 0).is_err());
+
+        // Multiple layers each within MAX_PAYLOAD (16 MiB each) can still use the full
+        // aggregate RESTORE_PIXELS budget.
+        let mut multi_budget = RESTORE_PIXELS;
+        for _ in 0..5 {
+            assert_eq!(
+                charge_pixels(&mut multi_budget, 2048, 2048).unwrap(),
+                16 * 1024 * 1024
+            );
+        }
+        assert_eq!(multi_budget, RESTORE_PIXELS - 5 * 16 * 1024 * 1024);
     }
 }

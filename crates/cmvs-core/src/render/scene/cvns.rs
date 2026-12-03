@@ -44,6 +44,9 @@ fn empty_rgba(
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or("CVNS image buffer size overflow")?;
+    if count == 0 || count > crate::MAX_PAYLOAD {
+        return Err(crate::FormatError("CVNS image buffer exceeds size limit").into());
+    }
     let [r, g, b] = unpack_rgb(color);
     let mut pixels = vec![0u8; count];
     for chunk in pixels.as_chunks_mut::<4>().0 {

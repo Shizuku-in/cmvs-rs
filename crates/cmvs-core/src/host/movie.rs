@@ -463,7 +463,7 @@ pub struct MovieHost {
     mgv_factory: Option<Box<dyn crate::format::mgv::DecoderFactory>>,
     decode_frames: bool,
     scene_clock: u32,
-    /// Scene playback mode 15 (NATSUUTA 0x422fc0); other builds keep refusing it.
+    /// Scene playback mode 15 (HAROUSE 0x420470 / NATSUUTA 0x422fc0); other builds keep refusing it.
     clock_mode: bool,
     /// Decodes scene frames ahead on a worker thread once a host enables it.
     prefetch: Option<prefetch::ScenePrefetch>,
@@ -474,11 +474,17 @@ pub struct MovieHost {
 }
 
 impl MovieHost {
-    /// A host for the selected build: only NATSUUTA's clock-driven mode 15 is inspected.
+    /// A host for the selected build: clock-driven mode 15 is enabled for independently
+    /// inspected builds (HAROUSE 0x420470 / 0x420710, NATSUUTA 0x422fc0 / 0x423260).
     pub(crate) fn for_profile(profile: &crate::profile::EngineProfile) -> Self {
         Self {
-            clock_mode: profile.inspected_build()
-                == Some(crate::profile::InspectedBuild::Cmvs20100314),
+            clock_mode: matches!(
+                profile.inspected_build(),
+                Some(
+                    crate::profile::InspectedBuild::Cmvs20080719
+                        | crate::profile::InspectedBuild::Cmvs20100314
+                )
+            ),
             ..Self::default()
         }
     }
@@ -817,8 +823,8 @@ impl SceneRecord {
         body
     }
     /// The playback clock restarts at `now` with no elapsed time, as the reader sets it.
-    /// `clock_mode` admits NATSUUTA's mode 15, which its reader (0x423260) restores into
-    /// +48 after reopening the movie at frame 0 instead of the saved frame.
+    /// `clock_mode` admits mode 15 on independently inspected builds (HAROUSE 0x420710 /
+    /// NATSUUTA 0x423260), reopening the movie at frame 0 instead of the saved frame.
     fn decode(slot: u16, body: &[u8], now: u32, clock_mode: bool) -> Result<Self, &'static str> {
         if body.len() != SCENE_RECORD || body[..2] != [4, 0] {
             return Err("unsupported scene movie record");
@@ -1046,16 +1052,28 @@ mod tests {
     }
 
     #[test]
-    fn clock_mode_records_reopen_at_frame_zero_on_natsuuta_only() {
+    fn clock_mode_records_reopen_at_frame_zero_on_inspected_builds_only() {
         let mut record = record();
         record.playback.mode = 15;
         let body = record.encode();
         assert_eq!(body[286..290], 15u32.to_le_bytes());
         assert!(SceneRecord::decode(2, &body, 77, false).is_err());
         let mut expected = record;
-        // 0x423260: mode 15 opens at frame 0 and restarts the start tick (+0x104).
+        // HAROUSE 0x420710 / NATSUUTA 0x423260: mode 15 opens at frame 0 and restarts last_tick.
         expected.frame = 0;
         expected.playback.last_tick = 77;
         assert_eq!(SceneRecord::decode(2, &body, 77, true).unwrap(), expected);
+
+        let registry = crate::profile::Registry::builtin();
+        for id in ["cmvs-20080719", "cmvs-20100314"] {
+            let profile = registry.profile(id).unwrap();
+            assert!(MovieHost::for_profile(profile).clock_mode, "{id}");
+            let mut mutated = profile.clone();
+            for binary in &mut mutated.binaries {
+                binary.sha256 = [0; 32];
+            }
+            assert!(!MovieHost::for_profile(&mutated).clock_mode, "{id}");
+        }
+        assert!(!MovieHost::for_profile(registry.profile("cmvs-20160201").unwrap()).clock_mode);
     }
 }

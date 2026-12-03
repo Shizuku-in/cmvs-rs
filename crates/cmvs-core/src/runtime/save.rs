@@ -250,9 +250,11 @@ fn effect_layout_supported(profile: &crate::profile::EngineProfile) -> bool {
                 | InspectedBuild::Cmvs20100314
                 | InspectedBuild::Cmvs20110525
                 | InspectedBuild::Cmvs20120309
+                | InspectedBuild::Cmvs20130131
                 | InspectedBuild::Cmvs20160201
                 | InspectedBuild::Cmvs20171114
                 | InspectedBuild::Cmvs20171129
+                | InspectedBuild::Cmvs20190405
                 | InspectedBuild::Cmvs20211006
                 | InspectedBuild::Cmvs20221105
         )
@@ -287,9 +289,23 @@ fn effect_record_supported(profile: &crate::profile::EngineProfile, body: &[u8])
         }
         Some(InspectedBuild::Cmvs20080903) => body.get(..4) == Some(&[1, 0, 4, 0]),
         _ if body.get(..4) == Some(&[1, 0, 4, 0]) => false,
-        // The native type-8 writer emits only this header; its reader discards it.
-        Some(InspectedBuild::Cmvs20221105) => {
-            body == [1, 0, 8, 0] || body.get(..4) == Some(&[1, 0, 5, 0])
+        // Independently inspected x64 0x800 effect writers/readers:
+        // - HAPYMAHER (0x1400370f0 / 0x140037220, getter 0x140044be0, loaders 0x140046da0 / 0x140043cf0)
+        // - HAPYMAHER RE (0x140052170 / 0x140052a40, getter 0x1400608e0, loaders 0x140060820 / 0x14005d860)
+        // Types 2 and 5 write 60-byte creation templates (6 words + 32-byte name), and type 8
+        // writes a 4-byte header that the native reader discards. Uninspected/unbound types stay rejected.
+        Some(InspectedBuild::Cmvs20130131 | InspectedBuild::Cmvs20221105) => {
+            body == [1, 0, 8, 0]
+                || body.len() == 60 && matches!(body.get(..4), Some([1, 0, 2 | 5, 0]))
+        }
+        // SEISHUNF (0x140052240 / 0x140052b10, getter 0x1400609a0, loaders 0x1400608e0 / 0x14005d8e0
+        // and collision type-6 loader 0x14005f100 / 0x14005f5d0 / 0x14005f580):
+        // types 2 and 5 write 60-byte templates, type 6 writes a 52-byte template (4 words + 32-byte name),
+        // and type 8 writes a 4-byte header that the native reader discards.
+        Some(InspectedBuild::Cmvs20190405) => {
+            body == [1, 0, 8, 0]
+                || body.len() == 60 && matches!(body.get(..4), Some([1, 0, 2 | 5, 0]))
+                || body.len() == 52 && body.get(..4) == Some(&[1, 0, 6, 0])
         }
         // These builds' type-5 writer/readers are independently inspected. Other
         // configurations still need their own runtime and snapshot evidence.
@@ -1670,9 +1686,11 @@ mod layout_tests {
                         | "cmvs-20080903"
                         | "cmvs-20110525"
                         | "cmvs-20120309"
+                        | "cmvs-20130131"
                         | "cmvs-20171114"
                         | "cmvs-20171129"
                         | "cmvs-20160201"
+                        | "cmvs-20190405"
                         | "cmvs-20211006"
                         | "cmvs-20221105"
                 )
@@ -1697,15 +1715,12 @@ mod layout_tests {
             "cmvs-20110525",
             "cmvs-20120309",
             "cmvs-20211006",
-            "cmvs-20221105",
         ] {
             let profile = registry.profile(id).unwrap();
             for kind in [2, 4, 5, 6, 8] {
                 assert_eq!(
                     effect_record_supported(profile, &[1, 0, kind, 0]),
-                    (id != "cmvs-20080903" && kind == 5)
-                        || (id == "cmvs-20221105" && kind == 8)
-                        || (id == "cmvs-20080903" && kind == 4)
+                    (id != "cmvs-20080903" && kind == 5) || (id == "cmvs-20080903" && kind == 4)
                 );
             }
             assert!(!effect_record_supported(profile, &[1, 0]));
@@ -1819,6 +1834,75 @@ mod layout_tests {
         }
         assert!(!effect_layout_supported(&changed));
         assert!(!effect_record_supported(&changed, &[1, 0, 8, 0]));
+    }
+
+    #[test]
+    fn inspected_x64_effect_records_require_exact_lengths_and_identity() {
+        let registry = crate::profile::Registry::builtin();
+        for id in ["cmvs-20130131", "cmvs-20190405", "cmvs-20221105"] {
+            let profile = registry.profile(id).unwrap();
+            assert!(effect_layout_supported(profile), "{id}");
+            for kind in [2u8, 5] {
+                let mut body = vec![0; 60];
+                body[..4].copy_from_slice(&[1, 0, kind, 0]);
+                assert!(effect_record_supported(profile, &body), "{id} kind {kind}");
+                assert!(
+                    !effect_record_supported(profile, &body[..59]),
+                    "{id} short kind {kind}"
+                );
+                body.push(0);
+                assert!(
+                    !effect_record_supported(profile, &body),
+                    "{id} long kind {kind}"
+                );
+                assert!(
+                    !effect_record_supported(profile, &[1, 0, kind, 0]),
+                    "{id} header-only kind {kind}"
+                );
+            }
+            let mut collision = vec![0; 52];
+            collision[..4].copy_from_slice(&[1, 0, 6, 0]);
+            assert_eq!(
+                effect_record_supported(profile, &collision),
+                id == "cmvs-20190405",
+                "{id} kind 6"
+            );
+            assert!(
+                !effect_record_supported(profile, &collision[..51]),
+                "{id} short kind 6"
+            );
+            collision.push(0);
+            assert!(
+                !effect_record_supported(profile, &collision),
+                "{id} long kind 6"
+            );
+            assert!(
+                !effect_record_supported(profile, &[1, 0, 6, 0]),
+                "{id} header-only kind 6"
+            );
+            assert!(
+                effect_record_supported(profile, &[1, 0, 8, 0]),
+                "{id} kind 8"
+            );
+            assert!(
+                !effect_record_supported(profile, &[1, 0, 8, 0, 0]),
+                "{id} trailing kind 8"
+            );
+            for (kind, len) in [(1u8, 60usize), (3, 52), (4, 60), (7, 52)] {
+                let mut unsupported = vec![0; len];
+                unsupported[..4].copy_from_slice(&[1, 0, kind, 0]);
+                assert!(
+                    !effect_record_supported(profile, &unsupported),
+                    "{id} unbound kind {kind}"
+                );
+            }
+            let mut mutated = profile.clone();
+            for binary in &mut mutated.binaries {
+                binary.sha256 = [0; 32];
+            }
+            assert!(!effect_layout_supported(&mutated));
+            assert!(!effect_record_supported(&mutated, &[1, 0, 8, 0]));
+        }
     }
 
     #[test]

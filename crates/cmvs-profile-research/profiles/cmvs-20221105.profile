@@ -679,7 +679,7 @@ binary x86 file=cmvs32.exe sha256=aa2f76985e69ec5fcee2762051a234c111529e8b339d73
 0x229f noop 0x7f0e7 0x72f45
 0x22a0 unreviewed 0x80f02 0x74545
 0x22a1 unreviewed 0x80f0f 0x7454f
-0x22a2 unreviewed 0x80f1c 0x74559
+0x22a2 unreviewed 0x80f1c 0x74559 variant=falling-billboards:x64:dfbabd2abac5055d3ab2144a983b6c441b87b294d19607e9a4829e2ea954e86c evidence=games/hapymaher_re/README.md
 0x22a3 unreviewed 0x80f29 0x74563
 0x22a4 unreviewed 0x80f36 0x7456d
 0x22a5 unreviewed 0x80f43 0x74577 variant=particles:x64:dfbabd2abac5055d3ab2144a983b6c441b87b294d19607e9a4829e2ea954e86c evidence=games/hapymaher_re/README.md

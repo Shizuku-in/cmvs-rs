@@ -54,6 +54,27 @@ mod tests {
         assert_eq!(effect.children[0].draw.as_ref().unwrap().words[8], 2);
     }
 
+    #[test]
+    fn aggregate_restore_budget_exceeds_single_image_cap_for_hd_scenes() {
+        let image = SavedImage {
+            name: Vec::new(),
+            size: [2048, 2048], // 16 MiB per layer (<= MAX_PIXELS)
+            filter: None,
+            disabled_filter: [0; 3],
+            surface: Some(true),
+        };
+        // 5 HD layers = 80 MiB (> 64 MiB MAX_PIXELS, <= 256 MiB RESTORE_PIXELS).
+        let mut budget = RESTORE_PIXELS;
+        for _ in 0..5 {
+            image.load(&mut NoImages, &mut budget).unwrap();
+        }
+        assert_eq!(budget, RESTORE_PIXELS - 5 * 16 * 1024 * 1024);
+
+        // Exhausting the remaining budget rejects the next oversized allocation cleanly.
+        let mut tight = 16 * 1024 * 1024 - 4;
+        assert!(image.load(&mut NoImages, &mut tight).is_err());
+    }
+
     struct NoImages;
     impl ImageSource for NoImages {
         fn read(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
@@ -616,6 +637,9 @@ impl SavedImage {
         // Check the saved dimensions before allocating decoded pixels. The actual
         // resource must match them below; image::load also has its own codec bound.
         let required = u64::from(self.size[0]) * u64::from(self.size[1]) * 4;
+        if required == 0 || required > MAX_PIXELS as u64 {
+            return Err(FormatError("snapshot image exceeds single-image limit").into());
+        }
         if required > *budget as u64 {
             return Err(FormatError("snapshot preview exceeds decoded image budget").into());
         }
@@ -1023,8 +1047,13 @@ impl SavedWindow {
     }
 }
 
-/// Decoded-pixel budget for rebuilding saved objects, shared with the preview.
-pub(crate) const RESTORE_PIXELS: usize = MAX_PIXELS;
+/// Aggregate decoded-pixel budget for rebuilding all objects and windows during live
+/// `Runtime` snapshot restores.
+///
+/// Individual images and offline [`VisualSnapshot::preview`] remain capped at [`MAX_PIXELS`]
+/// (64 MiB), while modern 1080p/2K builds (such as `hapymaher_re`) routinely hold 7+
+/// simultaneous HD layers totaling >80 MiB in live saves.
+pub(crate) const RESTORE_PIXELS: usize = 256 * 1024 * 1024;
 
 /// Typed visual subset, not a full-engine restore image. Public fields are read-only
 /// through accessors so callers cannot bypass parse limits before resource loading.

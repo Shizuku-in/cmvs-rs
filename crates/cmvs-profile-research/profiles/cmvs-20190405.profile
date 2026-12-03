@@ -683,7 +683,7 @@ binary x86 file=cmvs32.exe sha256=1d47c85d947a111440974184dc3ee4530d188f1b54e8b7
 0x22a3 unreviewed 0x81049 0x74043
 0x22a4 unreviewed 0x81056 0x7404d
 0x22a5 unreviewed 0x81063 0x74057
-0x22a6 unreviewed 0x81070 0x74061
+0x22a6 unreviewed 0x81070 0x74061 variant=collision-particles:x64:c1742b5873e6d03f5cc7bc6f5b3b23655ec67e7cddf307deefa75349caed33be evidence=games/seishunf/README.md
 0x22a7 unreviewed 0x8107d 0x7406b
 0x22a8 unreviewed 0x8108a 0x74075
 0x22a9 unreviewed 0x81097 0x7407f
@@ -821,9 +821,9 @@ binary x86 file=cmvs32.exe sha256=1d47c85d947a111440974184dc3ee4530d188f1b54e8b7
 0x232d noop 0x7f207 0x72a25
 0x232e noop 0x7f207 0x72a25
 0x232f noop 0x7f207 0x72a25
-0x2330 unreviewed 0x816aa 0x74503
-0x2331 unreviewed 0x816b7 0x7450d
-0x2332 unreviewed 0x816c4 0x74517
+0x2330 unreviewed 0x816aa 0x74503 variant=collision-particles:x64:c1742b5873e6d03f5cc7bc6f5b3b23655ec67e7cddf307deefa75349caed33be evidence=games/seishunf/README.md
+0x2331 unreviewed 0x816b7 0x7450d variant=collision-particles:x64:c1742b5873e6d03f5cc7bc6f5b3b23655ec67e7cddf307deefa75349caed33be evidence=games/seishunf/README.md
+0x2332 unreviewed 0x816c4 0x74517 variant=collision-particles:x64:c1742b5873e6d03f5cc7bc6f5b3b23655ec67e7cddf307deefa75349caed33be evidence=games/seishunf/README.md
 0x2333 noop 0x7f207 0x72a25
 0x2334 noop 0x7f207 0x72a25
 0x2335 noop 0x7f207 0x72a25
