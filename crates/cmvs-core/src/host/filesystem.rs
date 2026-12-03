@@ -391,7 +391,8 @@ impl HostFs for StdFs {
 /// Shared [`StdFs`] instance for callers using default host storage.
 #[cfg(feature = "std-fs")]
 pub fn default_fs() -> Arc<dyn HostFs> {
-    Arc::new(StdFs)
+    static DEFAULT: std::sync::OnceLock<Arc<dyn HostFs>> = std::sync::OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| Arc::new(StdFs)))
 }
 
 /// Failure resolving a bounded game-relative path against a host root directory.

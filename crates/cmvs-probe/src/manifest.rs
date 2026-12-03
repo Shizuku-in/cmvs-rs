@@ -16,9 +16,9 @@
 //! automatic recognition is a finding about the recognition, not a reason to add more.
 use crate::json::Json;
 use std::{
-    cell::RefCell,
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +55,9 @@ pub struct Manifest {
     pub path: PathBuf,
     pub sha256: String,
     pub entries: Vec<Entry>,
-    used: RefCell<BTreeSet<usize>>,
+    used: Mutex<BTreeSet<usize>>,
     /// Places where automatic recognition and the manifest disagreed.
-    disagreements: RefCell<Vec<String>>,
+    disagreements: Mutex<Vec<String>>,
 }
 
 fn number(text: &str, line: usize) -> Result<usize, String> {
@@ -141,13 +141,16 @@ impl Manifest {
             path: PathBuf::new(),
             sha256: String::new(),
             entries,
-            used: RefCell::default(),
-            disagreements: RefCell::default(),
+            used: Mutex::default(),
+            disagreements: Mutex::default(),
         })
     }
     fn find(&self, matches: impl Fn(&Directive) -> bool) -> Option<&Entry> {
         let entry = self.entries.iter().find(|e| matches(&e.directive))?;
-        self.used.borrow_mut().insert(entry.line);
+        self.used
+            .lock()
+            .expect("manifest used lock")
+            .insert(entry.line);
         Some(entry)
     }
     /// The profile the manifest was written for; it must match the selected one.
@@ -194,13 +197,20 @@ impl Manifest {
             })
     }
     pub fn disagree(&self, note: String) {
-        let mut notes = self.disagreements.borrow_mut();
+        let mut notes = self
+            .disagreements
+            .lock()
+            .expect("manifest disagreements lock");
         if !notes.contains(&note) {
             notes.push(note);
         }
     }
     pub fn json(&self) -> Json {
-        let used = self.used.borrow();
+        let used = self.used.lock().expect("manifest used lock");
+        let disagreements = self
+            .disagreements
+            .lock()
+            .expect("manifest disagreements lock");
         Json::obj([
             ("path", Json::from(self.path.display().to_string())),
             ("sha256", self.sha256.as_str().into()),
@@ -217,12 +227,7 @@ impl Manifest {
             ),
             (
                 "disagreements",
-                Json::arr(
-                    self.disagreements
-                        .borrow()
-                        .iter()
-                        .map(|n| Json::from(n.as_str())),
-                ),
+                Json::arr(disagreements.iter().map(|n| Json::from(n.as_str()))),
             ),
         ])
     }

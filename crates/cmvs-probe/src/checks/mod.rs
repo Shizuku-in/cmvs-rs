@@ -15,7 +15,7 @@ use crate::{
     session::{Coverage, Options},
     target::Target,
 };
-use std::{fs, path::Path};
+use std::{collections::VecDeque, fs, path::Path, sync::Mutex};
 
 /// Every implemented check in report order, with its one-line description.
 #[rustfmt::skip]
@@ -92,14 +92,17 @@ pub fn run(
     if wants("S1") {
         results.push(static_checks::identify(target));
     }
-    if wants("S4") {
-        results.push(static_checks::resources(target));
-    }
     if wants("S5") {
         results.push(static_checks::bundled_saves(target));
     }
-    let inventory = if wants("S2") || wants("S3") || wants("R3") {
-        let (s2, inventory) = static_checks::scripts(target);
+    let need_scripts = wants("S2") || wants("S3") || wants("R3");
+    let inventory = if options.jobs > 1 && wants("S4") && need_scripts {
+        let (s4, (s2, inventory)) = std::thread::scope(|s| {
+            let s4 = s.spawn(|| static_checks::resources(target));
+            let scripts = static_checks::scripts(target);
+            (s4.join().expect("S4 check thread"), scripts)
+        });
+        results.push(s4);
         if wants("S2") {
             results.push(s2);
         }
@@ -108,7 +111,21 @@ pub fn run(
         }
         inventory
     } else {
-        None
+        if wants("S4") {
+            results.push(static_checks::resources(target));
+        }
+        if need_scripts {
+            let (s2, inventory) = static_checks::scripts(target);
+            if wants("S2") {
+                results.push(s2);
+            }
+            if wants("S3") {
+                results.push(static_checks::gate_inventory(target, inventory.as_ref()));
+            }
+            inventory
+        } else {
+            None
+        }
     };
     let running: Vec<&'static str> = CATALOG
         .iter()
@@ -131,90 +148,298 @@ pub fn run(
             return finish(results, events);
         }
     };
-    if wants("R1") || wants("D1") {
+    let mut runner = route::Runner::new(target, &script, options, font, out);
+    runner.manifest = manifest;
+    let runner = &runner;
+
+    let run_start_checks = || -> (Vec<CheckResult>, Vec<Json>) {
         let session = |label: &str| {
             let user = out.join("users").join(label);
             fs::create_dir_all(&user)
                 .map_err(|e| e.to_string())
                 .and_then(|()| {
-                    startup::run_to_start(target, &script, &user, options, font, manifest)
+                    startup::run_to_start_with_caches(
+                        target,
+                        &script,
+                        &user,
+                        options,
+                        font,
+                        manifest,
+                        Some(runner.caches()),
+                    )
                 })
         };
         let mut first = session("start-1");
+        let mut out_events = Vec::new();
         if let Ok(run) = &mut first {
-            events.append(&mut run.events);
+            out_events.append(&mut run.events);
         }
+        let mut out_results = Vec::new();
         if wants("R1") {
-            results.push(startup::start_page_result(&first));
+            out_results.push(startup::start_page_result(&first));
         }
         if wants("D1") {
             let second = session("start-2");
-            results.push(startup::determinism_result(&first, &second));
+            out_results.push(startup::determinism_result(&first, &second));
         }
-    }
-    let mut runner = route::Runner::new(target, &script, options, font, out);
-    runner.manifest = manifest;
-    if wants("D2") {
-        results.push(equivalence::frame_times(&runner));
-    }
-    if wants("D3") {
-        results.push(robustness::damaged_saves(&runner));
-    }
-    if wants("I1") {
-        results.push(input::actions_at_wait(&runner));
-    }
-    if wants("I2") {
-        results.push(equivalence::devices(&runner));
-    }
-    if wants("I3") {
-        results.push(input::round_trips(&runner));
-    }
-    if wants("I4") {
-        results.push(input::backlog(&runner));
-    }
-    if wants("I5") {
-        results.push(input::random_input(&runner));
-    }
+        (out_results, out_events)
+    };
+
     let saves: Vec<&str> = ["V1", "V2", "V3", "V4"]
         .into_iter()
         .filter(|id| wants(id))
         .collect();
-    if !saves.is_empty() {
-        results.extend(saves::gameplay_saves(&runner, &saves));
-    }
     let page_checks: Vec<&str> = ["P1", "P2", "P3", "C1", "C2", "C3", "C4"]
         .into_iter()
         .filter(|id| wants(id))
         .collect();
-    if !page_checks.is_empty() {
-        results.extend(pages::pages_and_settings(&runner, &page_checks));
-    }
-    if wants("P4") {
-        results.push(pages::unlocks(&runner));
-    }
-    if wants("V5") {
-        results.push(saves::system_save(&runner));
-    }
+    let run_r2 = wants("R2") || (wants("R3") && !wants("R4"));
+    let run_r4 = wants("R4");
     let mut coverage = Coverage::default();
-    // Coverage alone still needs routes; the fresh tree is the cheaper source.
-    if wants("R2") || (wants("R3") && !wants("R4")) {
-        let mut routes = route::explore_routes(&runner, &mut coverage);
-        events.append(&mut routes.events);
-        if wants("R2") {
-            results.push(routes.result);
+
+    if options.jobs <= 1 {
+        if wants("R1") || wants("D1") {
+            let (mut r, mut ev) = run_start_checks();
+            results.append(&mut r);
+            events.append(&mut ev);
         }
+        if wants("D2") {
+            results.push(equivalence::frame_times(runner));
+        }
+        if wants("D3") {
+            results.push(robustness::damaged_saves(runner));
+        }
+        if wants("I1") {
+            results.push(input::actions_at_wait(runner));
+        }
+        if wants("I2") {
+            results.push(equivalence::devices(runner));
+        }
+        if wants("I3") {
+            results.push(input::round_trips(runner));
+        }
+        if wants("I4") {
+            results.push(input::backlog(runner));
+        }
+        if wants("I5") {
+            results.push(input::random_input(runner));
+        }
+        if !saves.is_empty() {
+            results.extend(saves::gameplay_saves(runner, &saves));
+        }
+        if !page_checks.is_empty() {
+            results.extend(pages::pages_and_settings(runner, &page_checks));
+        }
+        if wants("P4") {
+            results.push(pages::unlocks(runner));
+        }
+        if wants("V5") {
+            results.push(saves::system_save(runner));
+        }
+        // Coverage alone still needs routes; the fresh tree is the cheaper source.
+        if run_r2 {
+            let mut routes = route::explore_routes(runner, &mut coverage);
+            events.append(&mut routes.events);
+            if wants("R2") {
+                results.push(routes.result);
+            }
+        }
+        if run_r4 {
+            let mut rounds = route::unlock_rounds(runner, &mut coverage);
+            events.append(&mut rounds.events);
+            results.push(rounds.result);
+        }
+        if wants("R5") {
+            results.push(robustness::read_skip(runner));
+        }
+        if wants("L1") {
+            results.push(robustness::resources(runner));
+        }
+    } else {
+        let shared_results = Mutex::new(Vec::<CheckResult>::new());
+        let start_events = Mutex::new(Vec::<Json>::new());
+        let r2_events = Mutex::new(Vec::<Json>::new());
+        let r4_events = Mutex::new(Vec::<Json>::new());
+        let r2_coverage = Mutex::new(Coverage::default());
+        let r4_coverage = Mutex::new(Coverage::default());
+
+        {
+            type Task<'a> = Box<dyn FnOnce() + Send + 'a>;
+            let push_result = |res: CheckResult| {
+                shared_results.lock().expect("probe results lock").push(res);
+            };
+            let push_results = |res: Vec<CheckResult>| {
+                shared_results
+                    .lock()
+                    .expect("probe results lock")
+                    .extend(res);
+            };
+            let mut queue: VecDeque<Task<'_>> = VecDeque::new();
+
+            // Schedule the longest critical-path checks first so they start immediately.
+            if run_r4 {
+                let shared_results = &shared_results;
+                let r4_events = &r4_events;
+                let r4_coverage = &r4_coverage;
+                queue.push_back(Box::new(move || {
+                    let mut cov = Coverage::default();
+                    let rounds = route::unlock_rounds(runner, &mut cov);
+                    *r4_coverage.lock().expect("r4 coverage lock") = cov;
+                    *r4_events.lock().expect("r4 events lock") = rounds.events;
+                    shared_results
+                        .lock()
+                        .expect("probe results lock")
+                        .push(rounds.result);
+                }));
+            }
+            if run_r2 {
+                let shared_results = &shared_results;
+                let r2_events = &r2_events;
+                let r2_coverage = &r2_coverage;
+                let keep_r2 = wants("R2");
+                queue.push_back(Box::new(move || {
+                    let mut cov = Coverage::default();
+                    let routes = route::explore_routes(runner, &mut cov);
+                    *r2_coverage.lock().expect("r2 coverage lock") = cov;
+                    *r2_events.lock().expect("r2 events lock") = routes.events;
+                    if keep_r2 {
+                        shared_results
+                            .lock()
+                            .expect("probe results lock")
+                            .push(routes.result);
+                    }
+                }));
+            }
+            if wants("P4") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || push_result(pages::unlocks(runner))));
+            }
+            if !page_checks.is_empty() {
+                let push_results = &push_results;
+                let page_checks = &page_checks;
+                queue.push_back(Box::new(move || {
+                    push_results(pages::pages_and_settings(runner, page_checks));
+                }));
+            }
+            if wants("R1") || wants("D1") {
+                let push_results = &push_results;
+                let start_events = &start_events;
+                let run_start_checks = &run_start_checks;
+                queue.push_back(Box::new(move || {
+                    let (r, ev) = run_start_checks();
+                    *start_events.lock().expect("start events lock") = ev;
+                    push_results(r);
+                }));
+            }
+            if !saves.is_empty() {
+                let push_results = &push_results;
+                let saves = &saves;
+                queue.push_back(Box::new(move || {
+                    push_results(saves::gameplay_saves(runner, saves));
+                }));
+            }
+            if wants("D2") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(equivalence::frame_times(runner));
+                }));
+            }
+            if wants("D3") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(robustness::damaged_saves(runner));
+                }));
+            }
+            if wants("I1") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(input::actions_at_wait(runner));
+                }));
+            }
+            if wants("I2") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(equivalence::devices(runner));
+                }));
+            }
+            if wants("I3") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(input::round_trips(runner));
+                }));
+            }
+            if wants("I4") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || push_result(input::backlog(runner))));
+            }
+            if wants("I5") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(input::random_input(runner));
+                }));
+            }
+            if wants("R5") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(robustness::read_skip(runner));
+                }));
+            }
+            if wants("V5") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || push_result(saves::system_save(runner))));
+            }
+            if wants("L1") {
+                let push_result = &push_result;
+                queue.push_back(Box::new(move || {
+                    push_result(robustness::resources(runner));
+                }));
+            }
+
+            if !queue.is_empty() {
+                let parked = runner.park_caller_worker();
+                let permits = runner.claim_extra_workers(queue.len());
+                let queue = Mutex::new(queue);
+                if permits.is_empty() {
+                    drop(parked);
+                    loop {
+                        let next = queue.lock().expect("task queue lock").pop_front();
+                        let Some(task) = next else {
+                            break;
+                        };
+                        task();
+                    }
+                } else {
+                    let queue_ref = &queue;
+                    std::thread::scope(|s| {
+                        for permit in permits {
+                            std::thread::Builder::new()
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn_scoped(s, move || {
+                                    let _permit = permit;
+                                    loop {
+                                        let next =
+                                            queue_ref.lock().expect("task queue lock").pop_front();
+                                        let Some(task) = next else {
+                                            break;
+                                        };
+                                        task();
+                                    }
+                                })
+                                .expect("spawn probe worker");
+                        }
+                    });
+                    drop(parked);
+                }
+            }
+        }
+        results.extend(shared_results.into_inner().expect("probe results lock"));
+        events.extend(start_events.into_inner().expect("start events lock"));
+        events.extend(r2_events.into_inner().expect("r2 events lock"));
+        events.extend(r4_events.into_inner().expect("r4 events lock"));
+        coverage.merge(r2_coverage.into_inner().expect("r2 coverage lock"));
+        coverage.merge(r4_coverage.into_inner().expect("r4 coverage lock"));
     }
-    if wants("R4") {
-        let mut rounds = route::unlock_rounds(&runner, &mut coverage);
-        events.append(&mut rounds.events);
-        results.push(rounds.result);
-    }
-    if wants("R5") {
-        results.push(robustness::read_skip(&runner));
-    }
-    if wants("L1") {
-        results.push(robustness::resources(&runner));
-    }
+
     if wants("R3") {
         results.push(match &inventory {
             Some(inventory) => route::coverage_result(inventory, &coverage, out),

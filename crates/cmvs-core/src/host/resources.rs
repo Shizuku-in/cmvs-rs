@@ -16,10 +16,179 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+static NEXT_ARCHIVE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_FS_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
+
+type SharedArchiveKey = (u64, PathBuf, Cpz7Parameters);
+type SharedArchiveEntry = (u64, Arc<ArchiveIndex>);
+
+struct LoadGate {
+    done: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl LoadGate {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.condvar.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn notify(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.condvar.notify_all();
+    }
+}
+
+enum SlotState {
+    Loading(Arc<LoadGate>),
+    Ready(SharedArchiveEntry),
+}
+
+#[derive(Default)]
+struct SharedArchiveState {
+    namespaces: Vec<(u64, Weak<dyn HostFs>)>,
+    indices: BTreeMap<SharedArchiveKey, SlotState>,
+}
+
+impl SharedArchiveState {
+    fn namespace_id(&mut self, fs: &Arc<dyn HostFs>) -> u64 {
+        let mut found = None;
+        let mut dead = Vec::new();
+        self.namespaces.retain(|(id, weak)| match weak.upgrade() {
+            Some(existing) => {
+                if Arc::ptr_eq(&existing, fs) {
+                    found = Some(*id);
+                }
+                true
+            }
+            None => {
+                dead.push(*id);
+                false
+            }
+        });
+        for dead_id in dead {
+            self.indices.retain(|(ns_id, _, _), _| *ns_id != dead_id);
+        }
+        if let Some(id) = found {
+            return id;
+        }
+        let id = NEXT_FS_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed);
+        self.namespaces.push((id, Arc::downgrade(fs)));
+        id
+    }
+}
+
+struct LoadGuard<'a> {
+    cache: &'a SharedArchiveCache,
+    key: Option<SharedArchiveKey>,
+    gate: Arc<LoadGate>,
+}
+
+impl LoadGuard<'_> {
+    fn finish(&mut self, entry: SharedArchiveEntry) {
+        if let Some(key) = self.key.take() {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.indices.insert(key, SlotState::Ready(entry));
+        }
+    }
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                state.indices.get(&key),
+                Some(SlotState::Loading(gate)) if Arc::ptr_eq(gate, &self.gate)
+            ) {
+                state.indices.remove(&key);
+            }
+        }
+        self.gate.notify();
+    }
+}
+
+/// Process-local cache of parsed read-only CPZ archive indices shared across sessions.
+///
+/// Sharing indices avoids re-reading and decrypting archive headers when many sessions open
+/// the same game directory, and assigns each `(filesystem namespace, canonical path, CPZ7
+/// parameters)` tuple one stable `archive_id` so shared decoded-image caches hit across
+/// sessions on the same [`HostFs`] without cross-contaminating distinct filesystems.
+/// Concurrent opens of the same key wait for one index parse while unrelated archives open
+/// in parallel.
+///
+/// Callers must only share this cache over read-only archive files that remain immutable on
+/// disk for the lifetime of the cache. This is an internal multi-session tooling hook and
+/// is not part of the stable public API.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SharedArchiveCache {
+    state: Mutex<SharedArchiveState>,
+}
+
+impl SharedArchiveCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get_or_open(
+        &self,
+        fs: &Arc<dyn HostFs>,
+        resolved: &Path,
+        parameters: Cpz7Parameters,
+        file: &mut File,
+    ) -> Result<SharedArchiveEntry, Box<dyn Error + Send + Sync>> {
+        loop {
+            let (key, gate) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let ns_id = state.namespace_id(fs);
+                let key = (ns_id, resolved.to_path_buf(), parameters);
+                match state.indices.get(&key) {
+                    Some(SlotState::Ready((id, index))) => {
+                        return Ok((*id, Arc::clone(index)));
+                    }
+                    Some(SlotState::Loading(gate)) => (None, Arc::clone(gate)),
+                    None => {
+                        let gate = Arc::new(LoadGate::new());
+                        state
+                            .indices
+                            .insert(key.clone(), SlotState::Loading(Arc::clone(&gate)));
+                        (Some(key), gate)
+                    }
+                }
+            };
+            let Some(key) = key else {
+                gate.wait();
+                continue;
+            };
+            let mut guard = LoadGuard {
+                cache: self,
+                key: Some(key),
+                gate,
+            };
+            let parsed = Arc::new(ArchiveIndex::read_with_cpz7_parameters(file, parameters)?);
+            let id = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
+            let entry = (id, Arc::clone(&parsed));
+            guard.finish((id, parsed));
+            return Ok(entry);
+        }
+    }
+}
 
 /// Resource families with independent registration slots and archive caches.
 ///
@@ -111,7 +280,7 @@ struct OpenArchive {
     id: u64,
     path: Vec<u8>,
     file: File,
-    index: ArchiveIndex,
+    index: Arc<ArchiveIndex>,
 }
 
 /// Read-only resource access rooted in one game directory.
@@ -124,6 +293,7 @@ pub struct ResourceArchives {
     root: PathBuf,
     open: BTreeMap<(u16, u32), OpenArchive>,
     parameters: BTreeMap<(u16, u32), Cpz7Parameters>,
+    shared: Option<Arc<SharedArchiveCache>>,
 }
 
 impl ResourceArchives {
@@ -143,7 +313,18 @@ impl ResourceArchives {
             root,
             open: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            shared: None,
         })
+    }
+
+    /// Share parsed archive indices and stable archive IDs across sessions.
+    ///
+    /// Clears any already-opened archive slots so subsequent accesses bind to the shared
+    /// cache's stable archive IDs.
+    #[doc(hidden)]
+    pub fn set_shared_archive_cache(&mut self, cache: Arc<SharedArchiveCache>) {
+        self.open.clear();
+        self.shared = Some(cache);
     }
 
     /// Canonicalize an existing game directory without opening any archives.
@@ -217,9 +398,16 @@ impl ResourceArchives {
                 .get(&(command, slot))
                 .copied()
                 .unwrap_or_default();
-            let index = ArchiveIndex::read_with_cpz7_parameters(&mut file, parameters)?;
-            static NEXT_ARCHIVE_ID: AtomicU64 = AtomicU64::new(1);
-            let id = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
+            let (id, index) = match &self.shared {
+                Some(shared) => shared.get_or_open(&self.fs, &resolved, parameters, &mut file)?,
+                None => {
+                    let index = Arc::new(ArchiveIndex::read_with_cpz7_parameters(
+                        &mut file, parameters,
+                    )?);
+                    let id = NEXT_ARCHIVE_ID.fetch_add(1, Ordering::Relaxed);
+                    (id, index)
+                }
+            };
             self.open.insert(
                 (command, slot),
                 OpenArchive {

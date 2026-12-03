@@ -30,8 +30,9 @@ Options:
   --max-routes <n>       positive route limit per choice tree (default 16)
   --max-rounds <n>       unlock rounds for R4, at least 2 (default 4)
   --max-page-trials <n>   positive action limit per page graph (default 400)
-  --no-route-skip        do not hold the skip key while exploring routes
-  --fork <replay|save>   replay from the start (default) or use saved checkpoints
+  --jobs <n>             worker threads for parallel checks and page trials (default host CPUs, max 12)
+  --no-route-skip        do not hold the skip action while exploring routes
+  --fork <replay|save>   use saved checkpoints (default) or replay from the start
                          Falls back to replay on builds without snapshot support.
   --without-snapshots    skip snapshot capture and V1-V4; excludes --fork save
   --block-presumed       stop at commands with only legacy presumed evidence
@@ -84,6 +85,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut profile = None;
     let mut manifest = None;
     let (mut font, mut font_index) = (None, None);
+    let mut explicit_fork = None;
     let mut options = Options::default();
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -109,15 +111,18 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--max-routes" => options.max_routes = number(value()?, &arg)?,
             "--max-rounds" => options.max_rounds = number(value()?, &arg)?,
             "--max-page-trials" => options.max_page_trials = number(value()?, &arg)?,
+            "--jobs" => options.jobs = number(value()?, &arg)?,
             "--no-route-skip" => options.route_skip = false,
             "--without-snapshots" => options.capture_snapshots = false,
             "--render-frames" => options.render_frames = true,
             "--fork" => {
-                options.fork_saves = match value()?.as_str() {
+                let save = match value()?.as_str() {
                     "replay" => false,
                     "save" => true,
                     other => return Err(format!("unknown fork mode {other}")),
-                }
+                };
+                explicit_fork = Some(save);
+                options.fork_saves = save;
             }
             "--block-presumed" => options.block_presumed = true,
             "--block-unreviewed" => options.block_unreviewed = true,
@@ -126,8 +131,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             extra => return Err(format!("unexpected argument {extra}")),
         }
     }
-    if options.fork_saves && !options.capture_snapshots {
-        return Err("--fork save requires snapshot capture".into());
+    if !options.capture_snapshots {
+        if explicit_fork == Some(true) {
+            return Err("--fork save requires snapshot capture".into());
+        }
+        options.fork_saves = false;
     }
     if font_index.is_some() && font.is_none() {
         return Err("--font-index requires --font".into());
@@ -139,9 +147,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         || options.max_steps == 0
         || options.max_routes == 0
         || options.max_page_trials == 0
+        || options.jobs == 0
     {
         return Err(
-            "--frame-ms, --max-steps, --max-routes and --max-page-trials must be positive".into(),
+            "--frame-ms, --max-steps, --max-routes, --max-page-trials and --jobs must be positive"
+                .into(),
         );
     }
     if options.max_rounds < 2 {
@@ -320,5 +330,21 @@ mod tests {
         .unwrap();
         assert!(!args.options.capture_snapshots);
         assert!(!args.options.fork_saves);
+    }
+
+    #[test]
+    fn fork_defaults_to_save_and_jobs_validates() {
+        let parse = |extra: &[&str]| {
+            parse_args(
+                ["game-root", "--out", "new-report"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(String::from),
+            )
+        };
+        assert!(parse(&[]).unwrap().options.fork_saves);
+        assert!(!parse(&["--fork", "replay"]).unwrap().options.fork_saves);
+        assert_eq!(parse(&["--jobs", "4"]).unwrap().options.jobs, 4);
+        assert!(parse(&["--jobs", "0"]).is_err());
     }
 }

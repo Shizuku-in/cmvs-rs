@@ -294,27 +294,23 @@ fn run(runner: &Runner<'_>, entry: (usize, usize)) -> Result<Vec<CheckResult>, O
 /// it left; the restarted start page must equal the page the route ended on.
 pub fn system_save(runner: &Runner<'_>) -> CheckResult {
     let result = |outcome| CheckResult::new("V5", V5, outcome);
-    let entry = match scenario_entry(runner, None) {
-        Ok(entry) => entry,
+    let play = match runner.baseline_route() {
+        Ok(play) => play,
         Err(outcome) => return result(outcome),
     };
-    let (saved, end_page) = match super::robustness::play_route(runner, entry, None, "system-route")
-    {
-        Ok(play) => (play.system_save, play.end_page),
-        Err(outcome) => return result(outcome),
-    };
-    let Some(saved) = saved else {
+    let Some(saved) = play.system_save.as_deref() else {
         return result(Outcome::Fail(
             "the route ended without writing a system save".into(),
         ));
     };
+    let end_page = &play.end_page;
     let restarted = runner
-        .session("system-restart", Some(&saved))
+        .session("system-restart", Some(saved))
         .map_err(Stop::Error)
         .and_then(|mut s: Session<'_>| drive_to_start(&mut s, &mut StartLog::default()));
     match restarted {
         Ok(page) => {
-            let outcome = if page == end_page {
+            let outcome = if &page == end_page {
                 Outcome::Pass(Level::L1)
             } else {
                 Outcome::Fail("the start page after the restart differs from the route end".into())

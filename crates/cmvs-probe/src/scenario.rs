@@ -206,10 +206,19 @@ impl Scenario {
     pub fn in_scenario(&self) -> bool {
         self.in_scenario
     }
+    /// Ambient HUD button groups observed during message waits so far.
+    pub fn ambient(&self) -> &HashSet<(usize, [u8; 32])> {
+        &self.ambient
+    }
+    /// Carries previously observed ambient HUD button groups into a resumed scenario so they
+    /// are not mistaken for a choice before another message wait occurs.
+    pub fn extend_ambient<'a>(&mut self, groups: impl IntoIterator<Item = &'a (usize, [u8; 32])>) {
+        self.ambient.extend(groups.into_iter().copied());
+    }
     /// Carries the ambient HUD button groups already observed before a save point into a
     /// resumed scenario so they are not mistaken for a choice while the first line prints.
     pub fn inherit_ambient(&mut self, prior: &Self) {
-        self.ambient.extend(&prior.ambient);
+        self.extend_ambient(&prior.ambient);
     }
     /// Advances the current message wait.
     pub fn advance(&mut self, session: &mut Session<'_>) -> Result<(), Stop> {
@@ -549,9 +558,15 @@ mod tests {
         let hud = (1usize, [0xabu8; 32]);
         prior.ambient.insert(hud);
 
-        let mut resumed = make(sig);
+        let mut resumed = make(sig.clone());
         assert!(!resumed.ambient.contains(&hud));
         resumed.inherit_ambient(&prior);
         assert!(resumed.ambient.contains(&hud));
+
+        let saved_ambient = prior.ambient().clone();
+        let mut forked = make(sig);
+        assert!(!forked.ambient().contains(&hud));
+        forked.extend_ambient(&saved_ambient);
+        assert!(forked.ambient().contains(&hud));
     }
 }

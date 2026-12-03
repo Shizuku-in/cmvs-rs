@@ -346,3 +346,71 @@ fn runtime_error_exposes_structured_variants_and_sources() {
     assert!(err.as_dispatch().is_some());
     assert_eq!(err.as_io().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+#[test]
+fn tick_batch_observed_only_observes_attempted_vm_steps() {
+    let mut code = Vec::new();
+    commands::command(&mut code, 0x2020, &[0]);
+    commands::command(&mut code, 0x2040, &[0]);
+    commands::command(&mut code, 0x2043, &[0, u32::MAX, 1, 1, 0xff0000]);
+    commands::command(&mut code, 0x2000, &[]);
+    commands::command(&mut code, 0x2001, &[]);
+    let root = Root::new("tick-batch-observed", &code, b"");
+    let script = root.script();
+    let mut run = Runtime::new(&script, &root.0, &root.game(), 0).unwrap();
+    let mut backend = RecordingBackend::default();
+    let mut observed: Vec<(Vec<u8>, usize)> = Vec::new();
+
+    // Inactive runtime returns without stepping or invoking the observer.
+    run.set_focused(false);
+    let (used, event) = run.tick_batch_observed(64, &mut backend, |name, pc| {
+        observed.push((name.to_vec(), pc));
+    });
+    assert_eq!(used, 1);
+    assert_eq!(event.unwrap(), RuntimeEvent::Inactive);
+    assert!(observed.is_empty());
+    assert_eq!(run.steps(), 0);
+
+    // Yield watchdog trips before stepping and must not invoke the observer.
+    run.set_focused(true);
+    run.set_yield_watchdog(0);
+    let (used, event) = run.tick_batch_observed(64, &mut backend, |name, pc| {
+        observed.push((name.to_vec(), pc));
+    });
+    assert_eq!(used, 1);
+    assert!(matches!(event, Err(RuntimeError::Watchdog { steps: 0 })));
+    assert!(observed.is_empty());
+    assert_eq!(run.steps(), 0);
+
+    // Run both slow-path resume steps and multi-instruction fast batches through Quit.
+    run.set_yield_watchdog(u64::MAX);
+    let mut saw_multi_step_batch = false;
+    loop {
+        let before_obs = observed.len();
+        let (used, event) = run.tick_batch_observed(64, &mut backend, |name, pc| {
+            observed.push((name.to_vec(), pc));
+        });
+        let added = observed.len() - before_obs;
+        assert_eq!(used, added);
+        if added > 1 {
+            saw_multi_step_batch = true;
+        }
+        match event.unwrap() {
+            RuntimeEvent::Progress | RuntimeEvent::Yield => {}
+            RuntimeEvent::Quit => break,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(saw_multi_step_batch);
+    assert_eq!(observed.len() as u64, run.steps());
+    assert!(observed.windows(2).all(|w| w[0].1 < w[1].1));
+
+    // Once quit, subsequent observed ticks return Quit without calling the observer.
+    let count_at_quit = observed.len();
+    let (used, event) = run.tick_batch_observed(64, &mut backend, |name, pc| {
+        observed.push((name.to_vec(), pc));
+    });
+    assert_eq!(used, 1);
+    assert_eq!(event.unwrap(), RuntimeEvent::Quit);
+    assert_eq!(observed.len(), count_at_quit);
+}

@@ -5,10 +5,7 @@
 //! each enabled button, and cancel. Pages are identified by their signature only, so no
 //! page needs a name; a control is a setting control when pressing it changes the
 //! player-facing settings.
-use super::{
-    robustness::play_route,
-    route::{Runner, scenario_entry},
-};
+use super::route::{Runner, scenario_entry};
 use crate::{
     device::Action,
     json::Json,
@@ -17,7 +14,13 @@ use crate::{
     scenario::{STABLE_FRAMES, Scenario, StartLog, WaitPoint, drive_to_start, follow, view_digest},
     session::{Session, Stop},
 };
-use std::fs;
+use std::{
+    fs,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 /// Steps from a node before the graph stops expanding.
 const MAX_DEPTH: usize = 3;
@@ -320,6 +323,35 @@ fn actions_at(session: &Session<'_>) -> Vec<Step> {
     steps
 }
 
+type PageTrialOutcome = Option<(Arrival, Option<String>)>;
+
+fn run_page_trial(
+    runner: &Runner<'_>,
+    files: &[(&str, &[u8])],
+    entry: (usize, usize),
+    node: &Node,
+    step: &Step,
+) -> PageTrialOutcome {
+    match replay(runner, files, entry, &node.path) {
+        Ok(Some((mut session, _))) => {
+            let arrival = apply(&mut session, entry, step);
+            let stays = matches!((&arrival, step), (Arrival::State(s), Step::Press(..))
+                if s.place.key() == node.state.place.key());
+            let left = if stays {
+                match apply(&mut session, entry, &Step::Cancel) {
+                    Arrival::State(after) => Some(after.settings),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Some((arrival, left))
+        }
+        Ok(None) => None,
+        Err(stop) => Some((Arrival::Stopped(stop), None)),
+    }
+}
+
 /// Breadth-first traversal from the start page and, with `scenario`, from the root wait.
 fn build(
     runner: &Runner<'_>,
@@ -382,32 +414,58 @@ fn build(
                 continue;
             }
         };
-        for step in steps {
-            if graph.trials >= runner.options.max_page_trials {
+        let remaining = runner.options.max_page_trials.saturating_sub(graph.trials);
+        if remaining == 0 {
+            if !steps.is_empty() {
                 graph.truncated = true;
                 return graph;
             }
-            graph.trials += 1;
-            let (arrival, left) = match replay(runner, files, entry, &node.path) {
-                Ok(Some((mut session, _))) => {
-                    let arrival = apply(&mut session, entry, &step);
-                    let stays = matches!((&arrival, &step), (Arrival::State(s), Step::Press(..))
-                        if s.place.key() == node.state.place.key());
-                    let left = if stays {
-                        match apply(&mut session, entry, &Step::Cancel) {
-                            Arrival::State(after) => Some(after.settings),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
-                    (arrival, left)
+            continue;
+        }
+        let hit_limit = steps.len() > remaining;
+        let batch: Vec<Step> = steps.into_iter().take(remaining).collect();
+        graph.trials += batch.len();
+        let extra_permits = runner.claim_extra_workers(batch.len().saturating_sub(1));
+        let outcomes: Vec<PageTrialOutcome> = if !extra_permits.is_empty() {
+            let cursor = AtomicUsize::new(0);
+            let slots: Mutex<Vec<Option<PageTrialOutcome>>> = Mutex::new(vec![None; batch.len()]);
+            let run_loop = || loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                if i >= batch.len() {
+                    break;
                 }
-                Ok(None) => {
-                    graph.diverged += 1;
-                    continue;
+                let outcome = run_page_trial(runner, files, entry, &node, &batch[i]);
+                slots.lock().expect("page trial slots lock")[i] = Some(outcome);
+            };
+            let run_loop_ref = &run_loop;
+            std::thread::scope(|s| {
+                for permit in extra_permits {
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            let _permit = permit;
+                            run_loop_ref();
+                        })
+                        .expect("spawn page trial worker");
                 }
-                Err(stop) => (Arrival::Stopped(stop), None),
+                run_loop();
+            });
+            slots
+                .into_inner()
+                .expect("page trial slots lock")
+                .into_iter()
+                .map(|slot| slot.expect("every trial ran"))
+                .collect()
+        } else {
+            batch
+                .iter()
+                .map(|step| run_page_trial(runner, files, entry, &node, step))
+                .collect()
+        };
+        for (step, outcome) in batch.into_iter().zip(outcomes) {
+            let Some((arrival, left)) = outcome else {
+                graph.diverged += 1;
+                continue;
             };
             let to = match &arrival {
                 Arrival::State(state) => {
@@ -439,6 +497,10 @@ fn build(
                 arrival,
                 left,
             });
+        }
+        if hit_limit {
+            graph.truncated = true;
+            return graph;
         }
     }
     graph
@@ -911,8 +973,8 @@ pub fn unlocks(runner: &Runner<'_>) -> CheckResult {
         Ok(entry) => entry,
         Err(outcome) => return CheckResult::new("P4", P4, outcome),
     };
-    let cleared = match play_route(runner, entry, None, "unlock-route") {
-        Ok(play) => play.system_save,
+    let cleared = match runner.baseline_route() {
+        Ok(play) => play.system_save.as_deref(),
         Err(outcome) => return CheckResult::new("P4", P4, outcome),
     };
     let Some(cleared) = cleared else {
@@ -925,7 +987,7 @@ pub fn unlocks(runner: &Runner<'_>) -> CheckResult {
     let before = build(runner, &[], entry, false, 2);
     let after = build(
         runner,
-        &[(runner.target.system_save_name(), &cleared)],
+        &[(runner.target.system_save_name(), cleared)],
         entry,
         false,
         2,

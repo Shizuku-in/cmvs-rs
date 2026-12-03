@@ -121,9 +121,7 @@ fn growth(samples: &[[usize; 5]]) -> Vec<&'static str> {
 }
 
 pub fn resources(runner: &Runner<'_>) -> CheckResult {
-    let play =
-        scenario_entry(runner, None).and_then(|entry| play_route(runner, entry, None, "resources"));
-    let play = match play {
+    let play = match runner.baseline_route() {
         Ok(play) => play,
         Err(outcome) => return CheckResult::new("L1", L1, outcome),
     };
@@ -162,18 +160,18 @@ pub fn read_skip(runner: &Runner<'_>) -> CheckResult {
         Ok(entry) => entry,
         Err(outcome) => return CheckResult::new("R5", R5, outcome),
     };
-    let first = match play_route(runner, entry, None, "read-first") {
+    let first = match runner.baseline_route() {
         Ok(play) => play,
         Err(outcome) => return CheckResult::new("R5", R5, outcome),
     };
-    let Some(saved) = first.system_save.clone() else {
+    let Some(saved) = first.system_save.as_deref() else {
         return CheckResult::new(
             "R5",
             R5,
             Outcome::Fail("the first pass wrote no system save".into()),
         );
     };
-    let second = match play_route(runner, entry, Some(&saved), "read-second") {
+    let second = match play_route(runner, entry, Some(saved), "read-second") {
         Ok(play) => play,
         Err(outcome) => return CheckResult::new("R5", R5, outcome),
     };

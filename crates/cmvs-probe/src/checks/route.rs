@@ -5,23 +5,29 @@
 //! state is copied between runs. Nothing names a script: a scenario entry is a start-page
 //! button after which a message wait appears, and a choice is a settled button group that
 //! was never visible during a message wait.
-use super::static_checks::ScriptInventory;
+use super::{
+    robustness::{RoutePlay, play_route},
+    static_checks::ScriptInventory,
+};
 use crate::{
     device::Action,
     json::Json,
     observe::{PageSignature, Settle, variables_digest},
     report::{Blocked, CheckResult, Level, Outcome},
     scenario::{Event, STABLE_FRAMES, Scenario, StartLog, drive_to_start},
-    session::{Coverage, Options, Session, Stop},
+    session::{Coverage, Options, Session, SharedCaches, Stop},
     target::Target,
 };
 use cmvs_core::{format::digest::sha256, format::digest::to_hex, format::ps3::Script};
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Write,
     path::Path,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Virtual frames a start-page button gets to show its effect. Frames with a movie
@@ -40,33 +46,122 @@ fn fork_file() -> String {
 struct Fork {
     slot: Vec<u8>,
     system: Option<Vec<u8>>,
+    /// Ambient HUD button groups observed before this checkpoint so resumed branches
+    /// do not mistake an active HUD bar for a choice before another message wait.
+    ambient: HashSet<(usize, [u8; 32])>,
     /// Depth of the choice the branch answers differently.
     depth: usize,
+}
+
+/// Recorded failure when loading a fork checkpoint before falling back to fresh replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ForkLoadFailure {
+    depth: usize,
+    error: String,
 }
 
 /// A route still to run: its choice prefix, and the checkpoint to start from if any.
 #[derive(Debug, Clone)]
 struct Branch {
     picks: Vec<Pick>,
-    fork: Option<std::rc::Rc<Fork>>,
+    fork: Option<Arc<Fork>>,
+}
+
+/// Tracks active parallel worker threads across top-level check scheduling and nested
+/// page-graph trials so total concurrent workers never exceed `--jobs`.
+#[derive(Clone)]
+pub struct JobBudget {
+    max_jobs: usize,
+    active: Arc<AtomicUsize>,
+}
+
+/// RAII permit representing one active spawned worker slot in a [`JobBudget`].
+pub struct WorkerPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII guard temporarily releasing the calling thread's slot while parked in a scope join.
+pub struct ParkedCaller {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ParkedCaller {
+    fn drop(&mut self) {
+        self.active.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl JobBudget {
+    pub fn new(max_jobs: usize) -> Self {
+        Self {
+            max_jobs: max_jobs.max(1),
+            active: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+
+    pub fn park_caller(&self) -> ParkedCaller {
+        let prev = self.active.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev >= 1, "caller slot underflow");
+        ParkedCaller {
+            active: Arc::clone(&self.active),
+        }
+    }
+
+    pub fn claim_extra(&self, want: usize) -> Vec<WorkerPermit> {
+        if want == 0 {
+            return Vec::new();
+        }
+        let mut current = self.active.load(Ordering::Acquire);
+        let claimed = loop {
+            let free = self.max_jobs.saturating_sub(current);
+            let take = want.min(free);
+            if take == 0 {
+                return Vec::new();
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => current = actual,
+            }
+        };
+        (0..claimed)
+            .map(|_| WorkerPermit {
+                active: Arc::clone(&self.active),
+            })
+            .collect()
+    }
 }
 
 /// Creates sessions with fresh user directories under the output directory.
 pub struct Runner<'t> {
     pub target: &'t Target,
-    pub script: &'t std::sync::Arc<Script>,
+    pub script: &'t Arc<Script>,
     pub options: &'t Options,
     pub font: Option<&'t cmvs_font::font::FontRenderer>,
     pub out: &'t Path,
     /// Optional per-game corrections; see `manifest`.
     pub manifest: Option<&'t crate::manifest::Manifest>,
-    count: Cell<usize>,
+    count: Arc<AtomicUsize>,
+    caches: SharedCaches,
+    jobs: JobBudget,
+    entry_cache: OnceLock<Result<(usize, usize), Outcome>>,
+    baseline_route: OnceLock<Result<RoutePlay, Outcome>>,
 }
 
 impl<'t> Runner<'t> {
     pub fn new(
         target: &'t Target,
-        script: &'t std::sync::Arc<Script>,
+        script: &'t Arc<Script>,
         options: &'t Options,
         font: Option<&'t cmvs_font::font::FontRenderer>,
         out: &'t Path,
@@ -78,14 +173,50 @@ impl<'t> Runner<'t> {
             font,
             out,
             manifest: None,
-            count: Cell::new(0),
+            count: Arc::new(AtomicUsize::new(0)),
+            caches: SharedCaches::default(),
+            jobs: JobBudget::new(options.jobs),
+            entry_cache: OnceLock::new(),
+            baseline_route: OnceLock::new(),
         }
     }
     /// The same game and output directory under other options.
     pub fn with_options(&self, options: &'t Options) -> Self {
-        let mut runner = Self::new(self.target, self.script, options, self.font, self.out);
+        let mut runner = Self {
+            target: self.target,
+            script: self.script,
+            options,
+            font: self.font,
+            out: self.out,
+            manifest: self.manifest,
+            count: Arc::clone(&self.count),
+            caches: self.caches.clone(),
+            jobs: self.jobs.clone(),
+            entry_cache: OnceLock::new(),
+            baseline_route: OnceLock::new(),
+        };
         runner.manifest = self.manifest;
         runner
+    }
+    pub fn caches(&self) -> &SharedCaches {
+        &self.caches
+    }
+    pub fn park_caller_worker(&self) -> ParkedCaller {
+        self.jobs.park_caller()
+    }
+    pub fn claim_extra_workers(&self, want: usize) -> Vec<WorkerPermit> {
+        self.jobs.claim_extra(want)
+    }
+    /// Runs the first-choice route from the game's template at most once per runner,
+    /// sharing the deterministic outcome across P4, V5, R5 (first pass), and L1.
+    pub fn baseline_route(&self) -> Result<&RoutePlay, Outcome> {
+        self.baseline_route
+            .get_or_init(|| {
+                let entry = scenario_entry(self, None)?;
+                play_route(self, entry, None, "baseline-route")
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
     /// A new session in a fresh user directory. With `seed`, the directory starts with
     /// that system save; without it the engine falls back to the game's own template.
@@ -106,8 +237,7 @@ impl<'t> Runner<'t> {
         fs::create_dir_all(&users).map_err(|e| e.to_string())?;
         // Several runners may share the output directory; never reuse a user directory.
         let user = loop {
-            let n = self.count.get();
-            self.count.set(n + 1);
+            let n = self.count.fetch_add(1, Ordering::Relaxed);
             let user = users.join(format!("{n:03}-{label}"));
             match fs::create_dir(&user) {
                 Ok(()) => break user,
@@ -118,7 +248,14 @@ impl<'t> Runner<'t> {
         for (name, bytes) in files {
             fs::write(user.join(name), bytes).map_err(|e| e.to_string())?;
         }
-        let mut session = Session::start(self.target, self.script, &user, self.options, self.font)?;
+        let mut session = Session::start_with_caches(
+            self.target,
+            self.script,
+            &user,
+            self.options,
+            self.font,
+            Some(&self.caches),
+        )?;
         session.set_manifest(self.manifest);
         Ok(session)
     }
@@ -325,6 +462,8 @@ struct Route {
     branches: Vec<Branch>,
     /// Depth of the choice this route forked at, when it started from a checkpoint.
     forked_from: Option<usize>,
+    /// Checkpoint load error when a forked branch had to fall back to fresh replay.
+    fork_load_failure: Option<ForkLoadFailure>,
     events: Vec<Json>,
     end_page: Option<PageSignature>,
 }
@@ -356,6 +495,13 @@ impl Route {
             ),
             ("diverged_at", self.diverged.into()),
             ("forked_from", self.forked_from.into()),
+            (
+                "fork_load_error",
+                self.fork_load_failure
+                    .as_ref()
+                    .map(|f| f.error.as_str())
+                    .into(),
+            ),
             ("steps", self.steps.into()),
             ("yields", self.yields.into()),
             ("advances", self.advances.into()),
@@ -436,57 +582,64 @@ struct TreeState<'s> {
     found: Discoveries,
 }
 
-fn explore(
-    session: &mut Session<'_>,
-    entry: (usize, usize),
-    branch: &Branch,
-    tree: &mut TreeState<'_>,
-    index: usize,
-    route: &mut Route,
-) -> End {
-    match explore_scenario(session, entry, branch, tree, index, route) {
-        Ok(end) => end,
-        Err(stop) => End::Stopped(stop),
+#[derive(Debug, PartialEq)]
+struct ForkFallback {
+    error: String,
+    event: Option<Json>,
+}
+
+enum ForkStartError<S> {
+    LoadFailed(ForkFallback),
+    Stopped(S),
+}
+
+fn start_branch_with_fallback<T, S>(
+    has_fork: bool,
+    try_fork: impl FnOnce() -> Result<T, ForkStartError<S>>,
+    start_fresh: impl FnOnce() -> Result<T, S>,
+) -> (Result<T, S>, Option<ForkFallback>) {
+    if !has_fork {
+        return (start_fresh(), None);
+    }
+    match try_fork() {
+        Ok(started) => (Ok(started), None),
+        Err(ForkStartError::LoadFailed(fallback)) => (start_fresh(), Some(fallback)),
+        Err(ForkStartError::Stopped(stop)) => (Err(stop), None),
     }
 }
 
 /// Writes a fork checkpoint at a new choice point; `None` when forking is off or the
 /// engine has no snapshot to save yet.
-fn make_fork(session: &mut Session<'_>, depth: usize) -> Option<std::rc::Rc<Fork>> {
+fn make_fork(
+    session: &mut Session<'_>,
+    depth: usize,
+    ambient: &HashSet<(usize, [u8; 32])>,
+) -> Option<Arc<Fork>> {
     if !session.fork_saves() || !session.save_slot(FORK_SLOT).ok()? {
         return None;
     }
     let slot = fs::read(session.user_dir().join(fork_file())).ok()?;
     let system = fs::read(session.user_dir().join(session.system_save_name())).ok();
     session.note("fork-saved", Json::obj([("depth", Json::from(depth))]));
-    Some(std::rc::Rc::new(Fork {
+    Some(Arc::new(Fork {
         slot,
         system,
+        ambient: ambient.clone(),
         depth,
     }))
 }
 
 fn explore_scenario(
     session: &mut Session<'_>,
-    entry: (usize, usize),
+    scenario: &mut Scenario,
     branch: &Branch,
     tree: &mut TreeState<'_>,
     index: usize,
     route: &mut Route,
 ) -> Result<End, Stop> {
     let prefix = branch.picks.as_slice();
-    let skip = session.route_skip();
-    let mut scenario = match &branch.fork {
-        None => Scenario::begin(session, entry, skip)?,
-        Some(fork) => {
-            let start = drive_to_start(session, &mut StartLog::default())?;
-            session.load_slot(FORK_SLOT).map_err(Stop::Error)?;
-            route.forked_from = Some(fork.depth);
-            Scenario::resume(session, start, skip)
-        }
-    };
     // After a checkpoint load, the first choice may lie before the forking one.
-    let mut aligned = branch.fork.is_none();
+    let mut aligned = route.forked_from.is_none();
     let end = loop {
         let choice = match scenario.next(session)? {
             Event::Wait(_) => {
@@ -504,10 +657,9 @@ fn explore_scenario(
         let key = variables_digest(session.startup());
         if !aligned {
             aligned = true;
-            let last = branch
-                .fork
-                .as_ref()
-                .map_or(0, |f| f.depth)
+            let last = route
+                .forked_from
+                .unwrap_or(0)
                 .min(prefix.len().saturating_sub(1));
             match prefix[..=last]
                 .iter()
@@ -546,7 +698,7 @@ fn explore_scenario(
                 }
                 tree.known.insert(key.clone(), index);
                 let fork = if choice.enabled.len() > 1 {
-                    make_fork(session, depth)
+                    make_fork(session, depth, scenario.ambient())
                 } else {
                     None
                 };
@@ -637,25 +789,6 @@ fn explore_tree(
             frontier.push(branch);
             break;
         }
-        let mut session = match &branch.fork {
-            None => runner.session("route", current.as_deref())?,
-            Some(fork) => {
-                // Carried rounds keep the newest system save; fresh trees use the one the
-                // checkpoint was written with.
-                let system = if carry {
-                    current.as_deref()
-                } else {
-                    fork.system.as_deref()
-                };
-                let name = fork_file();
-                let mut files = vec![(name.as_str(), fork.slot.as_slice())];
-                if let Some(system) = system {
-                    files.push((runner.target.system_save_name(), system));
-                }
-                runner.session_with("route-fork", &files)?
-            }
-        };
-        session.record_coverage();
         let mut route = Route {
             entry,
             picks: Vec::new(),
@@ -668,23 +801,111 @@ fn explore_tree(
             nudges: 0,
             branches: Vec::new(),
             forked_from: None,
+            fork_load_failure: None,
             events: Vec::new(),
             end_page: None,
         };
-        route.end = explore(
-            &mut session,
-            entry,
-            &branch,
-            &mut state,
-            routes.len(),
-            &mut route,
-        );
+        enum StartFailure<'t> {
+            Io(String),
+            Stopped(Box<Session<'t>>, Stop),
+        }
+        let start_fresh = || -> Result<(Session<'_>, Scenario, Option<usize>), StartFailure<'_>> {
+            let mut session = runner
+                .session("route", current.as_deref())
+                .map_err(StartFailure::Io)?;
+            session.record_coverage();
+            let skip = session.route_skip();
+            match Scenario::begin(&mut session, entry, skip) {
+                Ok(scenario) => Ok((session, scenario, None)),
+                Err(stop) => Err(StartFailure::Stopped(Box::new(session), stop)),
+            }
+        };
+        let try_fork = || -> Result<
+            (Session<'_>, Scenario, Option<usize>),
+            ForkStartError<StartFailure<'_>>,
+        > {
+            let fork = branch.fork.as_ref().expect("fork present");
+            // Carried rounds keep the newest system save; fresh trees use the one the
+            // checkpoint was written with.
+            let system = if carry {
+                current.as_deref()
+            } else {
+                fork.system.as_deref()
+            };
+            let name = fork_file();
+            let mut files = vec![(name.as_str(), fork.slot.as_slice())];
+            if let Some(system) = system {
+                files.push((runner.target.system_save_name(), system));
+            }
+            let mut session = runner
+                .session_with("route-fork", &files)
+                .map_err(|e| ForkStartError::Stopped(StartFailure::Io(e)))?;
+            session.record_coverage();
+            let start = match drive_to_start(&mut session, &mut StartLog::default()) {
+                Ok(start) => start,
+                Err(stop) => {
+                    return Err(ForkStartError::Stopped(StartFailure::Stopped(
+                        Box::new(session),
+                        stop,
+                    )));
+                }
+            };
+            if let Err(error) = session.load_slot(FORK_SLOT) {
+                session.note(
+                    "fork-load-failed",
+                    Json::obj([
+                        ("depth", Json::from(fork.depth)),
+                        ("error", Json::from(error.as_str())),
+                    ]),
+                );
+                let event = session.take_events().pop();
+                return Err(ForkStartError::LoadFailed(ForkFallback { error, event }));
+            }
+            let skip = session.route_skip();
+            let mut scenario = Scenario::resume(&mut session, start, skip);
+            scenario.extend_ambient(&fork.ambient);
+            Ok((session, scenario, Some(fork.depth)))
+        };
+        let (started, fallback) =
+            start_branch_with_fallback(branch.fork.is_some(), try_fork, start_fresh);
+        if let Some(fallback) = fallback {
+            let depth = branch.fork.as_ref().map_or(0, |f| f.depth);
+            route.fork_load_failure = Some(ForkLoadFailure {
+                depth,
+                error: fallback.error,
+            });
+            if let Some(event) = fallback.event {
+                route.events.push(event);
+            }
+        }
+        let mut session = match started {
+            Ok((mut session, mut scenario, forked_from)) => {
+                route.forked_from = forked_from;
+                route.end = match explore_scenario(
+                    &mut session,
+                    &mut scenario,
+                    &branch,
+                    &mut state,
+                    routes.len(),
+                    &mut route,
+                ) {
+                    Ok(end) => end,
+                    Err(stop) => End::Stopped(stop),
+                };
+                session
+            }
+            Err(StartFailure::Io(e)) => return Err(e),
+            Err(StartFailure::Stopped(session, stop)) => {
+                route.end = End::Stopped(stop);
+                *session
+            }
+        };
         route.steps = session.startup().steps();
         route.yields = session.yields();
         if let Some(c) = session.take_coverage() {
             coverage.merge(c);
         }
-        route.events = session.take_events();
+        route.events.extend(session.take_events());
         let user = session.user_dir().to_path_buf();
         drop(session);
         if carry && let Ok(saved) = fs::read(user.join(runner.target.system_save_name())) {
@@ -806,6 +1027,19 @@ impl Tree {
                     .map(|b| Json::from(path_text(&b.picks))),
             ),
         );
+        into.set(
+            "fork_load_failures",
+            Json::arr(self.routes.iter().enumerate().filter_map(|(index, r)| {
+                r.fork_load_failure.as_ref().map(|f| {
+                    Json::obj([
+                        ("route", Json::from(index)),
+                        ("depth", Json::from(f.depth)),
+                        ("path", Json::from(path_text(&r.picks))),
+                        ("error", Json::from(f.error.as_str())),
+                    ])
+                })
+            })),
+        );
         into.set("routes", Json::arr(self.routes.iter().map(Route::json)));
     }
 }
@@ -821,6 +1055,19 @@ const ROUNDS_TITLE: &str = "unlock rounds carrying the system save converge";
 /// The first start-page button that enters the scenario, pressing buttons in order until
 /// one does. Cheaper than a full survey for checks that only need one way in.
 pub fn scenario_entry(runner: &Runner<'_>, seed: Option<&[u8]>) -> Result<(usize, usize), Outcome> {
+    if seed.is_none() {
+        return runner
+            .entry_cache
+            .get_or_init(|| discover_scenario_entry(runner, None))
+            .clone();
+    }
+    discover_scenario_entry(runner, seed)
+}
+
+fn discover_scenario_entry(
+    runner: &Runner<'_>,
+    seed: Option<&[u8]>,
+) -> Result<(usize, usize), Outcome> {
     if let Some(entry) = runner.manifest.and_then(|m| m.entry()) {
         return Ok(entry);
     }
@@ -1027,17 +1274,17 @@ pub fn coverage_result(
     let mut rows = Vec::new();
     let (mut total, mut served) = (0usize, 0usize);
     let mut unmatched = Vec::new();
-    for name in coverage.scripts.keys() {
+    for name in coverage.script_names() {
         let label = name.escape_ascii().to_string();
         if !inventory.instruction_starts.contains_key(&label) {
             unmatched.push(label);
         }
     }
     for (name, starts) in &inventory.instruction_starts {
-        let hits = coverage
-            .scripts
-            .get(name.as_bytes())
-            .map_or(0, |pcs| starts.iter().filter(|pc| pcs.contains(pc)).count());
+        let hits = starts
+            .iter()
+            .filter(|&&pc| coverage.contains(name.as_bytes(), pc))
+            .count();
         total += starts.len();
         served += hits;
         rows.push((name.clone(), starts.len(), hits));
@@ -1050,7 +1297,7 @@ pub fn coverage_result(
         .and_then(|mut f| f.write_all(tsv.as_bytes()));
     let outcome = match written {
         Err(e) => Outcome::Fail(format!("coverage.tsv: {e}")),
-        Ok(()) if coverage.scripts.is_empty() => {
+        Ok(()) if coverage.is_empty() => {
             Outcome::Inconclusive("no executed address was recorded".into())
         }
         Ok(()) => Outcome::Pass(Level::L0),
@@ -1103,5 +1350,136 @@ mod tests {
         };
         assert_eq!(path_text(&[pick(1), pick(0), pick(2)]), "1.0.2");
         assert_eq!(path_text(&[]), "");
+    }
+
+    #[test]
+    fn job_budget_enforces_max_jobs_and_reclaims_permits() {
+        let budget = JobBudget::new(4);
+        assert_eq!(budget.active.load(Ordering::Acquire), 1);
+
+        // Caller holds 1 slot, so at most 3 extra slots are available.
+        let extra = budget.claim_extra(10);
+        assert_eq!(extra.len(), 3);
+        assert_eq!(budget.active.load(Ordering::Acquire), 4);
+        assert!(budget.claim_extra(1).is_empty());
+
+        // Dropping 2 permits immediately frees 2 slots for nested workers.
+        let mut extra = extra;
+        extra.truncate(1);
+        assert_eq!(budget.active.load(Ordering::Acquire), 2);
+        let nested = budget.claim_extra(5);
+        assert_eq!(nested.len(), 2);
+        assert_eq!(budget.active.load(Ordering::Acquire), 4);
+        drop(nested);
+        drop(extra);
+        assert_eq!(budget.active.load(Ordering::Acquire), 1);
+
+        // Parking the caller lets top-level dispatch claim all 4 slots, then restores 1 on exit.
+        {
+            let parked = budget.park_caller();
+            assert_eq!(budget.active.load(Ordering::Acquire), 0);
+            let top = budget.claim_extra(8);
+            assert_eq!(top.len(), 4);
+            assert!(budget.claim_extra(1).is_empty());
+            drop(top);
+            assert_eq!(budget.active.load(Ordering::Acquire), 0);
+            drop(parked);
+        }
+        assert_eq!(budget.active.load(Ordering::Acquire), 1);
+
+        // Budget of 0 or 1 never grants extra workers while caller is active.
+        assert!(JobBudget::new(0).claim_extra(4).is_empty());
+        assert!(JobBudget::new(1).claim_extra(4).is_empty());
+    }
+
+    #[test]
+    fn fork_load_failure_falls_back_to_fresh_replay_and_reports_separately() {
+        let mut fresh_runs = 0;
+        let (started, fallback) = start_branch_with_fallback(
+            true,
+            || -> Result<&str, ForkStartError<&str>> {
+                Err(ForkStartError::LoadFailed(ForkFallback {
+                    error: "common script names differ".into(),
+                    event: Some(Json::from("fork-load-failed")),
+                }))
+            },
+            || {
+                fresh_runs += 1;
+                Ok("replayed")
+            },
+        );
+        assert_eq!(fresh_runs, 1);
+        assert_eq!(started, Ok("replayed"));
+        let fallback = fallback.expect("fallback error recorded");
+        assert_eq!(fallback.error, "common script names differ");
+        assert_eq!(fallback.event, Some(Json::from("fork-load-failed")));
+
+        // Even when the fresh replay itself stops, the checkpoint failure is still retained.
+        let (stopped, fallback) = start_branch_with_fallback(
+            true,
+            || -> Result<&str, ForkStartError<&str>> {
+                Err(ForkStartError::LoadFailed(ForkFallback {
+                    error: "checkpoint error".into(),
+                    event: None,
+                }))
+            },
+            || Err("replay-stop"),
+        );
+        assert_eq!(stopped, Err("replay-stop"));
+        assert_eq!(fallback.unwrap().error, "checkpoint error");
+
+        // A genuine title-page stop during fork startup must not fall back silently.
+        let mut fresh_called = false;
+        let (title_stop, fallback) = start_branch_with_fallback(
+            true,
+            || -> Result<&str, ForkStartError<&str>> { Err(ForkStartError::Stopped("title-stop")) },
+            || {
+                fresh_called = true;
+                Ok("unexpected")
+            },
+        );
+        assert!(!fresh_called);
+        assert_eq!(title_stop, Err("title-stop"));
+        assert!(fallback.is_none());
+
+        // Tree::stop remains None when fallback replay reached Start, while details surface
+        // the checkpoint failure separately.
+        let route = Route {
+            entry: (0, 0),
+            picks: vec![Pick {
+                script: "s.ps3".into(),
+                pc: 0x10,
+                button: 1,
+            }],
+            choices: Vec::new(),
+            end: End::Start,
+            diverged: None,
+            steps: 100,
+            yields: 10,
+            advances: 1,
+            nudges: 0,
+            branches: Vec::new(),
+            forked_from: None,
+            fork_load_failure: Some(ForkLoadFailure {
+                depth: 0,
+                error: "common script names differ".into(),
+            }),
+            events: Vec::new(),
+            end_page: None,
+        };
+        let tree = Tree {
+            routes: vec![route],
+            unexplored: Vec::new(),
+            choice_points: 1,
+            found: Discoveries::default(),
+            final_seed: None,
+            events: Vec::new(),
+        };
+        assert!(tree.stop().is_none());
+        let mut details = Json::obj::<&str>([]);
+        tree.details(&mut details);
+        let serialized = details.to_string();
+        assert!(serialized.contains("\"fork_load_failures\""));
+        assert!(serialized.contains("\"fork_load_error\":\"common script names differ\""));
     }
 }

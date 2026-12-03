@@ -134,7 +134,7 @@ cargo run --offline --release -p cmvs-probe -- game --out report --font font.ttf
 
 默认运行 S1–S5、R1 和 D1，生成 `summary.json` 与 `events.jsonl`。输出目录必须尚未存在，探针在其中创建独立用户目录。用 `--checks R2,R3` 选择检查，或用 `--checks all` 运行全部。完整路线可能耗时较长，可用 `--max-steps` 调整每个会话的预算。
 
-`--fork save` 优先从选项处保存的检查点分支。`--without-snapshots` 跳过快照捕获和 V1–V4，不能与 `--fork save` 合用。检查清单见 `--help`，退出码、报告和纠正清单见[探针说明](../../crates/cmvs-probe/README.md)。
+`--fork save`（默认）优先从选项处保存的检查点分支，`--fork replay` 强制每次从头重放；`--jobs <n>` 控制并行工作线程数。`--without-snapshots` 跳过快照捕获和 V1–V4，不能与 `--fork save` 合用。检查清单见 `--help`，退出码、报告和纠正清单见[探针说明](../../crates/cmvs-probe/README.md)。
 
 ## 引擎档案
 

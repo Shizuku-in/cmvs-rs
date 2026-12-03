@@ -937,7 +937,16 @@ impl Machine {
         &mut self,
         max_steps: u64,
     ) -> Result<(u64, StepCode), (u64, Box<DecodeError>)> {
+        self.step_continue_batch_observed(max_steps, |_, _| {})
+    }
+
+    pub(crate) fn step_continue_batch_observed(
+        &mut self,
+        max_steps: u64,
+        mut observe: impl FnMut(&[u8], usize),
+    ) -> Result<(u64, StepCode), (u64, Box<DecodeError>)> {
         if self.pending.is_some() {
+            observe(self.current_name(), self.pc);
             return Ok((0, StepCode::System));
         }
         if max_steps == 0 {
@@ -950,6 +959,7 @@ impl Machine {
             let image = self.images[usize::from(self.slot)]
                 .as_mut()
                 .expect("active image");
+            observe(&image.name, pc);
             let index = match image
                 .instructions
                 .get(hint)

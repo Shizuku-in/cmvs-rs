@@ -846,6 +846,25 @@ impl Runtime {
         self.images.set_decoded_cache_limit(bytes);
         self.movies.set_scene_cache_limit((bytes / 4).min(64 << 20));
     }
+    /// Share parsed read-only CPZ archive indices across sessions; see
+    /// [`crate::host::resources::SharedArchiveCache`].
+    #[doc(hidden)]
+    pub fn set_shared_archive_cache(
+        &mut self,
+        cache: Arc<crate::host::resources::SharedArchiveCache>,
+    ) {
+        self.images.set_shared_archive_cache(Arc::clone(&cache));
+        self.scene_movies.set_shared_archive_cache(cache);
+    }
+    /// Share a thread-safe decoded-image LRU cache across sessions; see
+    /// [`crate::host::image::SharedDecodedCache`].
+    #[doc(hidden)]
+    pub fn set_shared_decoded_image_cache(
+        &mut self,
+        cache: Arc<crate::host::image::SharedDecodedCache>,
+    ) {
+        self.images.set_shared_decoded_cache(cache);
+    }
     /// Configure extra image-decoding threads; see [`ImageArchives::set_decode_threads`].
     pub fn set_image_decode_threads(&mut self, threads: crate::host::image::DecodeThreads) {
         self.images.set_decode_threads(threads);
@@ -1310,14 +1329,31 @@ impl Runtime {
         max_steps: usize,
         backend: &mut impl PlatformBackend,
     ) -> (usize, Result<RuntimeEvent, RuntimeError>) {
+        self.tick_batch_observed(max_steps, backend, |_, _| {})
+    }
+
+    /// Like [`Self::tick_batch`], calling `observe(script_name, pc)` before each attempted VM
+    /// instruction so tools such as coverage probes can batch without per-step dispatch overhead.
+    ///
+    /// `observe` only runs when a VM instruction is actually attempted (never when the session is
+    /// quit, inactive, servicing a dialog or modal movie, parked at a snapshot barrier, or tripping
+    /// the yield watchdog) and runs after due frame callbacks are dispatched. This is an internal
+    /// tooling hook and is not part of the stable public API.
+    #[doc(hidden)]
+    pub fn tick_batch_observed(
+        &mut self,
+        max_steps: usize,
+        backend: &mut impl PlatformBackend,
+        observe: impl FnMut(&[u8], usize),
+    ) -> (usize, Result<RuntimeEvent, RuntimeError>) {
         if max_steps == 0 {
             return (0, Ok(RuntimeEvent::Progress));
         }
         if self.needs_slow_tick() {
-            return (1, self.take_slow_outcome(backend));
+            return (1, self.take_slow_outcome_observed(backend, observe));
         }
         let limit = (max_steps as u64).min(self.yield_watchdog - self.since_yield);
-        let (done, code) = match self.machine.step_continue_batch(limit) {
+        let (done, code) = match self.machine.step_continue_batch_observed(limit, observe) {
             Ok(step) => step,
             Err((done, err)) => {
                 self.steps += done;
@@ -1427,17 +1463,28 @@ impl Runtime {
         &mut self,
         backend: &mut impl PlatformBackend,
     ) -> Result<RuntimeEvent, RuntimeError> {
-        if let Some(outcome) = self.slow_outcome.take() {
-            return *outcome;
-        }
-        self.tick_slow(backend)
+        self.take_slow_outcome_observed(backend, |_, _| {})
     }
 
     #[cold]
     #[inline(never)]
-    fn tick_slow(
+    fn take_slow_outcome_observed(
         &mut self,
         backend: &mut impl PlatformBackend,
+        observe: impl FnMut(&[u8], usize),
+    ) -> Result<RuntimeEvent, RuntimeError> {
+        if let Some(outcome) = self.slow_outcome.take() {
+            return *outcome;
+        }
+        self.tick_slow_observed(backend, observe)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_slow_observed(
+        &mut self,
+        backend: &mut impl PlatformBackend,
+        observe: impl FnMut(&[u8], usize),
     ) -> Result<RuntimeEvent, RuntimeError> {
         if self.quit {
             return Ok(RuntimeEvent::Quit);
@@ -1463,7 +1510,7 @@ impl Runtime {
             });
         }
         let before = self.steps;
-        let event = self.step_once_slow(backend)?;
+        let event = self.step_once_slow_observed(backend, observe)?;
         if self.steps != before {
             if event == RuntimeEvent::Yield {
                 self.since_yield = 0;
@@ -1595,9 +1642,10 @@ impl Runtime {
             self.settings.cvns().auto_skip,
         );
     }
-    fn step_once_slow(
+    fn step_once_slow_observed(
         &mut self,
         backend: &mut impl PlatformBackend,
+        observe: impl FnMut(&[u8], usize),
     ) -> Result<RuntimeEvent, RuntimeError> {
         if self.main_barrier {
             return Ok(RuntimeEvent::MainPreparedNeedsSnapshot);
@@ -1633,8 +1681,9 @@ impl Runtime {
         }
         let code = self
             .machine
-            .step_code()
-            .map_err(|e| RuntimeError::Decode(*e))?;
+            .step_continue_batch_observed(1, observe)
+            .map(|(_, code)| code)
+            .map_err(|(_, e)| RuntimeError::Decode(*e))?;
         self.steps += 1;
         match code {
             StepCode::Continue => {

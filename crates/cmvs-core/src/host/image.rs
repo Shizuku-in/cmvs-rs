@@ -7,15 +7,16 @@ use crate::{
     host::filesystem::HostFs,
     host::resources::{
         ArchiveEntryKey, RegisteredResources, ResourceArchives, ResourceKind, ResourceSource,
+        SharedArchiveCache,
     },
     render::raster::RgbaImage,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     error::Error,
     fmt,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 mod cache;
 mod pool;
@@ -175,62 +176,284 @@ pub trait ImageSource {
     }
 }
 
+type ReferenceEntries = Vec<(Vec<u8>, ArchiveEntryKey)>;
+type AliasHit = (u128, ReferenceEntries);
+
 struct EntryAlias {
     identity: u128,
-    refs: Vec<(Vec<u8>, ArchiveEntryKey)>,
+    refs: ReferenceEntries,
+}
+
+struct CacheSlot {
+    image: DecodedImage,
+    stamp: u64,
+    bytes: usize,
 }
 
 /// Decoded images by the identity of their bytes, least recently used first out.
 /// Hits share pixels (and the texture cache's content hash) with the first decode.
-#[derive(Default)]
 struct DecodedCache {
-    entries: VecDeque<(u128, DecodedImage)>,
+    entries: HashMap<u128, CacheSlot>,
+    lru: VecDeque<(u128, u64)>,
+    next_stamp: u64,
     aliases: BTreeMap<ArchiveEntryKey, EntryAlias>,
+    max_aliases: usize,
     bytes: usize,
     limit: usize,
 }
+impl Default for DecodedCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            next_stamp: 0,
+            aliases: BTreeMap::new(),
+            max_aliases: Self::MAX_ALIASES,
+            bytes: 0,
+            limit: 0,
+        }
+    }
+}
 impl DecodedCache {
     const MAX_ALIASES: usize = 1024;
+    const SHARED_MAX_ALIASES: usize = 16_384;
+
+    fn bump_stamp(&mut self) -> u64 {
+        self.next_stamp = self.next_stamp.wrapping_add(1);
+        self.next_stamp
+    }
+
+    fn compact_lru(&mut self) {
+        if self.lru.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            let entries = &self.entries;
+            self.lru
+                .retain(|(id, stamp)| entries.get(id).is_some_and(|slot| slot.stamp == *stamp));
+        }
+    }
 
     fn get(&mut self, identity: u128) -> Option<DecodedImage> {
-        let at = self.entries.iter().position(|(id, _)| *id == identity)?;
-        let entry = self.entries.remove(at).expect("found above");
-        let image = entry.1.clone();
-        self.entries.push_front(entry);
+        let stamp = self.next_stamp.wrapping_add(1);
+        let slot = self.entries.get_mut(&identity)?;
+        self.next_stamp = stamp;
+        slot.stamp = stamp;
+        let image = slot.image.clone();
+        self.lru.push_back((identity, stamp));
+        self.compact_lru();
         Some(image)
     }
+
+    fn get_or_prune_alias(
+        &mut self,
+        entry: &ArchiveEntryKey,
+        identity: u128,
+    ) -> Option<DecodedImage> {
+        if let Some(image) = self.get(identity) {
+            return Some(image);
+        }
+        if self
+            .aliases
+            .get(entry)
+            .is_some_and(|alias| alias.identity == identity)
+        {
+            self.aliases.remove(entry);
+        }
+        None
+    }
+
     fn evict_to(&mut self, bytes: usize) {
         while self.bytes > bytes {
-            let (_, old) = self.entries.pop_back().expect("bytes imply entries");
-            self.bytes -= old.pixels.pixels().len();
+            let Some((id, stamp)) = self.lru.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|slot| slot.stamp == stamp)
+                && let Some(old) = self.entries.remove(&id)
+            {
+                self.bytes -= old.bytes;
+            }
         }
         if self.limit == 0 {
+            self.entries.clear();
+            self.lru.clear();
+            self.bytes = 0;
             self.aliases.clear();
         }
     }
+
     fn insert(&mut self, identity: u128, image: &DecodedImage) {
         let size = image.pixels.pixels().len();
-        if size > self.limit || self.entries.iter().any(|(id, _)| *id == identity) {
+        if size > self.limit || self.entries.contains_key(&identity) {
             return;
         }
         self.evict_to(self.limit - size);
+        let stamp = self.bump_stamp();
         self.bytes += size;
-        self.entries.push_front((identity, image.clone()));
+        self.entries.insert(
+            identity,
+            CacheSlot {
+                image: image.clone(),
+                stamp,
+                bytes: size,
+            },
+        );
+        self.lru.push_back((identity, stamp));
+        self.compact_lru();
     }
+
     fn insert_alias(
         &mut self,
         entry: ArchiveEntryKey,
         identity: u128,
         refs: Vec<(Vec<u8>, ArchiveEntryKey)>,
     ) {
-        if self.limit == 0 || !self.entries.iter().any(|(id, _)| *id == identity) {
+        if self.limit == 0 || !self.entries.contains_key(&identity) {
             return;
         }
         // Discard keys from older archive registrations first.
-        if self.aliases.len() == Self::MAX_ALIASES && !self.aliases.contains_key(&entry) {
+        if self.aliases.len() >= self.max_aliases && !self.aliases.contains_key(&entry) {
             self.aliases.pop_first();
         }
         self.aliases.insert(entry, EntryAlias { identity, refs });
+    }
+}
+
+/// Thread-safe decoded-image LRU cache shared across sessions opening the same read-only archives.
+///
+/// Pixel buffers inside [`DecodedImage`] are immutable and reference-counted, so hits across
+/// concurrent sessions share memory without copying pixels or holding the lock during decoding.
+/// This is an internal multi-session tooling hook and is not part of the stable public API.
+#[doc(hidden)]
+pub struct SharedDecodedCache {
+    limit: usize,
+    inner: Mutex<DecodedCache>,
+}
+
+impl SharedDecodedCache {
+    /// Creates a shared decoded-image cache bounded to `limit_bytes` of decoded RGBA pixels.
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            limit: limit_bytes,
+            inner: Mutex::new(DecodedCache {
+                limit: limit_bytes,
+                max_aliases: DecodedCache::SHARED_MAX_ALIASES,
+                ..DecodedCache::default()
+            }),
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.limit > 0
+    }
+
+    fn get(&self, identity: u128) -> Option<DecodedImage> {
+        self.inner
+            .lock()
+            .expect("shared decoded cache lock")
+            .get(identity)
+    }
+
+    fn get_or_prune_alias(&self, entry: &ArchiveEntryKey, identity: u128) -> Option<DecodedImage> {
+        self.inner
+            .lock()
+            .expect("shared decoded cache lock")
+            .get_or_prune_alias(entry, identity)
+    }
+
+    fn insert(&self, identity: u128, image: &DecodedImage) {
+        self.inner
+            .lock()
+            .expect("shared decoded cache lock")
+            .insert(identity, image);
+    }
+
+    fn lookup_alias(&self, entry: &ArchiveEntryKey) -> Option<AliasHit> {
+        self.inner
+            .lock()
+            .expect("shared decoded cache lock")
+            .aliases
+            .get(entry)
+            .map(|alias| (alias.identity, alias.refs.clone()))
+    }
+
+    fn insert_alias(
+        &self,
+        entry: ArchiveEntryKey,
+        identity: u128,
+        refs: Vec<(Vec<u8>, ArchiveEntryKey)>,
+    ) {
+        self.inner
+            .lock()
+            .expect("shared decoded cache lock")
+            .insert_alias(entry, identity, refs);
+    }
+}
+
+enum DecodedCacheStore {
+    Local(DecodedCache),
+    Shared(Arc<SharedDecodedCache>),
+}
+
+impl Default for DecodedCacheStore {
+    fn default() -> Self {
+        Self::Local(DecodedCache::default())
+    }
+}
+
+impl DecodedCacheStore {
+    fn is_enabled(&self) -> bool {
+        match self {
+            Self::Local(decoded) => decoded.limit > 0,
+            Self::Shared(shared) => shared.is_enabled(),
+        }
+    }
+
+    fn get(&mut self, identity: u128) -> Option<DecodedImage> {
+        match self {
+            Self::Local(decoded) => decoded.get(identity),
+            Self::Shared(shared) => shared.get(identity),
+        }
+    }
+
+    fn get_or_prune_alias(
+        &mut self,
+        entry: &ArchiveEntryKey,
+        identity: u128,
+    ) -> Option<DecodedImage> {
+        match self {
+            Self::Local(decoded) => decoded.get_or_prune_alias(entry, identity),
+            Self::Shared(shared) => shared.get_or_prune_alias(entry, identity),
+        }
+    }
+
+    fn insert(&mut self, identity: u128, image: &DecodedImage) {
+        match self {
+            Self::Local(decoded) => decoded.insert(identity, image),
+            Self::Shared(shared) => shared.insert(identity, image),
+        }
+    }
+
+    fn lookup_alias(&self, entry: &ArchiveEntryKey) -> Option<AliasHit> {
+        match self {
+            Self::Local(decoded) => decoded
+                .aliases
+                .get(entry)
+                .map(|alias| (alias.identity, alias.refs.clone())),
+            Self::Shared(shared) => shared.lookup_alias(entry),
+        }
+    }
+
+    fn insert_alias(
+        &mut self,
+        entry: ArchiveEntryKey,
+        identity: u128,
+        refs: Vec<(Vec<u8>, ArchiveEntryKey)>,
+    ) {
+        match self {
+            Self::Local(decoded) => decoded.insert_alias(entry, identity, refs),
+            Self::Shared(shared) => shared.insert_alias(entry, identity, refs),
+        }
     }
 }
 /// Owned read with an opaque deferred-cache token. This keeps outer insertions after
@@ -245,7 +468,7 @@ pub struct ImageRead {
 pub struct ImageArchives {
     archives: ResourceArchives,
     cache: Cache,
-    decoded: DecodedCache,
+    decoded: DecodedCacheStore,
     threads: DecodeThreads,
 }
 impl ImageArchives {
@@ -262,7 +485,7 @@ impl ImageArchives {
         Ok(Self {
             archives: ResourceArchives::with_fs(root, fs)?,
             cache: Cache::default(),
-            decoded: DecodedCache::default(),
+            decoded: DecodedCacheStore::default(),
             threads: DecodeThreads::default(),
         })
     }
@@ -270,6 +493,16 @@ impl ImageArchives {
     #[cfg(feature = "std-fs")]
     pub fn new(root: impl AsRef<Path>) -> Result<Self, Box<dyn Error + Send + Sync>> {
         Self::with_fs(root, crate::host::filesystem::default_fs())
+    }
+    /// Share parsed archive indices and stable archive IDs across sessions.
+    #[doc(hidden)]
+    pub fn set_shared_archive_cache(&mut self, cache: Arc<SharedArchiveCache>) {
+        self.archives.set_shared_archive_cache(cache);
+    }
+    /// Share a thread-safe decoded-image LRU cache across sessions.
+    #[doc(hidden)]
+    pub fn set_shared_decoded_cache(&mut self, cache: Arc<SharedDecodedCache>) {
+        self.decoded = DecodedCacheStore::Shared(cache);
     }
     /// Keeps up to `bytes` of raw compressed image payloads cached via `0x203f`
     /// (`32 MiB` by default; `0` disables raw caching).
@@ -279,8 +512,20 @@ impl ImageArchives {
     /// Keeps up to `bytes` of decoded RGBA for images loaded again (0, the default,
     /// disables it). Results are unchanged; repeated loads skip decoding.
     pub fn set_decoded_cache_limit(&mut self, bytes: usize) {
-        self.decoded.limit = bytes;
-        self.decoded.evict_to(bytes);
+        match &mut self.decoded {
+            DecodedCacheStore::Local(decoded) => {
+                decoded.limit = bytes;
+                decoded.evict_to(bytes);
+            }
+            DecodedCacheStore::Shared(_) => {
+                let mut local = DecodedCache {
+                    limit: bytes,
+                    ..DecodedCache::default()
+                };
+                local.evict_to(bytes);
+                self.decoded = DecodedCacheStore::Local(local);
+            }
+        }
     }
     /// Lets image decodes use extra threads. Results are unchanged.
     pub fn set_decode_threads(&mut self, threads: DecodeThreads) {
@@ -301,7 +546,7 @@ impl ImageArchives {
 pub struct Registered<'a> {
     inner: RegisteredResources<'a>,
     cache: &'a mut Cache,
-    decoded: &'a mut DecodedCache,
+    decoded: &'a mut DecodedCacheStore,
     threads: DecodeThreads,
 }
 impl ImageSource for Registered<'_> {
@@ -322,7 +567,7 @@ impl ImageSource for Registered<'_> {
         self.cache.finish(read);
     }
     fn caches_decodes(&self) -> bool {
-        self.decoded.limit > 0
+        self.decoded.is_enabled()
     }
     fn cached_decode(&mut self, identity: u128) -> Option<DecodedImage> {
         self.decoded.get(identity)
@@ -337,12 +582,7 @@ impl ImageSource for Registered<'_> {
         let Some(entry_key) = self.inner.locate(name)? else {
             return Ok(EntryLookup::None);
         };
-        let Some((identity, refs)) = self
-            .decoded
-            .aliases
-            .get(&entry_key)
-            .map(|alias| (alias.identity, alias.refs.clone()))
-        else {
+        let Some((identity, refs)) = self.decoded.lookup_alias(&entry_key) else {
             return Ok(EntryLookup::Miss(entry_key));
         };
         // A missing reference must take the ordinary recursive path to refill the raw cache.
@@ -351,7 +591,7 @@ impl ImageSource for Registered<'_> {
                 return Ok(EntryLookup::Miss(entry_key));
             }
         }
-        if let Some(image) = self.decoded.get(identity) {
+        if let Some(image) = self.decoded.get_or_prune_alias(&entry_key, identity) {
             // References are recorded on decode completion, deepest first. Raw-cache hits
             // move to the front when each read begins, in the opposite order.
             for (name, _) in refs.iter().rev() {
@@ -364,7 +604,6 @@ impl ImageSource for Registered<'_> {
                 refs,
             })
         } else {
-            self.decoded.aliases.remove(&entry_key);
             Ok(EntryLookup::Miss(entry_key))
         }
     }
@@ -1164,5 +1403,60 @@ mod decoded_cache_tests {
         raw_cache.arm();
         let cached = raw_cache.begin(b"base.pb3", &mut src).unwrap().unwrap();
         assert_eq!(cached.origin, Some(key_a));
+    }
+
+    #[test]
+    fn shared_decoded_cache_evicts_lru_and_preserves_aliases() {
+        let shared = SharedDecodedCache::new(8);
+        let mk = |r: u8| DecodedImage {
+            pixels: RgbaImage::new(1, 1, vec![r, 0, 0, 255]).unwrap(),
+            alpha: true,
+        };
+        let key1 = ArchiveEntryKey {
+            archive_id: 1,
+            entry_index: 1,
+        };
+        let key2 = ArchiveEntryKey {
+            archive_id: 1,
+            entry_index: 2,
+        };
+        let key3 = ArchiveEntryKey {
+            archive_id: 1,
+            entry_index: 3,
+        };
+        shared.insert(1, &mk(10));
+        shared.insert_alias(key1, 1, Vec::new());
+        shared.insert(2, &mk(20));
+        shared.insert_alias(key2, 2, Vec::new());
+        // Touch entry 1 so entry 2 becomes least recently used.
+        assert_eq!(shared.get(1).unwrap().pixels.pixels()[0], 10);
+        // Inserting entry 3 (4 bytes) exceeds 8 bytes and must evict entry 2, keeping entry 1.
+        shared.insert(3, &mk(30));
+        shared.insert_alias(key3, 3, Vec::new());
+        assert_eq!(shared.get(1).unwrap().pixels.pixels()[0], 10);
+        assert!(shared.get(2).is_none());
+        assert_eq!(shared.get(3).unwrap().pixels.pixels()[0], 30);
+        assert_eq!(shared.lookup_alias(&key1).unwrap().0, 1);
+        assert_eq!(shared.lookup_alias(&key3).unwrap().0, 3);
+
+        // Pruning a stale alias removes key2 when entry 2 is still absent, but never removes
+        // an alias whose identity has already been updated or re-inserted.
+        assert!(shared.get_or_prune_alias(&key2, 2).is_none());
+        assert!(shared.lookup_alias(&key2).is_none());
+
+        // Rebind key1 -> identity 3, then simulate a stale lookup for evicted identity 2 on key1:
+        // must not prune the newer alias pointing at identity 3.
+        shared.insert_alias(key1, 3, Vec::new());
+        assert!(shared.get_or_prune_alias(&key1, 2).is_none());
+        assert_eq!(shared.lookup_alias(&key1).unwrap().0, 3);
+        assert_eq!(
+            shared.get_or_prune_alias(&key1, 3).unwrap().pixels.pixels()[0],
+            30
+        );
+
+        // Zero-limit shared cache reports disabled without touching entries.
+        let disabled = SharedDecodedCache::new(0);
+        assert!(!disabled.is_enabled());
+        assert!(shared.is_enabled());
     }
 }

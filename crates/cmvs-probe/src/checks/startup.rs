@@ -5,7 +5,7 @@ use crate::{
     observe::{Observation, PageSignature, state_digest},
     report::{CheckResult, Level, Outcome},
     scenario::{StartLog, drive_to_start},
-    session::{Options, Session, Stop},
+    session::{Options, Session, SharedCaches, Stop},
     target::{Target, cap},
 };
 use cmvs_core::{format::digest::to_hex, format::ps3::Script, runtime::load_start};
@@ -54,7 +54,20 @@ pub fn run_to_start(
     font: Option<&cmvs_font::font::FontRenderer>,
     manifest: Option<&crate::manifest::Manifest>,
 ) -> Result<StartRun, String> {
-    let mut session = Session::start(target, script, user, options, font)?;
+    run_to_start_with_caches(target, script, user, options, font, manifest, None)
+}
+
+/// Like [`run_to_start`], installing shared read-only archive and decoded-image caches.
+pub fn run_to_start_with_caches(
+    target: &Target,
+    script: impl cmvs_core::vm::machine::IntoSharedScript,
+    user: &Path,
+    options: &Options,
+    font: Option<&cmvs_font::font::FontRenderer>,
+    manifest: Option<&crate::manifest::Manifest>,
+    caches: Option<&SharedCaches>,
+) -> Result<StartRun, String> {
+    let mut session = Session::start_with_caches(target, script, user, options, font, caches)?;
     session.set_manifest(manifest);
     let mut log = StartLog::default();
     let (reached, stop) = match drive_to_start(&mut session, &mut log) {

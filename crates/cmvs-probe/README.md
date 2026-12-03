@@ -23,7 +23,9 @@ cargo run --release -p cmvs-probe -- game --out report --font font.ttf
 
 `--out` must name a new directory. The default checks are S1–S5, R1 and D1. Use
 `--checks all` to include full-route checks or `--checks R2,R3` to select specific
-checks. `--help` lists all IDs, options and budgets. The output contains
+checks. `--fork save` (default when snapshots are enabled) forks route branches from
+choice checkpoints, and `--jobs <n>` controls parallel worker threads (`--jobs 1` runs
+serially). `--help` lists all IDs, options and budgets. The output contains
 `summary.json` and `events.jsonl`. Compare report directories with
 `python3 -I tools/probe_matrix.py report1 report2 --markdown`.
 

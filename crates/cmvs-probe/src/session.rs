@@ -8,14 +8,54 @@ use crate::{
     target::{Target, cap},
 };
 use cmvs_core::{
-    format::digest::Sha256, host::input::CodeInput, host::input::KeyBindings,
-    host::platform::RecordingBackend, profile::GateErrorKind, runtime::Runtime,
-    runtime::RuntimeEvent, runtime::RuntimeOptions, runtime::SaveStorage, runtime::SnapshotPolicy,
+    format::digest::Sha256,
+    host::{
+        image::SharedDecodedCache,
+        input::{CodeInput, KeyBindings},
+        platform::RecordingBackend,
+        resources::SharedArchiveCache,
+    },
+    profile::GateErrorKind,
+    runtime::{Runtime, RuntimeEvent, RuntimeOptions, SaveStorage, SnapshotPolicy},
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+/// Default shared decoded-image LRU budget across probe sessions (512 MiB).
+const SHARED_DECODED_IMAGE_CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum pure VM instructions executed per `tick_batch` call inside [`Session::frame`].
+const VM_BATCH_STEPS: usize = 4096;
+
+/// Thread-safe read-only caches shared by every [`Session`] created by one probe run.
+#[derive(Clone)]
+pub struct SharedCaches {
+    archives: Arc<SharedArchiveCache>,
+    decoded_images: Arc<SharedDecodedCache>,
+}
+
+impl Default for SharedCaches {
+    fn default() -> Self {
+        Self::new(SHARED_DECODED_IMAGE_CACHE_BYTES)
+    }
+}
+
+impl SharedCaches {
+    pub fn new(decoded_image_bytes: usize) -> Self {
+        Self {
+            archives: Arc::new(SharedArchiveCache::new()),
+            decoded_images: Arc::new(SharedDecodedCache::new(decoded_image_bytes)),
+        }
+    }
+}
+
+pub fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 12)
+}
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -40,6 +80,8 @@ pub struct Options {
     pub render_frames: bool,
     pub block_presumed: bool,
     pub block_unreviewed: bool,
+    /// Maximum worker threads for parallel probe checks and page trials.
+    pub jobs: usize,
 }
 
 impl Default for Options {
@@ -53,12 +95,12 @@ impl Default for Options {
             max_rounds: 4,
             max_page_trials: 400,
             route_skip: true,
-            fork_saves: false,
+            fork_saves: true,
             capture_snapshots: true,
             render_frames: false,
-
             block_presumed: false,
             block_unreviewed: false,
+            jobs: default_jobs(),
         }
     }
 }
@@ -79,6 +121,7 @@ impl Options {
             ("render_frames", self.render_frames.into()),
             ("block_presumed", self.block_presumed.into()),
             ("block_unreviewed", self.block_unreviewed.into()),
+            ("jobs", self.jobs.into()),
         ])
     }
 }
@@ -155,27 +198,108 @@ pub struct Session<'a> {
 }
 
 /// Executed instruction addresses by script name: the PC before each VM step.
+///
+/// Stores executed byte offsets in per-script bitsets (`Vec<u64>`) with a single-entry
+/// active-script cache so steady-state recording avoids hashing script names or PCs.
 #[derive(Debug, Default, Clone)]
 pub struct Coverage {
-    pub scripts: HashMap<Vec<u8>, HashSet<u32>>,
+    scripts: HashMap<Vec<u8>, Vec<u64>>,
+    has_active: bool,
+    active_name: Vec<u8>,
+    active_bits: Vec<u64>,
 }
 
 impl Coverage {
-    fn record(&mut self, script: &[u8], pc: usize) {
-        let pc = pc as u32;
-        match self.scripts.get_mut(script) {
-            Some(set) => {
-                set.insert(pc);
+    fn flush_active(&mut self) {
+        if !self.has_active {
+            return;
+        }
+        self.has_active = false;
+        let name = std::mem::take(&mut self.active_name);
+        let bits = std::mem::take(&mut self.active_bits);
+        match self.scripts.entry(name) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(bits);
             }
-            None => {
-                self.scripts.insert(script.to_vec(), HashSet::from([pc]));
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                Self::merge_bits(slot.get_mut(), &bits);
             }
         }
     }
-    pub fn merge(&mut self, other: Coverage) {
-        for (script, pcs) in other.scripts {
-            self.scripts.entry(script).or_default().extend(pcs);
+
+    #[cold]
+    #[inline(never)]
+    fn switch_script(&mut self, script: &[u8]) {
+        self.flush_active();
+        match self.scripts.remove_entry(script) {
+            Some((name, bits)) => {
+                self.active_name = name;
+                self.active_bits = bits;
+            }
+            None => {
+                self.active_name.clear();
+                self.active_name.extend_from_slice(script);
+                self.active_bits.clear();
+            }
         }
+        self.has_active = true;
+    }
+
+    fn merge_bits(dst: &mut Vec<u64>, src: &[u64]) {
+        if src.len() > dst.len() {
+            dst.resize(src.len(), 0);
+        }
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d |= s;
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, script: &[u8], pc: usize) {
+        if !self.has_active || self.active_name.as_slice() != script {
+            self.switch_script(script);
+        }
+        let word = pc >> 6;
+        if word >= self.active_bits.len() {
+            self.active_bits.resize(word + 1, 0);
+        }
+        self.active_bits[word] |= 1u64 << (pc & 63);
+    }
+
+    pub fn merge(&mut self, mut other: Coverage) {
+        self.flush_active();
+        other.flush_active();
+        for (script, bits) in other.scripts {
+            match self.scripts.get_mut(&script) {
+                Some(existing) => Self::merge_bits(existing, &bits),
+                None => {
+                    self.scripts.insert(script, bits);
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_active && self.scripts.is_empty()
+    }
+
+    pub fn script_names(&self) -> impl Iterator<Item = &[u8]> {
+        let active = self.has_active.then_some(self.active_name.as_slice());
+        self.scripts.keys().map(Vec::as_slice).chain(active)
+    }
+
+    pub fn contains(&self, script: &[u8], pc: u32) -> bool {
+        let bits = if self.has_active && self.active_name.as_slice() == script {
+            self.active_bits.as_slice()
+        } else {
+            match self.scripts.get(script) {
+                Some(bits) => bits.as_slice(),
+                None => return false,
+            }
+        };
+        let index = pc as usize;
+        bits.get(index >> 6)
+            .is_some_and(|&word| (word & (1u64 << (index & 63))) != 0)
     }
 }
 
@@ -187,6 +311,18 @@ impl<'a> Session<'a> {
         user: &Path,
         options: &Options,
         font: Option<&cmvs_font::font::FontRenderer>,
+    ) -> Result<Self, String> {
+        Self::start_with_caches(target, script, user, options, font, None)
+    }
+
+    /// Like [`Self::start`], installing shared read-only archive and decoded-image caches.
+    pub fn start_with_caches(
+        target: &'a Target,
+        script: impl cmvs_core::vm::machine::IntoSharedScript,
+        user: &Path,
+        options: &Options,
+        font: Option<&cmvs_font::font::FontRenderer>,
+        caches: Option<&SharedCaches>,
     ) -> Result<Self, String> {
         if options.render_frames && font.is_none() {
             return Err("software frame rendering requires a font".into());
@@ -211,6 +347,10 @@ impl<'a> Session<'a> {
             },
         )
         .map_err(|e| e.to_string())?;
+        if let Some(caches) = caches {
+            run.set_shared_archive_cache(Arc::clone(&caches.archives));
+            run.set_shared_decoded_image_cache(Arc::clone(&caches.decoded_images));
+        }
         run.set_mgv_factory(Box::new(cmvs_video::TheoraFactory));
         run.set_record_text(true);
         if let Some(font) = font {
@@ -271,12 +411,14 @@ impl<'a> Session<'a> {
     pub fn startup(&self) -> &Runtime {
         &self.run
     }
-    /// Starts recording executed addresses; costs one set insertion per VM step.
+    /// Starts recording executed addresses into per-script bitsets.
     pub fn record_coverage(&mut self) {
         self.coverage.get_or_insert_with(Coverage::default);
     }
     pub fn take_coverage(&mut self) -> Option<Coverage> {
-        self.coverage.take()
+        let mut coverage = self.coverage.take()?;
+        coverage.flush_active();
+        Some(coverage)
     }
     /// Holds `codes` on every following frame until replaced.
     pub fn hold(&mut self, codes: Vec<usize>) {
@@ -416,14 +558,21 @@ impl<'a> Session<'a> {
     /// frame and observes. Events are recorded for script and page changes.
     pub fn frame(&mut self) -> Result<Observation, Stop> {
         loop {
-            if self.run.steps() >= self.max_steps {
+            let remaining = self.max_steps.saturating_sub(self.run.steps());
+            if remaining == 0 {
                 return Err(self.stop(Stop::Budget));
             }
-            if let Some(coverage) = &mut self.coverage {
-                let machine = self.run.machine();
-                coverage.record(machine.current_name(), machine.pc());
-            }
-            let event = match self.run.tick(&mut self.backend) {
+            let budget = remaining.min(VM_BATCH_STEPS as u64) as usize;
+            let (_, tick_result) = match &mut self.coverage {
+                Some(coverage) => {
+                    self.run
+                        .tick_batch_observed(budget, &mut self.backend, |script, pc| {
+                            coverage.record(script, pc)
+                        })
+                }
+                None => self.run.tick_batch(budget, &mut self.backend),
+            };
+            let event = match tick_result {
                 Ok(event) => event,
                 Err(error) => {
                     let stop = match error.as_gate() {
@@ -718,5 +867,66 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bitset_coverage_tracks_script_switches_and_merges() {
+        let mut a = Coverage::default();
+        assert!(a.is_empty());
+        a.record(b"main.ps3", 0);
+        a.record(b"main.ps3", 63);
+        a.record(b"main.ps3", 64);
+        a.record(b"intproc.ps3", 0x1234);
+        a.record(b"main.ps3", 0x200);
+        assert!(!a.is_empty());
+        assert!(a.contains(b"main.ps3", 0));
+        assert!(a.contains(b"main.ps3", 63));
+        assert!(a.contains(b"main.ps3", 64));
+        assert!(a.contains(b"main.ps3", 0x200));
+        assert!(!a.contains(b"main.ps3", 1));
+        assert!(a.contains(b"intproc.ps3", 0x1234));
+        assert!(!a.contains(b"other.ps3", 0));
+
+        let mut b = Coverage::default();
+        b.record(b"main.ps3", 1);
+        b.record(b"sn1001.ps3", 0x400);
+        a.merge(b);
+
+        assert!(a.contains(b"main.ps3", 0));
+        assert!(a.contains(b"main.ps3", 1));
+        assert!(a.contains(b"main.ps3", 0x200));
+        assert!(a.contains(b"intproc.ps3", 0x1234));
+        assert!(a.contains(b"sn1001.ps3", 0x400));
+        let mut names: Vec<Vec<u8>> = a.script_names().map(|n| n.to_vec()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                b"intproc.ps3".to_vec(),
+                b"main.ps3".to_vec(),
+                b"sn1001.ps3".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn bitset_coverage_moves_buffers_without_reallocating_on_script_switches() {
+        let mut cov = Coverage::default();
+        cov.record(b"main.ps3", 0x4000);
+        let main_bits_ptr = cov.active_bits.as_ptr();
+        let main_name_ptr = cov.active_name.as_ptr();
+
+        cov.record(b"intproc.ps3", 0x1000);
+        let int_bits_ptr = cov.active_bits.as_ptr();
+        let int_name_ptr = cov.active_name.as_ptr();
+
+        // Switching back and forth must move the owned vectors directly without reallocation.
+        cov.record(b"main.ps3", 0x10);
+        assert_eq!(cov.active_bits.as_ptr(), main_bits_ptr);
+        assert_eq!(cov.active_name.as_ptr(), main_name_ptr);
+
+        cov.record(b"intproc.ps3", 0x20);
+        assert_eq!(cov.active_bits.as_ptr(), int_bits_ptr);
+        assert_eq!(cov.active_name.as_ptr(), int_name_ptr);
     }
 }

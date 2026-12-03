@@ -21,7 +21,7 @@ pub const CPZ7_HEADER_SIZE: usize = 72;
 /// across titles.
 // Engine argument order (reverse of startup pushes). AOITORI uses zeros; REALIVE, SEISHUNF and
 // KUNADO obtain these four values from their respective startup archive registrations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Cpz7Parameters {
     pub directory_step_xor: u32,
     pub file_step_xor: u32,
