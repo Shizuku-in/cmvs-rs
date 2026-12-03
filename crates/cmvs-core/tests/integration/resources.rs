@@ -641,50 +641,17 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
         io::{self, Cursor, Read, Seek, SeekFrom, Write},
         path::Path,
         sync::{
-            Arc, Condvar, Mutex,
+            Arc, Barrier, Mutex,
             atomic::{AtomicUsize, Ordering as AtomicOrdering},
         },
         thread,
     };
 
-    struct Gate {
-        entered: Mutex<bool>,
-        released: Mutex<bool>,
-        cv: Condvar,
-    }
-    impl Gate {
-        fn new() -> Self {
-            Self {
-                entered: Mutex::new(false),
-                released: Mutex::new(false),
-                cv: Condvar::new(),
-            }
-        }
-        fn enter_and_wait(&self) {
-            *self.entered.lock().unwrap() = true;
-            self.cv.notify_all();
-            let mut released = self.released.lock().unwrap();
-            while !*released {
-                released = self.cv.wait(released).unwrap();
-            }
-        }
-        fn wait_entered(&self) {
-            let mut entered = self.entered.lock().unwrap();
-            while !*entered {
-                entered = self.cv.wait(entered).unwrap();
-            }
-        }
-        fn release(&self) {
-            *self.released.lock().unwrap() = true;
-            self.cv.notify_all();
-        }
-    }
-
     struct InstrumentedFile {
         cursor: Cursor<Vec<u8>>,
         parse_reads: Arc<AtomicUsize>,
         counted: bool,
-        gate: Option<Arc<Gate>>,
+        gate: Option<Arc<Barrier>>,
         fail_read: bool,
     }
     impl Read for InstrumentedFile {
@@ -693,7 +660,9 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
                 self.counted = true;
                 self.parse_reads.fetch_add(1, AtomicOrdering::SeqCst);
                 if let Some(gate) = self.gate.take() {
-                    gate.enter_and_wait();
+                    // Signal that parsing started, then wait for the test to release it.
+                    gate.wait();
+                    gate.wait();
                 }
                 if self.fail_read {
                     return Err(io::Error::other("injected header read failure"));
@@ -738,7 +707,7 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
     struct TestFs {
         files: BTreeMap<PathBuf, Vec<u8>>,
         reads: BTreeMap<PathBuf, Arc<AtomicUsize>>,
-        first_open_gate: Mutex<BTreeMap<PathBuf, (Arc<Gate>, bool)>>,
+        first_open_gate: Mutex<BTreeMap<PathBuf, (Arc<Barrier>, bool)>>,
     }
     impl HostFs for TestFs {
         fn open(&self, path: &Path, _options: &OpenOptions) -> io::Result<File> {
@@ -830,8 +799,8 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
     let same_reads = Arc::new(AtomicUsize::new(0));
     let other_reads = Arc::new(AtomicUsize::new(0));
     let fail_reads = Arc::new(AtomicUsize::new(0));
-    let same_gate = Arc::new(Gate::new());
-    let fail_gate = Arc::new(Gate::new());
+    let same_gate = Arc::new(Barrier::new(2));
+    let fail_gate = Arc::new(Barrier::new(2));
 
     let fs: Arc<dyn HostFs> = Arc::new(TestFs {
         files: BTreeMap::from([
@@ -870,7 +839,7 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
                 .unwrap()
         })
     };
-    same_gate.wait_entered();
+    same_gate.wait();
 
     let t2 = {
         let fs = Arc::clone(&fs);
@@ -899,7 +868,7 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
 
     // Give t2 a brief moment to enqueue behind t1, then release t1.
     thread::sleep(std::time::Duration::from_millis(20));
-    same_gate.release();
+    same_gate.wait();
 
     let k1 = t1.join().unwrap();
     let k2 = t2.join().unwrap();
@@ -926,7 +895,7 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
                 .locate(b"c.bin")
         })
     };
-    fail_gate.wait_entered();
+    fail_gate.wait();
     let f2 = {
         let fs = Arc::clone(&fs);
         let shared = Arc::clone(&shared);
@@ -942,7 +911,7 @@ fn shared_archive_cache_coalesces_concurrent_parses_and_recovers_on_error() {
         })
     };
     thread::sleep(std::time::Duration::from_millis(20));
-    fail_gate.release();
+    fail_gate.wait();
 
     assert!(f1.join().unwrap().is_err());
     let recovered = f2.join().unwrap();

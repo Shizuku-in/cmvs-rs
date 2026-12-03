@@ -341,14 +341,23 @@ fn delta_fixture(w: u16, h: u16, planes: [&[u8]; 4]) -> Vec<u8> {
 #[test]
 fn planes_decoded_on_extra_threads_give_the_same_image_and_the_same_error() {
     use cmvs_core::host::image::DecodeThreads;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    use std::{
+        sync::{OnceLock, mpsc},
+        time::Duration,
+    };
+    static STARTED: OnceLock<mpsc::Sender<usize>> = OnceLock::new();
+    let (tx, starts) = mpsc::channel();
+    STARTED.set(tx).unwrap();
     let threads = DecodeThreads {
         extra: 12,
-        on_start: Some(|_| {
-            STARTED.fetch_add(1, Ordering::Relaxed);
+        on_start: Some(|index| {
+            let _ = STARTED.get().unwrap().send(index);
         }),
     };
+    // Check the small image before a large decode starts the persistent pool.
+    pb3::decode_with(&simple(), threads).unwrap();
+    assert_eq!(starts.try_recv(), Err(mpsc::TryRecvError::Empty));
+
     // Large enough to be spread over threads.
     let (w, h) = (300u16, 250u16);
     let count = usize::from(w) * usize::from(h);
@@ -370,7 +379,6 @@ fn planes_decoded_on_extra_threads_give_the_same_image_and_the_same_error() {
         assert_eq!([single.width(), single.height()], [300, 250]);
         assert_eq!(pb3::decode_with(file, threads).unwrap(), single);
     }
-    assert!((1..=3).contains(&STARTED.load(Ordering::Relaxed)));
     // The delta planes accumulate, blue first in the file and third in RGBA.
     let (image, blue) = (pb3::decode(&deltas).unwrap(), literal(5));
     assert_eq!(image.pixels()[2], blue[0]);
@@ -386,8 +394,8 @@ fn planes_decoded_on_extra_threads_give_the_same_image_and_the_same_error() {
     let error = pb3::decode(&broken).unwrap_err();
     assert_eq!(pb3::decode_with(&broken, threads).unwrap_err(), error);
 
-    // A small image stays on the calling thread.
-    let started = STARTED.load(Ordering::Relaxed);
-    pb3::decode_with(&simple(), threads).unwrap();
-    assert_eq!(STARTED.load(Ordering::Relaxed), started);
+    // The caller can finish decoding before a pool worker runs its startup hook.
+    let first = starts.recv_timeout(Duration::from_secs(10)).unwrap();
+    let workers: Vec<_> = std::iter::once(first).chain(starts.try_iter()).collect();
+    assert!(workers.len() <= 3 && workers.iter().all(|&index| index < 3));
 }
