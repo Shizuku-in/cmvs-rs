@@ -567,14 +567,14 @@ fn revise_alpha(alpha: u8) -> u8 {
 
 /// Preview weight synthesis: extend ink by one pixel to the right before painting
 /// gradients and outlines. This is not GDI's weight-600 rasterizer.
-fn embolden(mask: &mut [u8], side: usize) {
-    embolden_by(mask, side, 1);
+fn embolden(mask: &mut [u8], width: usize) {
+    embolden_by(mask, width, 1);
 }
 
-fn embolden_by(mask: &mut [u8], side: usize, width: usize) {
-    for row in mask.chunks_exact_mut(side) {
-        for x in (1..side).rev() {
-            let start = x.saturating_sub(width);
+fn embolden_by(mask: &mut [u8], width: usize, shift: usize) {
+    for row in mask.chunks_exact_mut(width) {
+        for x in (1..width).rev() {
+            let start = x.saturating_sub(shift);
             let mut max_v = row[x];
             for &v in &row[start..x] {
                 max_v = max_v.max(v);
@@ -645,13 +645,14 @@ struct GlyphStyle {
     bg: [u8; 3],
 }
 
-/// Composite a mask + dilation pair into RGBA using a precomputed 1D coordinate map.
+/// Composite a mask + dilation pair into RGBA using precomputed 1D coordinate maps.
 fn composite_glyph_grid(
     mask: &[u8],
     dilation: &[u8],
-    side: usize,
+    width: usize,
     logical_size: usize,
-    coord_map: &[usize],
+    x_map: &[usize],
+    y_map: &[usize],
     style: GlyphStyle,
 ) -> Vec<u8> {
     let GlyphStyle {
@@ -663,7 +664,7 @@ fn composite_glyph_grid(
     let solid = !matches!(gradient, 1..=3) || colors[0] == colors[1];
     let solid_fg = rgb(colors[0]);
     let horiz_fg: Vec<[u8; 3]> = if !solid && gradient == 2 {
-        coord_map
+        x_map
             .iter()
             .map(|&gx| gradient_color(colors, 2, logical_size, gx, 0))
             .collect()
@@ -671,11 +672,11 @@ fn composite_glyph_grid(
         Vec::new()
     };
 
-    for (row_idx, &gy) in coord_map.iter().enumerate() {
-        let row_start = row_idx * side;
-        let m_row = &mask[row_start..row_start + side];
-        let d_row = &dilation[row_start..row_start + side];
-        let out_row = &mut pixels[row_start * 4..(row_start + side) * 4];
+    for (row_idx, &gy) in y_map.iter().enumerate() {
+        let row_start = row_idx * width;
+        let m_row = &mask[row_start..row_start + width];
+        let d_row = &dilation[row_start..row_start + width];
+        let out_row = &mut pixels[row_start * 4..(row_start + width) * 4];
         let out_px = out_row.as_chunks_mut::<4>().0;
 
         if solid || gradient == 1 {
@@ -698,7 +699,7 @@ fn composite_glyph_grid(
                 *dst = composite_glyph_pixel(fg, bg, a, b);
             }
         } else {
-            for (((dst, &a), &b), &gx) in out_px.iter_mut().zip(m_row).zip(d_row).zip(coord_map) {
+            for (((dst, &a), &b), &gx) in out_px.iter_mut().zip(m_row).zip(d_row).zip(x_map) {
                 if (a | b) == 0 {
                     continue;
                 }
@@ -710,11 +711,23 @@ fn composite_glyph_grid(
     pixels
 }
 
+/// Computes the mask height (at least `width`) needed so descenders and their bottom
+/// outline dilation fit without clipping, leaving one transparent edge row when expanded.
+fn descender_height(width: usize, ink_bottom: i32, outline_margin: usize) -> usize {
+    let needed = (ink_bottom.max(0) as usize).saturating_add(outline_margin);
+    if needed > width {
+        needed.saturating_add(1)
+    } else {
+        width
+    }
+}
+
 /// Straight-alpha foreground over a dilation outline. Glyph shapes/baselines and
 /// outline compositing follow this preview backend, not Windows GDI hinting.
 fn paint(
     mask: &[u8],
-    side: usize,
+    width: usize,
+    height: usize,
     colors: [u32; 2],
     gradient: u32,
     outline: [u32; 2],
@@ -729,19 +742,19 @@ fn paint(
     let mut dilation = vec![0u8; mask.len()];
     if radius != 0 && offset_shadow {
         // CVNS draws the same bitmap shifted one pixel down and right for the shadow.
-        for y in 1..side {
-            let row = (y - 1) * side;
-            dilation[y * side + 1..(y + 1) * side].copy_from_slice(&mask[row..row + side - 1]);
+        for y in 1..height {
+            let row = (y - 1) * width;
+            dilation[y * width + 1..(y + 1) * width].copy_from_slice(&mask[row..row + width - 1]);
         }
     } else if radius != 0 {
         // Separable 1D horizontal + vertical max dilation is bit-identical to square max.
         let mut horiz = vec![0u8; mask.len()];
-        for y in 0..side {
-            let row = &mask[y * side..(y + 1) * side];
-            let dst = &mut horiz[y * side..(y + 1) * side];
+        for y in 0..height {
+            let row = &mask[y * width..(y + 1) * width];
+            let dst = &mut horiz[y * width..(y + 1) * width];
             for (x, slot) in dst.iter_mut().enumerate() {
                 let lo = x.saturating_sub(radius);
-                let hi = (x + radius).min(side - 1);
+                let hi = (x + radius).min(width - 1);
                 let mut best = 0u8;
                 for &v in &row[lo..=hi] {
                     best = best.max(v);
@@ -749,46 +762,52 @@ fn paint(
                 *slot = best;
             }
         }
-        for y in 0..side {
+        for y in 0..height {
             let lo = y.saturating_sub(radius);
-            let hi = (y + radius).min(side - 1);
-            let dst = &mut dilation[y * side..(y + 1) * side];
-            dst.copy_from_slice(&horiz[lo * side..(lo + 1) * side]);
+            let hi = (y + radius).min(height - 1);
+            let dst = &mut dilation[y * width..(y + 1) * width];
+            dst.copy_from_slice(&horiz[lo * width..(lo + 1) * width]);
             for yy in (lo + 1)..=hi {
-                let src = &horiz[yy * side..(yy + 1) * side];
+                let src = &horiz[yy * width..(yy + 1) * width];
                 for (d, &s) in dst.iter_mut().zip(src) {
                     *d = (*d).max(s);
                 }
             }
         }
     }
-    let size = side - 4;
+    let size = width - 4;
     let bg = rgb(outline[1]);
-    // The mask has two padding pixels on every side. Clamp any overhanging
-    // ab_glyph bearings to the nominal GDI color grid.
-    let coord_map: Vec<usize> = (0..side)
+    // The mask has two padding pixels on every side; height may expand downward for
+    // descenders. Clamp overhanging coordinates to the nominal GDI color grid.
+    let x_map: Vec<usize> = (0..width)
+        .map(|i| i.saturating_sub(2).min(size - 1))
+        .collect();
+    let y_map: Vec<usize> = (0..height)
         .map(|i| i.saturating_sub(2).min(size - 1))
         .collect();
     let pixels = composite_glyph_grid(
         mask,
         &dilation,
-        side,
+        width,
         size,
-        &coord_map,
+        &x_map,
+        &y_map,
         GlyphStyle {
             colors,
             gradient,
             bg,
         },
     );
-    RgbaImage::new(side as u32, side as u32, pixels)
+    RgbaImage::new(width as u32, height as u32, pixels)
 }
 
 /// High-DPI variant of [`paint`]: scales outline radius with circular dilation and maps
 /// gradient coordinates back to the logical glyph grid.
+#[allow(clippy::too_many_arguments)]
 fn paint_scaled(
     mask: &[u8],
-    side: usize,
+    width: usize,
+    height: usize,
     logical_size: usize,
     exact_scale: f32,
     colors: [u32; 2],
@@ -825,38 +844,38 @@ fn paint_scaled(
                 Some(max_dx)
             })
             .collect();
-        // Reuse a tiny `(max_r + 1) * side` L1-resident ring to compute exact 1D
+        // Reuse a tiny `(max_r + 1) * width` L1-resident ring to compute exact 1D
         // horizontal max dilation `h[k][x] = max_{dx in -k..=k} m_row[x + dx]` via
         // contiguous vectorizable slice passes, then scatter row-wise into `dilation`.
-        let mut horiz = vec![0u8; (max_r + 1) * side];
-        for y in 0..side {
-            let m_row = &mask[y * side..(y + 1) * side];
+        let mut horiz = vec![0u8; (max_r + 1) * width];
+        for y in 0..height {
+            let m_row = &mask[y * width..(y + 1) * width];
             if !m_row.iter().any(|&v| v != 0) {
                 continue;
             }
-            horiz[..side].copy_from_slice(m_row);
+            horiz[..width].copy_from_slice(m_row);
             for k in 1..=max_r {
-                let (prev_all, rest) = horiz.split_at_mut(k * side);
-                let prev = &prev_all[(k - 1) * side..k * side];
-                let cur = &mut rest[..side];
+                let (prev_all, rest) = horiz.split_at_mut(k * width);
+                let prev = &prev_all[(k - 1) * width..k * width];
+                let cur = &mut rest[..width];
                 cur.copy_from_slice(prev);
-                if k < side {
-                    for (dst, &src) in cur[k..].iter_mut().zip(&m_row[..side - k]) {
+                if k < width {
+                    for (dst, &src) in cur[k..].iter_mut().zip(&m_row[..width - k]) {
                         *dst = (*dst).max(src);
                     }
-                    for (dst, &src) in cur[..side - k].iter_mut().zip(&m_row[k..]) {
+                    for (dst, &src) in cur[..width - k].iter_mut().zip(&m_row[k..]) {
                         *dst = (*dst).max(src);
                     }
                 }
             }
             let yy_lo = y.saturating_sub(r_ceil);
-            let yy_hi = (y + r_ceil).min(side - 1);
+            let yy_hi = (y + r_ceil).min(height - 1);
             for yy in yy_lo..=yy_hi {
                 let Some(max_dx) = half_spans[yy.abs_diff(y)] else {
                     continue;
                 };
-                let src_h = &horiz[max_dx * side..(max_dx + 1) * side];
-                let d_row = &mut dilation[yy * side..(yy + 1) * side];
+                let src_h = &horiz[max_dx * width..(max_dx + 1) * width];
+                let d_row = &mut dilation[yy * width..(yy + 1) * width];
                 for (d, &s) in d_row.iter_mut().zip(src_h) {
                     *d = (*d).max(s);
                 }
@@ -865,22 +884,29 @@ fn paint_scaled(
     }
     let pad = 2.0 * exact_scale;
     let bg = rgb(outline[1]);
-    let coord_map: Vec<usize> = (0..side)
-        .map(|i| (((i as f32 - pad) / exact_scale).floor().max(0.0) as usize).min(logical_size - 1))
-        .collect();
+    let map_axis = |len: usize| -> Vec<usize> {
+        (0..len)
+            .map(|i| {
+                (((i as f32 - pad) / exact_scale).floor().max(0.0) as usize).min(logical_size - 1)
+            })
+            .collect()
+    };
+    let x_map = map_axis(width);
+    let y_map = map_axis(height);
     let pixels = composite_glyph_grid(
         mask,
         &dilation,
-        side,
+        width,
         logical_size,
-        &coord_map,
+        &x_map,
+        &y_map,
         GlyphStyle {
             colors,
             gradient,
             bg,
         },
     );
-    RgbaImage::new(side as u32, side as u32, pixels)
+    RgbaImage::new(width as u32, height as u32, pixels)
 }
 
 impl FontRenderer {
@@ -1139,13 +1165,13 @@ impl FontRenderer {
         let size = glyph.size as usize;
         let logical_side = size + 4;
         let (image, cacheable) = if scale > 1.0 {
-            let side = ((logical_side as f32) * scale).round() as usize;
-            let exact_scale = side as f32 / logical_side as f32;
-            let mut mask = vec![0u8; side * side];
-            let cacheable = self.outline_mask_scaled(glyph, side, exact_scale, &mut mask)?;
+            let width = ((logical_side as f32) * scale).round() as usize;
+            let exact_scale = width as f32 / logical_side as f32;
+            let (mask, height, cacheable) = self.outline_mask_scaled(glyph, width, exact_scale)?;
             let image = paint_scaled(
                 &mask,
-                side,
+                width,
+                height,
                 size,
                 exact_scale,
                 glyph.colors,
@@ -1154,24 +1180,25 @@ impl FontRenderer {
             )?;
             (image, cacheable)
         } else {
-            let side = logical_side;
-            let mut mask = vec![0u8; side * side];
-            let cacheable = if let Some(external) = external {
+            let width = logical_side;
+            let (mask, height, cacheable) = if let Some(external) = external {
+                let mut mask = vec![0u8; width * width];
                 let coverage = external.coverage();
                 if coverage.len() != size * size {
                     return Err(FormatError("bitmap glyph coverage does not match its size"));
                 }
                 for (y, row) in coverage.chunks_exact(size).enumerate() {
-                    let start = (y + 2) * side + 2;
+                    let start = (y + 2) * width + 2;
                     mask[start..start + size].copy_from_slice(row);
                 }
-                true
+                (mask, width, true)
             } else {
-                self.outline_mask(glyph, side, &mut mask)?
+                self.outline_mask(glyph, width)?
             };
             let image = paint(
                 &mask,
-                side,
+                width,
+                height,
                 glyph.colors,
                 glyph.gradient,
                 glyph.outline,
@@ -1190,10 +1217,9 @@ impl FontRenderer {
     fn outline_mask_scaled(
         &self,
         glyph: &RecordedGlyph,
-        side: usize,
+        width: usize,
         exact_scale: f32,
-        mask: &mut [u8],
-    ) -> Result<bool, FormatError> {
+    ) -> Result<(Vec<u8>, usize, bool), FormatError> {
         let ch = character(self.encoding, glyph.code)?;
         let (font, primary, cacheable) = self
             .library
@@ -1207,7 +1233,7 @@ impl FontRenderer {
         let baseline = em_baseline_f32(&primary, size_px)
             .or_else(|_| em_baseline_f32(&font, size_px))
             .map_err(FormatError)?;
-        if let Some(outline) =
+        let (mut mask, height) = if let Some(outline) =
             font.outline_glyph(id.with_scale_and_position(scale, point(pad, pad + baseline)))
         {
             let bounds = outline.px_bounds();
@@ -1220,36 +1246,46 @@ impl FontRenderer {
             }
             let min_x = bounds.min.x.floor() as i32;
             let min_y = bounds.min.y.floor() as i32;
+            let ink_bottom = min_y + (bounds.max.y - bounds.min.y).ceil().max(0.0) as i32;
+            let outline_margin = if glyph.outline[0] == 0 {
+                0
+            } else {
+                (glyph.outline[0] as f32 * exact_scale + 0.35).floor() as usize
+            };
+            let height = descender_height(width, ink_bottom, outline_margin);
+            let mut mask = vec![0u8; width * height];
             outline.draw(|x, y, coverage| {
                 let x = x as i32 + min_x;
                 let y = y as i32 + min_y;
-                if x >= 0 && y >= 0 && x < side as i32 && y < side as i32 {
-                    mask[y as usize * side + x as usize] =
+                if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                    mask[y as usize * width + x as usize] =
                         (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
             });
+            (mask, height)
         } else if !ch.is_whitespace() {
             return Err(FormatError(
                 "selected font lacks a supported outline for a character",
             ));
-        }
+        } else {
+            (vec![0u8; width * width], width)
+        };
         if glyph.revision_alpha {
             for alpha in mask.iter_mut() {
                 *alpha = revise_alpha(*alpha);
             }
         }
         if glyph.bold {
-            embolden_by(mask, side, exact_scale.round().max(1.0) as usize);
+            embolden_by(&mut mask, width, exact_scale.round().max(1.0) as usize);
         }
-        Ok(cacheable)
+        Ok((mask, height, cacheable))
     }
 
     fn outline_mask(
         &self,
         glyph: &RecordedGlyph,
-        side: usize,
-        mask: &mut [u8],
-    ) -> Result<bool, FormatError> {
+        width: usize,
+    ) -> Result<(Vec<u8>, usize, bool), FormatError> {
         let ch = character(self.encoding, glyph.code)?;
         let (font, primary, cacheable) = self
             .library
@@ -1261,7 +1297,7 @@ impl FontRenderer {
         let baseline = em_baseline(&primary, glyph.size)
             .or_else(|_| em_baseline(&font, glyph.size))
             .map_err(FormatError)?;
-        if let Some(outline) =
+        let (mut mask, height) = if let Some(outline) =
             font.outline_glyph(id.with_scale_and_position(scale, point(0.0, baseline)))
         {
             let bounds = outline.px_bounds();
@@ -1272,28 +1308,36 @@ impl FontRenderer {
             {
                 return Err(FormatError("glyph outline exceeds preview bounds"));
             }
+            let min_x = bounds.min.x.floor() as i32 + 2;
+            let min_y = bounds.min.y.floor() as i32 + 2;
+            let ink_bottom = min_y + (bounds.max.y - bounds.min.y).ceil().max(0.0) as i32;
+            let height = descender_height(width, ink_bottom, glyph.outline[0] as usize);
+            let mut mask = vec![0u8; width * height];
             outline.draw(|x, y, coverage| {
-                let x = x as i32 + bounds.min.x as i32 + 2;
-                let y = y as i32 + bounds.min.y as i32 + 2;
-                if x >= 0 && y >= 0 && x < side as i32 && y < side as i32 {
-                    mask[y as usize * side + x as usize] =
+                let x = x as i32 + min_x;
+                let y = y as i32 + min_y;
+                if x >= 0 && y >= 0 && x < width as i32 && y < height as i32 {
+                    mask[y as usize * width + x as usize] =
                         (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
             });
+            (mask, height)
         } else if !ch.is_whitespace() {
             return Err(FormatError(
                 "selected font lacks a supported outline for a character",
             ));
-        }
+        } else {
+            (vec![0u8; width * width], width)
+        };
         if glyph.revision_alpha {
             for alpha in mask.iter_mut() {
                 *alpha = revise_alpha(*alpha);
             }
         }
         if glyph.bold {
-            embolden(mask, side);
+            embolden(&mut mask, width);
         }
-        Ok(cacheable)
+        Ok((mask, height, cacheable))
     }
 
     /// Adds glyph images and visible message-window objects to the core's layer queue.
@@ -1697,7 +1741,17 @@ mod tests {
         let side = 20usize;
         let mut mask = vec![0u8; side * side];
         mask[10 * side + 10] = 255;
-        let image = paint_scaled(&mask, side, 6, 2.0, [0xffffff; 2], 0, [1, 0x0010_2030]).unwrap();
+        let image = paint_scaled(
+            &mask,
+            side,
+            side,
+            6,
+            2.0,
+            [0xffffff; 2],
+            0,
+            [1, 0x0010_2030],
+        )
+        .unwrap();
         assert_eq!([image.width(), image.height()], [20, 20]);
         // Center pixel keeps white foreground; 2px axial neighbor is outlined; diagonal (2,2) stays clear.
         assert_eq!(
@@ -1741,11 +1795,11 @@ mod tests {
     fn synthetic_mask_has_transparent_padding_and_a_one_pixel_outline() {
         let mut mask = vec![0; 25];
         mask[12] = 255;
-        let image = paint(&mask, 5, [0xffffff; 2], 0, [1, 0x123456], false).unwrap();
+        let image = paint(&mask, 5, 5, [0xffffff; 2], 0, [1, 0x123456], false).unwrap();
         assert_eq!(&image.pixels()[48..52], &[255, 255, 255, 255]);
         assert_eq!(&image.pixels()[24..28], &[0x12, 0x34, 0x56, 255]);
         assert_eq!(&image.pixels()[..4], &[0, 0, 0, 0]);
-        assert!(paint(&mask, 5, [0; 2], 0, [3, 0], false).is_err());
+        assert!(paint(&mask, 5, 5, [0; 2], 0, [3, 0], false).is_err());
     }
     #[test]
     fn invalid_font_data_or_collection_face_is_an_error() {
@@ -1831,6 +1885,7 @@ mod tests {
                     let actual = paint(
                         &mask,
                         side,
+                        side,
                         [0x12_34_56, 0xfe_dc_ba],
                         gradient,
                         [outline_r, 0x20_40_60],
@@ -1871,6 +1926,7 @@ mod tests {
                 for gradient in [0u32, 1, 2, 3] {
                     let actual = paint_scaled(
                         &smask,
+                        s_side,
                         s_side,
                         logical_size,
                         exact_scale,
@@ -2643,6 +2699,304 @@ mod tests {
             assert_eq!(draw.scale(), [1.0, 1.0]);
         }
     }
+
+    #[test]
+    fn deep_descenders_expand_height_downward_without_clipping_or_rescaling() {
+        use crate::font_library::tests::minimal_ttf_with_layout;
+        use cmvs_core::{
+            host::input::ActionInput,
+            host::settings::TextOutputSettings,
+            profile::Semantics,
+            vm::dispatch::{self, Hosts},
+            vm::machine::{Machine, Step},
+        };
+
+        let row_ink = |image: &RgbaImage, y: usize| -> u64 {
+            let w = image.width() as usize;
+            image.pixels()[y * w * 4..(y + 1) * w * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u64::from(p[3]))
+                .sum()
+        };
+
+        // Noto Sans CJK style metrics: OS/2 typo=[880, -120], hhea=[1160, -288], with a
+        // fullwidth 'g'-like descender reaching -240 units below the baseline.
+        let descender_ttf = minimal_ttf_with_layout(
+            "DescenderFont",
+            u16::from(b'g'),
+            [100, -240, 850, 560],
+            [1160, -288],
+            Some([880, -120]),
+        );
+        // Same metrics, normal CJK/Latin box [-120..560] for baseline alignment comparison.
+        let normal_ttf = minimal_ttf_with_layout(
+            "NormalFont",
+            u16::from(b'o'),
+            [100, -120, 850, 560],
+            [1160, -288],
+            Some([880, -120]),
+        );
+        let mut font = FontRenderer::from_bytes(descender_ttf, 0).unwrap();
+        let mut normal_font = FontRenderer::from_bytes(normal_ttf, 0).unwrap();
+
+        let size = 30u32;
+        let logical_side = size + 4;
+        for raster_scale in [1.0f32, 2.0] {
+            font.set_raster_scale(raster_scale);
+            normal_font.set_raster_scale(raster_scale);
+            let expected_width = ((logical_side as f32) * raster_scale).round() as u32;
+            for outline_mode in [0u32, 1, 2] {
+                let mut g = recorded_glyph(u16::from(b'g'));
+                g.size = size;
+                g.outline = [outline_mode, 0x0010_2030];
+                let mut o = recorded_glyph(u16::from(b'o'));
+                o.size = size;
+                o.outline = [outline_mode, 0x0010_2030];
+
+                let img_g = font.rasterize_glyph(&g).unwrap();
+                let img_o = normal_font.rasterize_glyph(&o).unwrap();
+                assert_eq!(img_g.width(), expected_width);
+                assert_eq!(
+                    [img_o.width(), img_o.height()],
+                    [expected_width, expected_width]
+                );
+                assert!(
+                    img_g.height() > expected_width,
+                    "scale={raster_scale} outline={outline_mode} expected expanded height > {expected_width}, got {}",
+                    img_g.height()
+                );
+
+                // Bottom row stays completely transparent (outline/ink is not clipped),
+                // and the row right above it holds non-empty descender/outline ink.
+                let h = img_g.height() as usize;
+                assert_eq!(
+                    row_ink(&img_g, h - 1),
+                    0,
+                    "scale={raster_scale} outline={outline_mode} bottom row clipped"
+                );
+                assert!(
+                    row_ink(&img_g, h - 2) > 0,
+                    "scale={raster_scale} outline={outline_mode} expected ink/outline on row {}",
+                    h - 2
+                );
+
+                // Top ink row matches the normal glyph sharing the same cap height (560),
+                // proving baseline alignment did not shift.
+                let top_g = (0..h).find(|&y| row_ink(&img_g, y) > 0).unwrap();
+                let top_o = (0..img_o.height() as usize)
+                    .find(|&y| row_ink(&img_o, y) > 0)
+                    .unwrap();
+                assert_eq!(top_g, top_o, "baseline shifted for scale={raster_scale}");
+            }
+        }
+
+        // Verify `MessageHost::build_glyph_objects` derives exact_scale from `pixels.width()`
+        // so a tall 1x descender stays at 1.0x scale and a 2x descender stays at 0.5x scale.
+        let mut messages = MessageHost::default();
+        messages.set_glyph_metrics(font.metrics());
+        messages.set_record_output(true);
+        messages.set_text_settings(TextOutputSettings {
+            outline: 2,
+            reveal_mode: 2,
+            reveal_duration: 1,
+            ..Default::default()
+        });
+        let mut code = Vec::new();
+        push_call(&mut code, 0x215d, &[720, 1280, 120, 400, 0, 0, 7, 0]);
+        push_call(&mut code, 0x2143, &[size, 0]);
+        push_call(&mut code, 0x214e, &[1, 0]);
+        push_call(&mut code, 0x2152, &[0, u32::MAX, 0]);
+        let script = ps2_script(&code, b"g\0");
+        let mut vm = Machine::new(&script).unwrap();
+        for _ in 0..3 {
+            while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+            let mut hosts = Hosts {
+                messages: Some(&mut messages),
+                ..Hosts::default()
+            };
+            assert!(
+                dispatch::run(Semantics::Root, &mut vm, &mut hosts)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+        messages
+            .try_record_output(&mut vm, &mut ActionInput::default(), Default::default())
+            .unwrap()
+            .unwrap();
+        // Partially reveal to test width-wipe scaling too.
+        messages.advance_frame(100);
+        let partial_reveal = messages.text(7).unwrap().glyphs[0].reveal_width;
+        assert!(partial_reveal > 0 && partial_reveal < logical_side);
+
+        font.set_raster_scale(1.0);
+        let objs_1x = font.prepare_objects(&messages).unwrap();
+        let child_1x = &objs_1x[0].children[&0];
+        let px_1x = &child_1x.image.as_ref().unwrap().pixels;
+        let draw_1x = child_1x.draw.as_ref().unwrap();
+        assert_eq!(px_1x.width(), logical_side);
+        assert!(px_1x.height() > logical_side);
+        assert_eq!(draw_1x.scale(), [1.0, 1.0]);
+        assert_eq!(
+            draw_1x.source_rect()[2..4],
+            [partial_reveal, px_1x.height()]
+        );
+
+        font.set_raster_scale(2.0);
+        let objs_2x = font.prepare_objects(&messages).unwrap();
+        let child_2x = &objs_2x[0].children[&0];
+        let px_2x = &child_2x.image.as_ref().unwrap().pixels;
+        let draw_2x = child_2x.draw.as_ref().unwrap();
+        assert_eq!(px_2x.width(), logical_side * 2);
+        assert!(px_2x.height() > logical_side * 2);
+        assert_eq!(draw_2x.scale(), [0.5, 0.5]);
+        assert_eq!(
+            draw_2x.source_rect()[2..4],
+            [partial_reveal * 2, px_2x.height()]
+        );
+    }
+
+    #[test]
+    fn non_square_paint_and_paint_scaled_match_reference() {
+        let width = 20usize;
+        let height = 26usize;
+        let logical_size = width - 4;
+        let mut mask = vec![0u8; width * height];
+        // Place ink near the expanded bottom rows to exercise bottom dilation and gradient clamp.
+        mask[22 * width + 10] = 255;
+        mask[23 * width + 11] = 180;
+        mask[4 * width + 4] = 200;
+
+        for outline_r in [0u32, 1, 2] {
+            for gradient in [0u32, 1, 2, 3] {
+                let img = paint(
+                    &mask,
+                    width,
+                    height,
+                    [0xff_00_00, 0x00_00_ff],
+                    gradient,
+                    [outline_r, 0x10_20_30],
+                    false,
+                )
+                .unwrap();
+                assert_eq!([img.width(), img.height()], [width as u32, height as u32]);
+                // Pixel at (10, 22) has full foreground coverage with bottom-clamped gy.
+                let px = &img.pixels()[(22 * width + 10) * 4..][..4];
+                let expected_fg = gradient_color(
+                    [0xff_00_00, 0x00_00_ff],
+                    gradient,
+                    logical_size,
+                    8,
+                    logical_size - 1,
+                );
+                assert_eq!(px, &[expected_fg[0], expected_fg[1], expected_fg[2], 255]);
+                // Dilation extends downward into row `22 + outline_r`.
+                if outline_r > 0 {
+                    let outline_px =
+                        &img.pixels()[((22 + outline_r as usize) * width + 10) * 4..][..4];
+                    assert_eq!(outline_px[3], 255);
+                }
+            }
+        }
+
+        let s_w = 32usize;
+        let s_h = 42usize;
+        let mut smask = vec![0u8; s_w * s_h];
+        smask[36 * s_w + 16] = 255;
+        let simg = paint_scaled(
+            &smask,
+            s_w,
+            s_h,
+            12,
+            2.0,
+            [0xaa_33_11, 0x11_88_ee],
+            1,
+            [2, 0x05_10_20],
+        )
+        .unwrap();
+        assert_eq!([simg.width(), simg.height()], [s_w as u32, s_h as u32]);
+        // 2px * 2.0 scale circular outline reaches row 36 + 4 = 40 without clipping, row 41 stays clear.
+        assert_eq!(simg.pixels()[(40 * s_w + 16) * 4 + 3], 255);
+        assert_eq!(simg.pixels()[(41 * s_w + 16) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn gbk_and_utf8_extended_kinsoku_tables_match_under_gbk_codec() {
+        for (gbk_codes, utf8_codes, label) in [
+            (
+                TextEncoding::Gbk.line_start_forbidden_codes(),
+                TextEncoding::Utf8.line_start_forbidden_codes(),
+                "line_start_forbidden",
+            ),
+            (
+                TextEncoding::Gbk.line_end_forbidden_codes(),
+                TextEncoding::Utf8.line_end_forbidden_codes(),
+                "line_end_forbidden",
+            ),
+        ] {
+            for &gbk_code in gbk_codes {
+                let ch = character(TextEncoding::Gbk, gbk_code).unwrap();
+                let scalar = u16::try_from(u32::from(ch)).unwrap();
+                assert!(
+                    utf8_codes.contains(&scalar),
+                    "{label}: GBK 0x{gbk_code:04x} ({ch:?}, U+{scalar:04X}) missing from UTF-8 table"
+                );
+            }
+            for &scalar in utf8_codes {
+                let ch = char::from_u32(u32::from(scalar)).unwrap();
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                let (encoded, _, unmappable) = encoding_rs::GBK.encode(s);
+                if !unmappable && encoded.len() == 2 {
+                    let gbk_code = u16::from_be_bytes([encoded[0], encoded[1]]);
+                    assert!(
+                        gbk_codes.contains(&gbk_code),
+                        "{label}: UTF-8 {ch:?} (U+{scalar:04X}) encodes to GBK 0x{gbk_code:04x} but is missing from GBK table"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CMVS_FONT_PATH; external font"]
+    fn external_cjk_font_keeps_fullwidth_and_ascii_g_descenders_unclipped() {
+        let path = std::env::var_os("CMVS_FONT_PATH").expect("CMVS_FONT_PATH");
+        let mut font = FontRenderer::read(Path::new(&path), 0)
+            .unwrap()
+            .with_text_encoding(TextEncoding::Utf8);
+        let row_ink = |image: &RgbaImage, y: usize| -> u64 {
+            let w = image.width() as usize;
+            image.pixels()[y * w * 4..(y + 1) * w * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u64::from(p[3]))
+                .sum()
+        };
+        for scale in [1.0f32, 2.0] {
+            font.set_raster_scale(scale);
+            for ch in ['ｇ', 'g', 'y', 'p', 'q'] {
+                for outline_mode in [0u32, 1, 2] {
+                    let mut glyph = recorded_glyph(ch as u16);
+                    glyph.size = 30;
+                    glyph.outline = [outline_mode, 0];
+                    let img = font.rasterize_glyph(&glyph).unwrap();
+                    let h = img.height() as usize;
+                    assert_eq!(
+                        row_ink(&img, h - 1),
+                        0,
+                        "char={ch} scale={scale} outline={outline_mode} bottom row clipped (dim={}x{})",
+                        img.width(),
+                        img.height()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2668,7 +3022,7 @@ mod gradient_tests {
         let mut mask = vec![0; 64];
         mask[2 * 8 + 2] = 255;
         mask[5 * 8 + 2] = 255;
-        let image = paint(&mask, 8, [0xff0000, 0x0000ff], 1, [1, 0x123456], false).unwrap();
+        let image = paint(&mask, 8, 8, [0xff0000, 0x0000ff], 1, [1, 0x123456], false).unwrap();
         let pixel = |x: usize, y: usize| &image.pixels()[(y * 8 + x) * 4..(y * 8 + x + 1) * 4];
         assert_eq!(pixel(2, 2), [255, 0, 0, 255]);
         assert_eq!(pixel(2, 5), [63, 0, 191, 255]);

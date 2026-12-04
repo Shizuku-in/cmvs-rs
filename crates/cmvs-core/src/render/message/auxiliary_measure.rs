@@ -1,6 +1,11 @@
 //! Aoitori 0x23b9/0x23bb: byte/pixel counts, with a temporary pen and committed scratch.
 //! Executable-bound evidence: docs/games/aoitori/README.md.
-use super::{GlyphMetrics, auxiliary::AuxiliaryText, output::parse_group};
+use super::{
+    GlyphMetrics,
+    auxiliary::AuxiliaryText,
+    kinsoku::{BreakPlan, ScanOptions, plan_text_breaks},
+    output::parse_group,
+};
 use crate::TextEncoding;
 
 struct Cursor<'a> {
@@ -25,6 +30,29 @@ impl Cursor<'_> {
             }
             self.x = self.group.float_font_cells(16);
             // Without the extended rules, automatic wrapping retains the old count.
+            if self.group.line_break.is_some() {
+                self.count = 0.0;
+                self.scratch = [0; 2];
+            }
+        }
+        Ok(())
+    }
+
+    fn wrap_planned(
+        &mut self,
+        plan: &mut BreakPlan,
+        offset: usize,
+        code: u16,
+    ) -> Result<(), &'static str> {
+        if self
+            .group
+            .apply_planned_wrap_font_cells(plan, offset, self.x, code, &mut self.scratch)
+        {
+            self.lines += 1;
+            if self.lines >= 32 {
+                return Err("auxiliary measurement exceeds the 32 cleared ruby-line flags");
+            }
+            self.x = self.group.float_font_cells(16);
             if self.group.line_break.is_some() {
                 self.count = 0.0;
                 self.scratch = [0; 2];
@@ -90,6 +118,41 @@ impl AuxiliaryText {
             widest: 0.0,
             scratch: [0; 2],
         };
+        let mut plan =
+            if encoding.uses_extended_kinsoku() && self.word(128).expect("modeled field") != 0 {
+                Some(plan_text_breaks(
+                    bytes,
+                    ScanOptions {
+                        encoding,
+                        rules: self.line_break.as_ref(),
+                        atomic_ruby: true,
+                        literal_escapes: true,
+                        clear_resets_x: false,
+                        stop_on_unknown_escape: false,
+                        unchecked_pairs: false,
+                        reject_ruby_with_rules: false,
+                        auxiliary_escape_bounds: false,
+                        unknown_escape_err: "unknown or truncated auxiliary measurement escape",
+                    },
+                    state.x,
+                    self.float_font_cells(16),
+                    self.limit_font_cells(),
+                    |code, is_wide, in_ruby| {
+                        if pixels {
+                            Ok(width(code)? + spacing)
+                        } else {
+                            let advance = if is_wide || in_ruby {
+                                size as i32 as f32
+                            } else {
+                                (size >> 1) as f32
+                            };
+                            Ok(advance + spacing)
+                        }
+                    },
+                )?)
+            } else {
+                None
+            };
         let add = |state: &mut Cursor<'_>, code: u16, wide: bool| -> Result<(), &'static str> {
             if pixels {
                 let advance = width(code)? + spacing;
@@ -106,6 +169,7 @@ impl AuxiliaryText {
         };
         let mut i = 0;
         while let Some(&first) = bytes.get(i).filter(|&&b| b != 0) {
+            let token_offset = i;
             if first == b'\\' {
                 match bytes.get(i + 1) {
                     Some(b'"' | b'%' | b'@' | b'{' | b'}') => {
@@ -114,7 +178,11 @@ impl AuxiliaryText {
                         } else {
                             bytes[i + 1]
                         };
-                        state.wrap(u16::from(code), true)?;
+                        if let Some(plan) = &mut plan {
+                            state.wrap_planned(plan, token_offset, u16::from(code))?;
+                        } else {
+                            state.wrap(u16::from(code), true)?;
+                        }
                         add(&mut state, u16::from(code), false)?;
                         i += 2;
                     }
@@ -131,7 +199,11 @@ impl AuxiliaryText {
                 }
             } else if first == b'{' {
                 let group = parse_group(encoding, bytes, i + 1)?;
-                state.wrap(0, true)?;
+                if let Some(plan) = &mut plan {
+                    state.wrap_planned(plan, token_offset, 0)?;
+                } else {
+                    state.wrap(0, true)?;
+                }
                 for code in group.base.into_iter().flatten() {
                     add(&mut state, code, true)?;
                 }
@@ -147,7 +219,11 @@ impl AuxiliaryText {
                     i += 1;
                     first as i8 as i16 as u16
                 };
-                state.wrap(code, !wide)?;
+                if let Some(plan) = &mut plan {
+                    state.wrap_planned(plan, token_offset, code)?;
+                } else {
+                    state.wrap(code, !wide)?;
+                }
                 add(&mut state, code, wide)?;
             }
         }

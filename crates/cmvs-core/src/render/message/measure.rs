@@ -1,5 +1,8 @@
 //! Bounded byte-oriented counterpart of 0x14005ca80 (see vm-semantics.md).
-use super::{LineBreakRules, TextObject};
+use super::{
+    LineBreakRules, TextObject,
+    kinsoku::{BreakPlan, ScanOptions, plan_text_breaks},
+};
 use crate::TextEncoding;
 
 /// 0x14005b050: 1 for a character of the hanging set (+336), 2 for the inseparable set
@@ -131,6 +134,24 @@ impl Layout<'_> {
         self.max = self.max.max(self.count);
     }
 
+    pub(super) fn planned_wrap(
+        &mut self,
+        plan: &mut BreakPlan,
+        offset: usize,
+        code: u16,
+    ) -> Result<(), &'static str> {
+        if plan.take(offset) {
+            self.newline(self.text.line_break.is_some(), true)?;
+        } else if self.text.line_break.is_some() {
+            if self.x < self.limit() {
+                self.previous = code;
+            } else {
+                self.overflow = self.overflow.wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ruby_wrap(&mut self) -> Result<(), &'static str> {
         if self.x < self.limit() {
             if self.text.line_break.is_some() {
@@ -186,8 +207,37 @@ pub(super) fn measure(
         overflow: 0,
         previous: 0,
     };
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        let size = text.glyph_size as u32;
+        let spacing = text.spacing[0] as u32;
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: true,
+                literal_escapes: false,
+                clear_resets_x: false,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: false,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: "unknown text escape would leave the original scan stuck",
+            },
+            state.x,
+            text.area[0] as u32,
+            state.limit(),
+            |_, is_wide, in_ruby| {
+                let adv = if is_wide || in_ruby { size } else { size >> 1 };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     let mut i = 0;
     while i < bytes.len() {
+        let token_offset = i;
         match bytes[i] {
             b'\\' => {
                 let control = *bytes.get(i + 1).ok_or("truncated text escape")?;
@@ -202,7 +252,11 @@ pub(super) fn measure(
                 i += if control == b'w' { 3 } else { 2 };
             }
             b'{' => {
-                state.ruby_wrap()?;
+                if let Some(plan) = &mut plan {
+                    state.planned_wrap(plan, token_offset, 0)?;
+                } else {
+                    state.ruby_wrap()?;
+                }
                 i += 1;
                 // Only double-byte characters in the base advance the original counter.
                 loop {
@@ -254,16 +308,23 @@ pub(super) fn measure(
                     len,
                     "truncated double-byte text character",
                 )?;
-                state.wide_wrap(code)?;
+                if let Some(plan) = &mut plan {
+                    state.planned_wrap(plan, token_offset, code)?;
+                } else {
+                    state.wide_wrap(code)?;
+                }
                 state.add(true);
                 i += len;
             }
             byte => {
-                if state.x >= state.limit() {
+                let code = byte as i8 as i16 as u16;
+                if let Some(plan) = &mut plan {
+                    state.planned_wrap(plan, token_offset, code)?;
+                } else if state.x >= state.limit() {
                     state.newline(text.line_break.is_some(), true)?;
                 } else if text.line_break.is_some() {
                     // The original sign-extends single-byte characters to a 16-bit word.
-                    state.previous = byte as i8 as i16 as u16;
+                    state.previous = code;
                 }
                 state.add(false);
                 i += 1;

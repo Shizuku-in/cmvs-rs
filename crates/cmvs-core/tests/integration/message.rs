@@ -4343,3 +4343,437 @@ fn gbk_message_measurement_and_output_share_pairs_including_control_trails() {
         assert_eq!(vm.stack().len_bytes(), 0);
     }
 }
+
+struct BubbleResult {
+    layout_2112: [u32; 3],
+    measure_211f: [u32; 3],
+    placed: Vec<(u16, [i32; 2])>,
+    cursor: [i32; 2],
+}
+
+/// Runs `0x2112` (`ruby_layout`), `0x2152` (`append`), and `0x211f` (`measure`) on `bytes`
+/// under `encoding` inside an area of `cols` full-width cells (`glyph_size = 30`,
+/// `area = [30, 45, (cols + 1) * 30, 300]`, allowing 1 hanging cell before box overflow).
+fn run_bubble_case(
+    encoding: cmvs_core::TextEncoding,
+    cols: u32,
+    bytes: &[u8],
+    extra_setup: &[(u16, Vec<u32>)],
+    font_cells: bool,
+) -> BubbleResult {
+    let mut code = vec![];
+    create(&mut code, 0, 7, [0, 0, 1280, 720]);
+    call(&mut code, 0x2143, &[30, 0]);
+    call(&mut code, 0x2144, &[15, 0, 0]);
+    call(&mut code, 0x2145, &[300, (cols + 1) * 30, 45, 30, 0]);
+    call(&mut code, 0x214f, &[30, 30, 0]);
+    for (op, words) in extra_setup {
+        call(&mut code, *op, words);
+    }
+    call(&mut code, 0x2112, &[0, 7]);
+    call(&mut code, 0x211f, &[0, 7]);
+    call(&mut code, 0x2152, &[0, 0, 0]);
+    let mut data = bytes.to_vec();
+    data.push(0);
+    let script = script_with_text(&code, &data);
+    let mut vm = Machine::new_with_encoding(&script, encoding).unwrap();
+    let mut messages = MessageHost::default();
+    messages.set_record_output(true);
+    let setup_calls = 5 + extra_setup.len();
+    if font_cells {
+        run_font_cells(&mut vm, &mut messages, setup_calls);
+    } else {
+        run(&mut vm, &mut messages, setup_calls);
+    }
+    // 0x2112: [lines, max_bytes, final_bytes] in sys[0, 1, 4].
+    run(&mut vm, &mut messages, 1);
+    let layout_2112 = [0, 1, 4].map(|i| vm.state().system_integer(i).unwrap());
+    // 0x211f: [max_bytes, lines, final_bytes] in sys[1, 2, 4].
+    run(&mut vm, &mut messages, 1);
+    let measure_211f = [1, 2, 4].map(|i| vm.state().system_integer(i).unwrap());
+    // 0x2152 output recording.
+    pending(&mut vm);
+    if font_cells {
+        let mut input = ActionInput::default();
+        let profile = cmvs_core::profile::Registry::builtin()
+            .profile("cmvs-20171114")
+            .unwrap();
+        let mut hosts = cmvs_core::vm::dispatch::Hosts {
+            text: Some(cmvs_core::vm::dispatch::TextHosts {
+                messages: &mut messages,
+                input: &mut input,
+                flags: wait_flags(false, false),
+            }),
+            ..Default::default()
+        };
+        cmvs_core::vm::dispatch::run(profile.semantics(0x152), &mut vm, &mut hosts).unwrap();
+    } else {
+        messages
+            .try_record_output(
+                &mut vm,
+                &mut ActionInput::default(),
+                wait_flags(false, false),
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let text = messages.text(7).unwrap();
+    let placed: Vec<(u16, [i32; 2])> = text.glyphs.iter().map(|g| (g.code, g.position)).collect();
+    BubbleResult {
+        layout_2112,
+        measure_211f,
+        placed,
+        cursor: text.cursor,
+    }
+}
+
+#[test]
+fn extended_kinsoku_wraps_bubble_geometries_consistently_for_utf8_and_gbk() {
+    struct Case<'a> {
+        name: &'a str,
+        cols: u32,
+        utf8: &'a [u8],
+        gbk: &'a [u8],
+        expected_2112: [u32; 3],
+        expected_line_counts: &'a [usize],
+    }
+    let cases = [
+        // 23-col box, 25 chars ending in `“示例”。`: double closing `”。` pushes `例”。`.
+        Case {
+            name: "double_close_quote_23",
+            cols: 23,
+            utf8: "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉“示例”。".as_bytes(),
+            gbk: b"\xbc\xd7\xd2\xd2\xb1\xfb\xb6\xa1\xce\xec\xbc\xba\xb8\xfd\xd0\xc1\xc8\xc9\xb9\xef\xd7\xd3\xb3\xf3\xd2\xfa\xc3\xae\xb3\xbd\xcb\xc8\xce\xe7\xce\xb4\xc9\xea\xd3\xcf\xa1\xb0\xca\xbe\xc0\xfd\xa1\xb1\xa1\xa3",
+            expected_2112: [2, 44, 6],
+            expected_line_counts: &[22, 3],
+        },
+        // 18-col box, 37 chars: opening `“` at col 18 wraps to line 2 (17 chars on line 1),
+        // then double closing `。」` at cols 19..20 of line 2 pushes `样。」` to line 3.
+        Case {
+            name: "open_quote_and_double_close_18",
+            cols: 18,
+            utf8: "「测试甲乙丙丁“春风”、“秋雨”、“夏日”、“冬雪”合成排版示例文字样。」".as_bytes(),
+            gbk: b"\xa1\xb8\xb2\xe2\xca\xd4\xbc\xd7\xd2\xd2\xb1\xfb\xb6\xa1\xa1\xb0\xb4\xba\xb7\xe7\xa1\xb1\xa1\xa2\xa1\xb0\xc7\xef\xd3\xea\xa1\xb1\xa1\xa2\xa1\xb0\xcf\xc4\xc8\xd5\xa1\xb1\xa1\xa2\xa1\xb0\xb6\xac\xd1\xa9\xa1\xb1\xba\xcf\xb3\xc9\xc5\xc5\xb0\xe6\xca\xbe\xc0\xfd\xce\xc4\xd7\xd6\xd1\xf9\xa1\xa3\xa1\xb9",
+            expected_2112: [3, 34, 6],
+            expected_line_counts: &[17, 17, 3],
+        },
+        // 23-col box, 25 chars ending in `。」`: pushes `丑。」` to line 2.
+        Case {
+            name: "double_close_bracket_23",
+            cols: 23,
+            utf8: "「合成长句排版验证用例甲乙丙丁戊己庚辛壬癸子丑。」".as_bytes(),
+            gbk: b"\xa1\xb8\xba\xcf\xb3\xc9\xb3\xa4\xbe\xe4\xc5\xc5\xb0\xe6\xd1\xe9\xd6\xa4\xd3\xc3\xc0\xfd\xbc\xd7\xd2\xd2\xb1\xfb\xb6\xa1\xce\xec\xbc\xba\xb8\xfd\xd0\xc1\xc8\xc9\xb9\xef\xd7\xd3\xb3\xf3\xa1\xa3\xa1\xb9",
+            expected_2112: [2, 44, 6],
+            expected_line_counts: &[22, 3],
+        },
+        // 18-col box, 20 chars ending in `。」`: pushes `庚。」` to line 2.
+        Case {
+            name: "double_close_bracket_18",
+            cols: 18,
+            utf8: "「合成短句排版验证用例甲乙丙丁戊己庚。」".as_bytes(),
+            gbk: b"\xa1\xb8\xba\xcf\xb3\xc9\xb6\xcc\xbe\xe4\xc5\xc5\xb0\xe6\xd1\xe9\xd6\xa4\xd3\xc3\xc0\xfd\xbc\xd7\xd2\xd2\xb1\xfb\xb6\xa1\xce\xec\xbc\xba\xb8\xfd\xa1\xa3\xa1\xb9",
+            expected_2112: [2, 34, 6],
+            expected_line_counts: &[17, 3],
+        },
+        // 18-col box, 19 chars: single closing `」` at col 19 hangs cleanly on 1 line (`cols + 1`).
+        Case {
+            name: "single_hang_bracket_18",
+            cols: 18,
+            utf8: "「合成短句排版验证用例甲乙丙丁戊己。」".as_bytes(),
+            gbk: b"\xa1\xb8\xba\xcf\xb3\xc9\xb6\xcc\xbe\xe4\xc5\xc5\xb0\xe6\xd1\xe9\xd6\xa4\xd3\xc3\xc0\xfd\xbc\xd7\xd2\xd2\xb1\xfb\xb6\xa1\xce\xec\xbc\xba\xa1\xa3\xa1\xb9",
+            expected_2112: [1, 38, 38],
+            expected_line_counts: &[19],
+        },
+    ];
+
+    for case in cases {
+        for (encoding, bytes) in [
+            (cmvs_core::TextEncoding::Utf8, case.utf8),
+            (cmvs_core::TextEncoding::Gbk, case.gbk),
+        ] {
+            for font_cells in [false, true] {
+                let res = run_bubble_case(encoding, case.cols, bytes, &[], font_cells);
+                assert_eq!(
+                    res.layout_2112, case.expected_2112,
+                    "{} {encoding:?} font_cells={font_cells}: 0x2112 mismatch",
+                    case.name
+                );
+                assert_eq!(
+                    res.measure_211f[1], case.expected_2112[0],
+                    "{} {encoding:?} font_cells={font_cells}: 0x211f line count mismatch",
+                    case.name
+                );
+                // Group rendered glyphs by line (`y = 30 + line * 45`) and check exact counts.
+                let mut per_line = vec![0usize; case.expected_line_counts.len()];
+                for &(_, [x, y]) in &res.placed {
+                    let row = ((y - 30) / 45) as usize;
+                    assert_eq!(y, 30 + row as i32 * 45);
+                    assert_eq!(x, 30 + per_line[row] as i32 * 30);
+                    per_line[row] += 1;
+                }
+                assert_eq!(
+                    per_line, case.expected_line_counts,
+                    "{} {encoding:?} font_cells={font_cells}: rendered line counts mismatch",
+                    case.name
+                );
+                let last_row = case.expected_line_counts.len() - 1;
+                assert_eq!(
+                    res.cursor,
+                    [
+                        30 + case.expected_line_counts[last_row] as i32 * 30,
+                        30 + last_row as i32 * 45
+                    ]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn extended_kinsoku_handles_opening_runs_anchors_ellipsis_ruby_and_escapes() {
+    struct Case<'a> {
+        name: &'a str,
+        utf8: &'a [u8],
+        gbk: &'a [u8],
+        expected_counts: &'a [usize],
+    }
+    // 6-col bubble: area=[30, 45, 7*30=210, 300], glyph_size=30, line_end=210.
+    let cases = [
+        // Consecutive opening brackets `（「` at cols 5..6 both move to line 2 with `五`.
+        Case {
+            name: "open_pair",
+            utf8: "一二三四（「五」".as_bytes(),
+            gbk: b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xa3\xa8\xa1\xb8\xce\xe5\xa1\xb9",
+            expected_counts: &[4, 4],
+        },
+        // Push-out across `“五”。` pulls preceding `“` onto line 2 so `“` does not dangle.
+        Case {
+            name: "open_push",
+            utf8: "一二三四“五”。".as_bytes(),
+            gbk: b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xa1\xb0\xce\xe5\xa1\xb1\xa1\xa3",
+            expected_counts: &[4, 4],
+        },
+        // Push-out with trailing closing mark `？` at col 6 pulls anchor `五` + `？` onto line 2.
+        Case {
+            name: "trail_sf_push",
+            utf8: "一二三四五？”。".as_bytes(),
+            gbk: b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xce\xe5\xa3\xbf\xa1\xb1\xa1\xa3",
+            expected_counts: &[4, 4],
+        },
+        // Consecutive ellipsis `……` at cols 7..8 pushes `六` onto line 2 without splitting `……`.
+        Case {
+            name: "ellipsis_push",
+            utf8: "一二三四五六……七".as_bytes(),
+            gbk: b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xce\xe5\xc1\xf9\xa1\xad\xa1\xad\xc6\xdf",
+            expected_counts: &[5, 4],
+        },
+        // Zero-width `\t` escape between `”` and `。` still treats `”。` as consecutive closing marks.
+        Case {
+            name: "escape_between_closing",
+            utf8: "一二三四五六”\\t。".as_bytes(),
+            gbk: b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xce\xe5\xc1\xf9\xa1\xb1\\t\xa1\xa3",
+            expected_counts: &[5, 3],
+        },
+    ];
+
+    for case in cases {
+        for (encoding, bytes) in [
+            (cmvs_core::TextEncoding::Utf8, case.utf8),
+            (cmvs_core::TextEncoding::Gbk, case.gbk),
+        ] {
+            let res = run_bubble_case(encoding, 6, bytes, &[], false);
+            assert_eq!(
+                res.layout_2112[0] as usize,
+                case.expected_counts.len(),
+                "{} {encoding:?}",
+                case.name
+            );
+            let mut per_line = vec![0usize; case.expected_counts.len()];
+            for &(_, [_, y]) in &res.placed {
+                per_line[((y - 30) / 45) as usize] += 1;
+            }
+            assert_eq!(per_line, case.expected_counts, "{} {encoding:?}", case.name);
+        }
+    }
+
+    // Ruby group `{约会/デート}` at cols 5..6 acts as one atomic anchor when `”。` hits cols 7..8:
+    // the entire ruby group AND its annotation move onto line 2 cleanly, with ruby_lines == [0, 1].
+    for (encoding, bytes) in [
+        (
+            cmvs_core::TextEncoding::Utf8,
+            "一二三四{约会/デート}”。".as_bytes(),
+        ),
+        (
+            cmvs_core::TextEncoding::Gbk,
+            &b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\x7b\xd4\xbc\xbb\xe1\x2f\xa5\xc7\xa9\x60\xa5\xc8\x7d\xa1\xb1\xa1\xa3"[..],
+        ),
+    ] {
+        let mut code = vec![];
+        create(&mut code, 0, 7, [0, 0, 1280, 720]);
+        call(&mut code, 0x2143, &[30, 0]);
+        call(&mut code, 0x2144, &[15, 0, 0]);
+        call(&mut code, 0x2145, &[300, 7 * 30, 45, 30, 0]);
+        call(&mut code, 0x214f, &[30, 30, 0]);
+        call(&mut code, 0x2114, &[1, 7]);
+        call(&mut code, 0x2115, &[12, 7]);
+        call(&mut code, 0x2152, &[0, 0, 0]);
+        let mut data = bytes.to_vec();
+        data.push(0);
+        let script = script_with_text(&code, &data);
+        let mut vm = Machine::new_with_encoding(&script, encoding).unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_record_output(true);
+        run(&mut vm, &mut messages, 7);
+        pending(&mut vm);
+        messages
+            .try_record_output(
+                &mut vm,
+                &mut ActionInput::default(),
+                wait_flags(false, false),
+            )
+            .unwrap()
+            .unwrap();
+        let text = messages.text(7).unwrap();
+        assert_eq!(&text.ruby_lines[..3], &[0, 1, 0], "{encoding:?}");
+        let base_ys: Vec<i32> = text
+            .glyphs
+            .iter()
+            .filter(|g| g.size == 30)
+            .map(|g| g.position[1])
+            .collect();
+        // Line 0 (y=30) has 4 base chars (`一二三四`); line 1 (y=30+45+12=87) has `约会”。`.
+        assert_eq!(base_ys, [30, 30, 30, 30, 87, 87, 87, 87], "{encoding:?}");
+    }
+}
+
+#[test]
+fn extended_kinsoku_respects_0x211e_limits_handles_narrow_boxes_and_keeps_shift_jis_legacy() {
+    // Under UTF-8 with explicit 0x211e max_overflow=0: even single `。` pushes anchor to line 2.
+    // With max_overflow=2: double `。」` hangs on line 1.
+    for (max_overflow, expected_lines, expected_counts) in
+        [(0u32, 2u32, vec![5usize, 2]), (2u32, 1u32, vec![8usize])]
+    {
+        let mut code = vec![];
+        create(&mut code, 0, 7, [0, 0, 1280, 720]);
+        call(&mut code, 0x2143, &[30, 0]);
+        call(&mut code, 0x2144, &[15, 0, 0]);
+        call(&mut code, 0x2145, &[300, 7 * 30, 45, 30, 0]);
+        call(&mut code, 0x214f, &[30, 30, 0]);
+        // Offset 0 = "", offset 1 = text.
+        call(&mut code, 0x211e, &[max_overflow, 0, 0, 7]);
+        call(&mut code, 0x2152, &[1, 0, 0]);
+        let mut data = vec![0u8];
+        if max_overflow == 0 {
+            data.extend("一二三四五六。".as_bytes());
+        } else {
+            data.extend("一二三四五六。」".as_bytes());
+        }
+        data.push(0);
+        let script = script_with_text(&code, &data);
+        let mut vm = Machine::new_with_encoding(&script, cmvs_core::TextEncoding::Utf8).unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_record_output(true);
+        run(&mut vm, &mut messages, 6);
+        pending(&mut vm);
+        messages
+            .try_record_output(
+                &mut vm,
+                &mut ActionInput::default(),
+                wait_flags(false, false),
+            )
+            .unwrap()
+            .unwrap();
+        let mut per_line = vec![0usize; expected_lines as usize];
+        for g in &messages.text(7).unwrap().glyphs {
+            per_line[((g.position[1] - 30) / 45) as usize] += 1;
+        }
+        assert_eq!(per_line, expected_counts, "max_overflow={max_overflow}");
+    }
+
+    // Very narrow 1-col box with repeated closing punctuation never creates empty lines or loops.
+    let res = run_bubble_case(
+        cmvs_core::TextEncoding::Utf8,
+        1,
+        "。。。".as_bytes(),
+        &[],
+        false,
+    );
+    assert_eq!(res.layout_2112[0], 2);
+    assert_eq!(res.placed.len(), 3);
+
+    // Narrow 2-col box with consecutive opening brackets `一（「五` wraps once before `（`
+    // and does NOT split `（` and `「` across separate lines.
+    for (encoding, bytes) in [
+        (cmvs_core::TextEncoding::Utf8, "一（「五".as_bytes()),
+        (
+            cmvs_core::TextEncoding::Gbk,
+            &b"\xd2\xbb\xa3\xa8\xa1\xb8\xce\xe5"[..],
+        ),
+    ] {
+        let res = run_bubble_case(encoding, 2, bytes, &[], false);
+        assert_eq!(res.layout_2112, [3, 4, 2], "{encoding:?} narrow open run");
+        let ys: Vec<i32> = res.placed.iter().map(|&(_, [_, y])| y).collect();
+        assert_eq!(ys, [30, 75, 75, 120], "{encoding:?} narrow open run");
+    }
+
+    // Mid-line appended `0x2152` call: when call 1 leaves cursor at col 5 (`x=180`),
+    // call 2 appending `六。」` pushes `六。」` to line 2 because line 1 already has prior content;
+    // when call 2 starts with a closing mark `。」。` (no anchor on line 1), it does not push `。`.
+    for (part2, expected_ys) in [
+        ("六。」".as_bytes(), vec![30, 30, 30, 30, 30, 75, 75, 75]),
+        ("。」。".as_bytes(), vec![30, 30, 30, 30, 30, 30, 75, 75]),
+    ] {
+        let mut code = vec![];
+        create(&mut code, 0, 7, [0, 0, 1280, 720]);
+        call(&mut code, 0x2143, &[30, 0]);
+        call(&mut code, 0x2144, &[15, 0, 0]);
+        call(&mut code, 0x2145, &[300, 7 * 30, 45, 30, 0]);
+        call(&mut code, 0x214f, &[30, 30, 0]);
+        let part1 = "一二三四五".as_bytes();
+        let mut data = part1.to_vec();
+        data.push(0);
+        let offset2 = data.len() as u32;
+        data.extend(part2);
+        data.push(0);
+        call(&mut code, 0x2152, &[0, 0, 0]);
+        call(&mut code, 0x2152, &[offset2, 0, 0]);
+        let script = script_with_text(&code, &data);
+        let mut vm = Machine::new_with_encoding(&script, cmvs_core::TextEncoding::Utf8).unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_record_output(true);
+        run(&mut vm, &mut messages, 5);
+        for _ in 0..2 {
+            pending(&mut vm);
+            messages
+                .try_record_output(
+                    &mut vm,
+                    &mut ActionInput::default(),
+                    wait_flags(true, false),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        let ys: Vec<i32> = messages
+            .text(7)
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|g| g.position[1])
+            .collect();
+        assert_eq!(ys, expected_ys);
+    }
+
+    // Shift-JIS keeps exact original behavior: `「` stays at col 6 and `。」` both hang at cols 7..8.
+    let sjis_open = b"\x82\xa0\x82\xa2\x82\xa4\x82\xa6\x82\xa8\x81\x75\x82\xa9"; // あいうえお「か
+    let res_open = run_bubble_case(cmvs_core::TextEncoding::ShiftJis, 6, sjis_open, &[], false);
+    assert_eq!(res_open.layout_2112, [2, 12, 2]);
+    let sjis_double_close = b"\x82\xa0\x82\xa2\x82\xa4\x82\xa6\x82\xa8\x82\xa9\x81\x42\x81\x76"; // あいうえおか。」
+    let res_close = run_bubble_case(
+        cmvs_core::TextEncoding::ShiftJis,
+        6,
+        sjis_double_close,
+        &[],
+        false,
+    );
+    assert_eq!(res_close.layout_2112, [1, 16, 16]);
+}

@@ -1,7 +1,12 @@
 //! Explicit recording of 0x2152 output for plain characters, ruby groups and newlines,
 //! including automatic wrapping. These records are not glyph textures and must not imply successful
 //! font rendering.
-use super::{MessageHost, TextObject, measure::line_break_kind, window_slot};
+use super::{
+    MessageHost, TextObject,
+    kinsoku::{BreakPlan, ScanOptions, plan_text_breaks},
+    measure::line_break_kind,
+    window_slot,
+};
 use crate::TextEncoding;
 use crate::{
     host::input::ActionInput,
@@ -127,6 +132,8 @@ pub(super) fn line_end(text: &TextObject) -> u32 {
 /// character (Some) or a single byte (None), the closing `/` or `}` included.
 pub(super) struct Group {
     pub(super) base: Vec<Option<u16>>,
+    /// Byte offsets in the input slice for each `Some` entry in `base`.
+    pub(super) base_offsets: Vec<usize>,
     pub(super) ruby: Vec<Option<u16>>,
     /// Index just after the closing brace.
     pub(super) end: usize,
@@ -145,40 +152,47 @@ pub(super) fn parse_group(
         i: &mut usize,
         close: u8,
         missing: &'static str,
-    ) -> Result<Vec<Option<u16>>, &'static str> {
+    ) -> Result<(Vec<Option<u16>>, Vec<usize>), &'static str> {
         let mut items = Vec::new();
+        let mut offsets = Vec::new();
         loop {
             let byte = *bytes.get(*i).filter(|&&b| b != 0).ok_or(missing)?;
             if let Some((code, len)) =
                 encoding.wide_at(bytes, *i, "truncated double-byte message character")?
             {
+                offsets.push(*i);
                 *i += len;
                 items.push(Some(code));
             } else {
                 *i += 1;
                 items.push(None);
                 if byte == close {
-                    return Ok(items);
+                    return Ok((items, offsets));
                 }
             }
         }
     }
     let mut i = start;
-    let base = part(
+    let (base, base_offsets) = part(
         encoding,
         bytes,
         &mut i,
         b'/',
         "ruby base is missing its slash",
     )?;
-    let ruby = part(
+    let (ruby, _) = part(
         encoding,
         bytes,
         &mut i,
         b'}',
         "ruby annotation is missing its closing brace",
     )?;
-    Ok(Group { base, ruby, end: i })
+    Ok(Group {
+        base,
+        base_offsets,
+        ruby,
+        end: i,
+    })
 }
 
 /// 0x2119 counts encoded bytes, skipping escapes and ruby annotations. Within a
@@ -220,8 +234,9 @@ pub(super) fn encoded_length(encoding: TextEncoding, bytes: &[u8]) -> Result<u32
 
 /// 0x14005b360 / CHRONOCLOCK 0x140058840: from the pen, marks ruby group lines
 /// and returns [line count, maximum encoded bytes on a line, final line bytes].
-/// Its own wrapping ignores 0x211e rules but keeps the +112 punctuation exception, so the
-/// marks can differ from the actual layout, as in the original.
+/// Under Shift-JIS its own wrapping ignores 0x211e rules and keeps the +112 punctuation
+/// exception, as in the original. Under GBK and UTF-8, it shares the extended CJK kinsoku
+/// break plan with `append` so bubble/box sizing matches rendered lines.
 pub(super) fn ruby_layout(
     encoding: TextEncoding,
     text: &TextObject,
@@ -230,11 +245,38 @@ pub(super) fn ruby_layout(
     let limit = line_end(text);
     let size = text.glyph_size as u32;
     let spacing = text.spacing[0] as u32;
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: true,
+                literal_escapes: false,
+                clear_resets_x: false,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: false,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: ESCAPES,
+            },
+            text.cursor[0] as u32,
+            text.area[0] as u32,
+            limit,
+            |_, is_wide, in_ruby| {
+                let adv = if is_wide || in_ruby { size } else { size >> 1 };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     let mut lines = [0; 32];
     let (mut x, mut line) = (text.cursor[0] as u32, 0usize);
     let (mut count, mut max) = (0u32, 0u32);
     let mut i = 0;
     while i < bytes.len() && bytes[i] != 0 {
+        let token_offset = i;
         let byte = bytes[i];
         if byte == b'\\' {
             match bytes.get(i + 1) {
@@ -253,7 +295,11 @@ pub(super) fn ruby_layout(
             continue;
         }
         let (advance, wrap) = if byte == b'{' {
-            if x >= limit {
+            let should_wrap = match &mut plan {
+                Some(plan) => plan.take(token_offset),
+                None => x >= limit,
+            };
+            if should_wrap {
                 (x, line) = (text.area[0] as u32, line + 1);
                 count = 0;
             }
@@ -279,7 +325,11 @@ pub(super) fn ruby_layout(
             i += 1;
             (size >> 1, true)
         };
-        if wrap && x >= limit {
+        let should_wrap = match &mut plan {
+            Some(plan) => plan.take(token_offset),
+            None => wrap && x >= limit,
+        };
+        if should_wrap {
             (x, line) = (text.area[0] as u32, line + 1);
             count = 0;
         }
@@ -288,6 +338,27 @@ pub(super) fn ruby_layout(
         max = max.max(count);
     }
     Ok((lines, [line as u32 + 1, max, count]))
+}
+
+/// Applies a precomputed extended-kinsoku wrap decision and maintains `layout_scratch`
+/// when explicit `0x211e` rules are also active.
+pub(super) fn apply_planned_wrap(
+    text: &mut TextObject,
+    plan: &mut BreakPlan,
+    offset: usize,
+    code: u16,
+    x: u32,
+    limit: u32,
+) -> bool {
+    let wrapped = plan.take(offset);
+    if !wrapped && text.line_break.is_some() {
+        if x < limit {
+            text.layout_scratch[1] = u32::from(code);
+        } else {
+            text.layout_scratch[0] = text.layout_scratch[0].wrapping_add(1);
+        }
+    }
+    wrapped
 }
 
 /// Wrap decision for a double-byte character, or for a ruby group as code 0: inline in
@@ -400,8 +471,10 @@ pub(super) fn retime(
 /// Uses current settings +1544 (speed), +1536/+1540 (effect) and +1528 (outline).
 /// Their constructor defaults are 4/1/2/1; startup INI and VM setters can change them.
 /// Wrapping follows 0x14005bc90 with +112 = 1 (constructor and 0x14005d3b0; only the
-/// unimplemented 0x2108 clears it). Without line-break rules a double-byte 、。」』 never
-/// starts a line; with rules, double-byte characters go through 0x14005b120.
+/// unimplemented 0x2108 clears it): under Shift-JIS, without line-break rules a double-byte
+/// `、。」』` never starts a line and with rules double-byte characters go through
+/// 0x14005b120; under GBK and UTF-8, automatic wraps come from the shared extended CJK
+/// kinsoku planner (`kinsoku.rs`), aligned with `ruby_layout`.
 ///
 /// A `{base/ruby}` group wraps as a whole (as code 0). Its double-byte base characters
 /// advance the pen; with ruby enabled, its double-byte annotations use the ruby size on the
@@ -422,7 +495,40 @@ fn append(
     let mut y = text.cursor[1] as u32;
     let mut line = 0u32;
     let size = text.glyph_size as u32;
+    let spacing = text.spacing[0] as u32;
     let limit = line_end(text);
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: true,
+                literal_escapes: false,
+                clear_resets_x: true,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: false,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: ESCAPES,
+            },
+            x,
+            text.area[0] as u32,
+            limit,
+            |code, is_wide, in_ruby| {
+                let adv = if !in_ruby && code == encoding.voiced_mark() {
+                    (size >> 1).wrapping_sub(size / 5)
+                } else if is_wide || in_ruby {
+                    size
+                } else {
+                    size >> 1
+                };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     text.ruby_lines = if text.ruby {
         ruby_layout(encoding, text, bytes)?.0
     } else {
@@ -444,6 +550,7 @@ fn append(
     let mut last = None;
     let mut i = 0;
     while i < bytes.len() && bytes[i] != 0 {
+        let token_offset = i;
         let byte = bytes[i];
         if byte == b'\\' {
             match bytes.get(i + 1) {
@@ -485,7 +592,11 @@ fn append(
         if byte == b'{' {
             let group = parse_group(encoding, bytes, i + 1)?;
             i = group.end;
-            if wraps(encoding, text, 0, x, limit)? {
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, 0, x, limit),
+                None => wraps(encoding, text, 0, x, limit)?,
+            };
+            if should_wrap {
                 new_line(text, &mut line, &mut x, &mut y)?;
                 if text.line_break.is_some() {
                     text.layout_scratch = [0; 2];
@@ -540,15 +651,25 @@ fn append(
         let wide = encoding.wide_at(bytes, i, "truncated double-byte message character")?;
         let (code, wrap) = if let Some((code, len)) = wide {
             i += len;
-            (code, wraps(encoding, text, code, x, limit)?)
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => wraps(encoding, text, code, x, limit)?,
+            };
+            (code, should_wrap)
         } else {
             i += 1;
             // Sign-extended to the 16-bit character word.
             let code = byte as i8 as i16 as u16;
-            if text.line_break.is_some() && x < limit {
-                text.layout_scratch[1] = u32::from(code);
-            }
-            (code, x >= limit)
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => {
+                    if text.line_break.is_some() && x < limit {
+                        text.layout_scratch[1] = u32::from(code);
+                    }
+                    x >= limit
+                }
+            };
+            (code, should_wrap)
         };
         if wrap {
             new_line(text, &mut line, &mut x, &mut y)?;
@@ -579,8 +700,9 @@ fn append(
 /// Escapes are read only before a character: `\c` and `\t` are skipped, `\w` skips three
 /// bytes and `\n` returns the pen to the area's left edge one line down without counting a
 /// line or reserving ruby height; any other escape would loop forever in the original.
-/// Double-byte characters wrap as in 0x14005bc90; the voiced mark ゛ (Shift-JIS 0x814a, a
-/// fixed value under GBK too; U+309B under UTF-8) sits size/5 left and advances size/2 − size/5. A `{base/ruby}` group
+/// Double-byte characters wrap as in 0x14005bc90 (and use extended CJK kinsoku under GBK
+/// and UTF-8); the voiced mark ゛ (Shift-JIS 0x814a, a fixed value under GBK too; U+309B
+/// under UTF-8) sits size/5 left and advances size/2 − size/5. A `{base/ruby}` group
 /// draws only its double-byte base characters, each wrapping on its own; the annotation is
 /// skipped. Single bytes advance by the measured GDI glyph width (at least half the size),
 /// supplied by an explicit font metrics backend. Without one they are rejected, as are
@@ -595,12 +717,54 @@ fn place(
     text.ruby_lines = [0; 32];
     text.layout_scratch = [0; 2];
     let size = text.glyph_size as u32;
+    let spacing = text.spacing[0] as u32;
     let limit = line_end(text);
     let mode = outline.unwrap_or(text.outline_mode);
     let (mut x, mut y) = (text.cursor[0] as u32, text.cursor[1] as u32);
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: false,
+                literal_escapes: false,
+                clear_resets_x: false,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: true,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: "direct text output escape would not advance in the original",
+            },
+            x,
+            text.area[0] as u32,
+            limit,
+            |code, is_wide, in_ruby| {
+                let adv = if in_ruby {
+                    size
+                } else if is_wide {
+                    if code == encoding.voiced_mark() {
+                        (size >> 1).wrapping_sub(size / 5)
+                    } else {
+                        size
+                    }
+                } else {
+                    let metrics =
+                        metrics.ok_or("direct single-byte text requires a font metrics backend")?;
+                    metrics
+                        .styled_ink_width(&text.face, code, size, text.bold)?
+                        .max(size >> 1)
+                };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     let mut line = 0u32;
     let mut i = 0;
     while let Some(&byte) = bytes.get(i).filter(|&&b| b != 0) {
+        let token_offset = i;
         if byte == b'\\' {
             match bytes.get(i + 1) {
                 Some(b'c' | b't') => i += 2,
@@ -619,8 +783,12 @@ fn place(
                 return Err("direct ruby groups under line-break rules are not modeled");
             }
             let group = parse_group(encoding, bytes, i + 1)?;
-            for &code in group.base.iter().flatten() {
-                if wraps(encoding, text, code, x, limit)? {
+            for (&code, &char_offset) in group.base.iter().flatten().zip(&group.base_offsets) {
+                let should_wrap = match &mut plan {
+                    Some(plan) => plan.take(char_offset),
+                    None => wraps(encoding, text, code, x, limit)?,
+                };
+                if should_wrap {
                     new_line(text, &mut line, &mut x, &mut y)?;
                 }
                 push(text, code, [x, y], size, mode)?;
@@ -638,11 +806,18 @@ fn place(
             let width = metrics
                 .styled_ink_width(&text.face, code, size, text.bold)?
                 .max(size >> 1);
-            if x >= limit {
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => {
+                    if x < limit && text.line_break.is_some() {
+                        text.layout_scratch[1] = u32::from(code);
+                    }
+                    x >= limit
+                }
+            };
+            if should_wrap {
                 new_line(text, &mut line, &mut x, &mut y)?;
                 text.layout_scratch = [0; 2];
-            } else if text.line_break.is_some() {
-                text.layout_scratch[1] = u32::from(code);
             }
             push(text, code, [x, y], size, mode)?;
             x = x.wrapping_add(width).wrapping_add(text.spacing[0] as u32);
@@ -650,7 +825,11 @@ fn place(
             continue;
         };
         i += len;
-        if wraps(encoding, text, code, x, limit)? {
+        let should_wrap = match &mut plan {
+            Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+            None => wraps(encoding, text, code, x, limit)?,
+        };
+        if should_wrap {
             new_line(text, &mut line, &mut x, &mut y)?;
             if text.line_break.is_some() {
                 text.layout_scratch = [0; 2];

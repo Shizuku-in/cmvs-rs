@@ -32,6 +32,7 @@ mod auxiliary_measure;
 mod auxiliary_motion;
 pub mod cvns;
 pub(crate) mod font_cells;
+mod kinsoku;
 mod measure;
 mod output;
 mod wait;
@@ -263,19 +264,23 @@ pub trait GlyphMetrics: std::fmt::Debug + Send {
 
 /// Rasterizes recorded message and auxiliary-text glyphs into padded RGBA cells.
 ///
-/// Implementations return a `glyph.size + 4` square cell (two padding pixels per side)
-/// in straight-alpha RGBA, matching the engine's glyph-cell convention.
+/// Implementations return a straight-alpha RGBA cell whose logical width is `glyph.size + 4`
+/// (two padding pixels per side) and whose height is at least its width—expanding downward
+/// without shifting the baseline when deep descenders or their outline dilation extend past
+/// the nominal bottom edge.
 pub trait GlyphRasterizer {
     /// Rasterize `glyph` into an [`RgbaImage`](crate::render::raster::RgbaImage).
-    /// High-DPI backends may return a proportionally larger square bitmap whose side exceeds
-    /// `glyph.size + 4`; callers scale the resulting quad back to logical pixels.
+    /// High-DPI backends may return a proportionally scaled bitmap whose width exceeds
+    /// `glyph.size + 4`; callers derive the scale factor from `pixels.width() / (glyph.size + 4)`
+    /// and scale the resulting quad back to logical pixels.
     fn rasterize_glyph(
         &mut self,
         glyph: &RecordedGlyph,
     ) -> Result<crate::render::raster::RgbaImage, crate::FormatError>;
 
-    /// Rasterize `glyph` strictly at 1x logical pixels (`glyph.size + 4`). Used for glyphs
-    /// bound to screen-space second-texture masks, which require unscaled `Layer::Image` draws.
+    /// Rasterize `glyph` strictly at 1x logical density (width `glyph.size + 4`, height at least
+    /// width). Used for CVNS tiles and glyphs bound to screen-space second-texture masks, which
+    /// require unscaled `Layer::Image` draws.
     fn rasterize_glyph_unscaled(
         &mut self,
         glyph: &RecordedGlyph,
@@ -621,8 +626,8 @@ impl MessageHost {
                 };
                 let mut draw = crate::render::scene::DrawState::default();
                 let logical_side = glyph.size + 4;
-                if pixels.height() > logical_side {
-                    let exact_scale = pixels.height() as f32 / logical_side as f32;
+                if pixels.width() > logical_side {
+                    let exact_scale = pixels.width() as f32 / logical_side as f32;
                     draw.words[4] = ((glyph.reveal_width as f32 * exact_scale).round() as u32)
                         .min(pixels.width());
                     draw.words[5] = pixels.height();
@@ -703,8 +708,8 @@ impl MessageHost {
                 let logical_side = glyph.size + 4;
                 draw.words[4] = pixels.width();
                 draw.words[5] = pixels.height();
-                if pixels.height() > logical_side {
-                    let exact_scale = pixels.height() as f32 / logical_side as f32;
+                if pixels.width() > logical_side {
+                    let exact_scale = pixels.width() as f32 / logical_side as f32;
                     draw.words[18..20].fill((1.0 / exact_scale).to_bits());
                 }
                 draw.words[8] = (glyph.position[0] as u32).wrapping_sub(2);

@@ -5,8 +5,12 @@ use super::{
     MessageHost, TextObject,
     auxiliary::{AuxiliaryGlyph, AuxiliaryText},
     auxiliary_layout::TextLayout,
+    kinsoku::{BreakPlan, ScanOptions, plan_text_breaks},
     measure::Layout,
-    output::{escape_w, line_end, new_line, parse_group, push, retime, ruby_layout, wraps},
+    output::{
+        apply_planned_wrap, escape_w, line_end, new_line, parse_group, push, retime, ruby_layout,
+        wraps,
+    },
 };
 use crate::TextEncoding;
 use crate::vm::bytecode::DecodeError;
@@ -29,7 +33,44 @@ fn append(
     let mut y = text.cursor[1] as u32;
     let mut line = 0u32;
     let size = text.glyph_size as u32;
+    let spacing = text.spacing[0] as u32;
     let limit = line_end(text);
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: true,
+                literal_escapes: false,
+                clear_resets_x: true,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: false,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: ESCAPES,
+            },
+            x,
+            text.area[0] as u32,
+            limit,
+            |code, is_wide, in_ruby| {
+                let adv = if in_ruby {
+                    output_width(text, code, size, proportional, metrics)?
+                } else if code == encoding.voiced_mark() {
+                    (size >> 1).wrapping_sub(size / 5)
+                } else if proportional {
+                    output_width(text, code, size, true, metrics)?
+                } else if is_wide {
+                    size
+                } else {
+                    size >> 1
+                };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     text.ruby_lines = if text.ruby {
         ruby_layout(encoding, text, bytes)?.0
     } else {
@@ -51,6 +92,7 @@ fn append(
     let mut last = None;
     let mut i = 0;
     while i < bytes.len() && bytes[i] != 0 {
+        let token_offset = i;
         let byte = bytes[i];
         if byte == b'\\' {
             match bytes.get(i + 1) {
@@ -95,7 +137,11 @@ fn append(
                 return Err("ruby base exceeds the original's 32 glyph positions");
             }
             i = group.end;
-            if wraps(encoding, text, 0, x, limit)? {
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, 0, x, limit),
+                None => wraps(encoding, text, 0, x, limit)?,
+            };
+            if should_wrap {
                 new_line(text, &mut line, &mut x, &mut y)?;
                 if text.line_break.is_some() {
                     text.layout_scratch = [0; 2];
@@ -197,15 +243,25 @@ fn append(
         let wide = encoding.wide_at(bytes, i, "truncated double-byte message character")?;
         let (code, wrap) = if let Some((code, len)) = wide {
             i += len;
-            (code, wraps(encoding, text, code, x, limit)?)
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => wraps(encoding, text, code, x, limit)?,
+            };
+            (code, should_wrap)
         } else {
             i += 1;
             // Sign-extended to the 16-bit character word.
             let code = byte as i8 as i16 as u16;
-            if text.line_break.is_some() && x < limit {
-                text.layout_scratch[1] = u32::from(code);
-            }
-            (code, x >= limit)
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => {
+                    if text.line_break.is_some() && x < limit {
+                        text.layout_scratch[1] = u32::from(code);
+                    }
+                    x >= limit
+                }
+            };
+            (code, should_wrap)
         };
         if wrap {
             new_line(text, &mut line, &mut x, &mut y)?;
@@ -259,12 +315,58 @@ fn place(
     text.ruby_lines = [0; 32];
     text.layout_scratch = [0; 2];
     let size = text.glyph_size as u32;
+    let spacing = text.spacing[0] as u32;
     let limit = line_end(text);
     let mode = outline.unwrap_or(text.outline_mode);
     let (mut x, mut y) = (text.cursor[0] as u32, text.cursor[1] as u32);
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: proportional,
+                literal_escapes: false,
+                clear_resets_x: false,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: true,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: "direct text output escape would not advance in the original",
+            },
+            x,
+            text.area[0] as u32,
+            limit,
+            |code, is_wide, in_ruby| {
+                let adv = if in_ruby {
+                    output_width(text, code, size, proportional, metrics)?
+                } else if is_wide {
+                    if code == encoding.voiced_mark() {
+                        (size >> 1).wrapping_sub(size / 5)
+                    } else {
+                        output_width(text, code, size, proportional, metrics)?
+                    }
+                } else {
+                    let metrics =
+                        metrics.ok_or("direct single-byte text requires a font metrics backend")?;
+                    if proportional {
+                        metrics.advance_width(&text.face, code, size, text.bold)?
+                    } else {
+                        metrics
+                            .styled_ink_width(&text.face, code, size, text.bold)?
+                            .max(size >> 1)
+                    }
+                };
+                Ok(adv.wrapping_add(spacing))
+            },
+        )?)
+    } else {
+        None
+    };
     let mut line = 0u32;
     let mut i = 0;
     while let Some(&byte) = bytes.get(i).filter(|&&b| b != 0) {
+        let token_offset = i;
         if byte == b'\\' {
             match bytes.get(i + 1) {
                 Some(b'c' | b't') => i += 2,
@@ -283,12 +385,24 @@ fn place(
                 return Err("direct ruby groups under line-break rules are not modeled");
             }
             let group = parse_group(encoding, bytes, i + 1)?;
-            if proportional && x >= limit {
-                new_line(text, &mut line, &mut x, &mut y)?;
-            }
-            for &code in group.base.iter().flatten() {
-                if !proportional && wraps(encoding, text, code, x, limit)? {
+            if proportional {
+                let should_wrap = match &mut plan {
+                    Some(plan) => plan.take(token_offset),
+                    None => x >= limit,
+                };
+                if should_wrap {
                     new_line(text, &mut line, &mut x, &mut y)?;
+                }
+            }
+            for (&code, &char_offset) in group.base.iter().flatten().zip(&group.base_offsets) {
+                if !proportional {
+                    let should_wrap = match &mut plan {
+                        Some(plan) => plan.take(char_offset),
+                        None => wraps(encoding, text, code, x, limit)?,
+                    };
+                    if should_wrap {
+                        new_line(text, &mut line, &mut x, &mut y)?;
+                    }
                 }
                 push(text, code, [x, y], size, mode)?;
                 let width = output_width(text, code, size, proportional, metrics)?;
@@ -310,11 +424,18 @@ fn place(
                     .styled_ink_width(&text.face, code, size, text.bold)?
                     .max(size >> 1)
             };
-            if x >= limit {
+            let should_wrap = match &mut plan {
+                Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+                None => {
+                    if x < limit && text.line_break.is_some() {
+                        text.layout_scratch[1] = u32::from(code);
+                    }
+                    x >= limit
+                }
+            };
+            if should_wrap {
                 new_line(text, &mut line, &mut x, &mut y)?;
                 text.layout_scratch = [0; 2];
-            } else if text.line_break.is_some() {
-                text.layout_scratch[1] = u32::from(code);
             }
             push(text, code, [x, y], size, mode)?;
             x = x.wrapping_add(width).wrapping_add(text.spacing[0] as u32);
@@ -322,7 +443,11 @@ fn place(
             continue;
         };
         i += len;
-        if wraps(encoding, text, code, x, limit)? {
+        let should_wrap = match &mut plan {
+            Some(plan) => apply_planned_wrap(text, plan, token_offset, code, x, limit),
+            None => wraps(encoding, text, code, x, limit)?,
+        };
+        if should_wrap {
             new_line(text, &mut line, &mut x, &mut y)?;
             if text.line_break.is_some() {
                 text.layout_scratch = [0; 2];
@@ -360,7 +485,7 @@ pub(super) fn measure_pixels(
         overflow: 0,
         previous: 0,
     };
-    let add = |state: &mut Layout<'_>, code: u16| -> Result<(), &'static str> {
+    let glyph_advance = |code: u16| -> Result<u32, &'static str> {
         let size = text.glyph_size as u32;
         let width = if proportional {
             metrics
@@ -373,7 +498,33 @@ pub(super) fn measure_pixels(
                 .ok_or("pixel text measurement requires a font metrics backend")?
                 .styled_ink_width(&text.face, code, size, text.bold)?
         };
-        let advance = width.wrapping_add(text.spacing[0] as u32);
+        Ok(width.wrapping_add(text.spacing[0] as u32))
+    };
+    let mut plan = if encoding.uses_extended_kinsoku() {
+        Some(plan_text_breaks(
+            bytes,
+            ScanOptions {
+                encoding,
+                rules: text.line_break.as_ref(),
+                atomic_ruby: true,
+                literal_escapes: true,
+                clear_resets_x: false,
+                stop_on_unknown_escape: false,
+                unchecked_pairs: false,
+                reject_ruby_with_rules: false,
+                auxiliary_escape_bounds: false,
+                unknown_escape_err: "pixel text measurement escape would not advance in the original",
+            },
+            state.x,
+            text.area[0] as u32,
+            state.limit(),
+            |code, _, _| glyph_advance(code),
+        )?)
+    } else {
+        None
+    };
+    let add = |state: &mut Layout<'_>, code: u16| -> Result<(), &'static str> {
+        let advance = glyph_advance(code)?;
         state.x = state.x.wrapping_add(advance);
         state.count = state.count.wrapping_add(advance);
         state.max = state.max.max(state.count);
@@ -381,6 +532,7 @@ pub(super) fn measure_pixels(
     };
     let mut i = 0;
     while let Some(&byte) = bytes.get(i).filter(|&&b| b != 0) {
+        let token_offset = i;
         if byte == b'\\' {
             match bytes.get(i + 1) {
                 Some(b'n') => state.newline(true, false)?,
@@ -390,21 +542,25 @@ pub(super) fn measure_pixels(
                     continue;
                 }
                 Some(&code @ (b'"' | b'%' | b'@' | b'{' | b'}')) => {
-                    if state.x >= state.limit() {
+                    let ch = u16::from(if code == b'@' { b'\\' } else { code });
+                    if let Some(plan) = &mut plan {
+                        state.planned_wrap(plan, token_offset, ch)?;
+                    } else if state.x >= state.limit() {
                         state.newline(text.line_break.is_some(), true)?;
                     } else if text.line_break.is_some() {
-                        state.previous = u16::from(if code == b'@' { b'\\' } else { code });
+                        state.previous = ch;
                     }
-                    add(
-                        &mut state,
-                        u16::from(if code == b'@' { b'\\' } else { code }),
-                    )?;
+                    add(&mut state, ch)?;
                 }
                 _ => return Err("pixel text measurement escape would not advance in the original"),
             }
             i += 2;
         } else if byte == b'{' {
-            state.ruby_wrap()?;
+            if let Some(plan) = &mut plan {
+                state.planned_wrap(plan, token_offset, 0)?;
+            } else {
+                state.ruby_wrap()?;
+            }
             i += 1;
             for close in *b"/}" {
                 loop {
@@ -430,12 +586,18 @@ pub(super) fn measure_pixels(
         } else if let Some((code, len)) =
             encoding.wide_at(bytes, i, "truncated measured text character")?
         {
-            state.wide_wrap(code)?;
+            if let Some(plan) = &mut plan {
+                state.planned_wrap(plan, token_offset, code)?;
+            } else {
+                state.wide_wrap(code)?;
+            }
             add(&mut state, code)?;
             i += len;
         } else {
             let code = byte as i8 as i16 as u16;
-            if state.x >= state.limit() {
+            if let Some(plan) = &mut plan {
+                state.planned_wrap(plan, token_offset, code)?;
+            } else if state.x >= state.limit() {
                 state.newline(text.line_break.is_some(), true)?;
             } else if text.line_break.is_some() {
                 state.previous = code;
@@ -453,9 +615,30 @@ impl AuxiliaryText {
     pub(super) fn float_font_cells(&self, at: u16) -> f32 {
         f32::from_bits(self.word(at).expect("modeled field"))
     }
-    fn at_edge_font_cells(&self, x: f32) -> bool {
-        x >= (self.float_font_cells(16) + self.float_font_cells(24))
+    pub(super) fn limit_font_cells(&self) -> f32 {
+        (self.float_font_cells(16) + self.float_font_cells(24))
             - (self.word(48).unwrap() as i32 as f32 + self.float_font_cells(52))
+    }
+    fn at_edge_font_cells(&self, x: f32) -> bool {
+        x >= self.limit_font_cells()
+    }
+    pub(super) fn apply_planned_wrap_font_cells(
+        &self,
+        plan: &mut BreakPlan,
+        offset: usize,
+        x: f32,
+        code: u16,
+        scratch: &mut [u32; 2],
+    ) -> bool {
+        let wrapped = plan.take(offset);
+        if !wrapped && self.line_break.is_some() {
+            if !self.at_edge_font_cells(x) {
+                scratch[1] = u32::from(code);
+            } else {
+                scratch[0] = scratch[0].wrapping_add(1);
+            }
+        }
+        wrapped
     }
     // 0x1400321a0, a2=0. JB/JNB at +0x98/+0xb1 compare the counters unsigned.
     pub(super) fn wraps_font_cells(
@@ -530,6 +713,38 @@ impl AuxiliaryText {
             layer: 0,
         };
         let (mut x, mut y) = (self.float_font_cells(176), self.float_font_cells(180));
+        let mut plan =
+            if encoding.uses_extended_kinsoku() && self.word(128).expect("modeled field") != 0 {
+                let spacing = self.float_font_cells(52);
+                Some(plan_text_breaks(
+                    text,
+                    ScanOptions {
+                        encoding,
+                        rules: self.line_break.as_ref(),
+                        atomic_ruby: proportional,
+                        literal_escapes: true,
+                        clear_resets_x: false,
+                        stop_on_unknown_escape: false,
+                        unchecked_pairs: true,
+                        reject_ruby_with_rules: false,
+                        auxiliary_escape_bounds: true,
+                        unknown_escape_err: "unknown auxiliary text escape loops forever",
+                    },
+                    x,
+                    self.float_font_cells(16),
+                    self.limit_font_cells(),
+                    |code, is_wide, in_ruby| {
+                        let adv = if !in_ruby && is_wide && code == encoding.voiced_mark() {
+                            size_f * 0.5 - size_f / 5.0
+                        } else {
+                            width(code)?
+                        };
+                        Ok(adv + spacing)
+                    },
+                )?)
+            } else {
+                None
+            };
         let mut scratch = [0; 2];
         let mut line = 0u32;
         let mut glyphs = Vec::new();
@@ -560,6 +775,7 @@ impl AuxiliaryText {
         };
         let mut i = 0;
         while byte(i) != 0 {
+            let token_offset = i;
             let first = byte(i);
             if first == b'\\' {
                 if matches!(byte(i + 1), b'"' | b'%' | b'@' | b'{' | b'}') {
@@ -568,7 +784,17 @@ impl AuxiliaryText {
                     } else {
                         byte(i + 1)
                     });
-                    if self.wraps_font_cells(encoding, x, code, true, &mut scratch)? {
+                    let should_wrap = match &mut plan {
+                        Some(plan) => self.apply_planned_wrap_font_cells(
+                            plan,
+                            token_offset,
+                            x,
+                            code,
+                            &mut scratch,
+                        ),
+                        None => self.wraps_font_cells(encoding, x, code, true, &mut scratch)?,
+                    };
+                    if should_wrap {
                         wrap(&mut x, &mut y, &mut line, &mut scratch)?;
                     }
                     glyphs.push(AuxiliaryGlyph {
@@ -600,21 +826,46 @@ impl AuxiliaryText {
             if first == b'{' {
                 // The FontCells proportional path wraps the group as a whole, unlike
                 // the root build's per-character auxiliary ruby-base layout.
-                if proportional && self.wraps_font_cells(encoding, x, 0, true, &mut scratch)? {
-                    wrap(&mut x, &mut y, &mut line, &mut scratch)?;
+                if proportional {
+                    let should_wrap = match &mut plan {
+                        Some(plan) => self.apply_planned_wrap_font_cells(
+                            plan,
+                            token_offset,
+                            x,
+                            0,
+                            &mut scratch,
+                        ),
+                        None => self.wraps_font_cells(encoding, x, 0, true, &mut scratch)?,
+                    };
+                    if should_wrap {
+                        wrap(&mut x, &mut y, &mut line, &mut scratch)?;
+                    }
                 }
                 i += 1;
                 loop {
+                    let char_offset = i;
                     let b = byte(i);
                     if b == 0 {
                         return Err("unterminated auxiliary ruby group");
                     }
                     if let Some((code, len)) = encoding.wide_at_unchecked(text, i)? {
                         i += len;
-                        if !proportional
-                            && self.wraps_font_cells(encoding, x, code, false, &mut scratch)?
-                        {
-                            wrap(&mut x, &mut y, &mut line, &mut scratch)?;
+                        if !proportional {
+                            let should_wrap = match &mut plan {
+                                Some(plan) => self.apply_planned_wrap_font_cells(
+                                    plan,
+                                    char_offset,
+                                    x,
+                                    code,
+                                    &mut scratch,
+                                ),
+                                None => {
+                                    self.wraps_font_cells(encoding, x, code, false, &mut scratch)?
+                                }
+                            };
+                            if should_wrap {
+                                wrap(&mut x, &mut y, &mut line, &mut scratch)?;
+                            }
                         }
                         glyphs.push(AuxiliaryGlyph {
                             code,
@@ -646,16 +897,20 @@ impl AuxiliaryText {
                 continue;
             }
             let Some((code, len)) = encoding.wide_at_unchecked(text, i)? else {
-                if self.wraps_font_cells(
-                    encoding,
-                    x,
-                    first as i8 as i16 as u16,
-                    true,
-                    &mut scratch,
-                )? {
+                let code = first as i8 as i16 as u16;
+                let should_wrap = match &mut plan {
+                    Some(plan) => self.apply_planned_wrap_font_cells(
+                        plan,
+                        token_offset,
+                        x,
+                        code,
+                        &mut scratch,
+                    ),
+                    None => self.wraps_font_cells(encoding, x, code, true, &mut scratch)?,
+                };
+                if should_wrap {
                     wrap(&mut x, &mut y, &mut line, &mut scratch)?;
                 }
-                let code = first as i8 as i16 as u16;
                 glyphs.push(AuxiliaryGlyph {
                     code,
                     position: [truncate(x), truncate(y)],
@@ -666,7 +921,13 @@ impl AuxiliaryText {
                 continue;
             };
             i += len;
-            if self.wraps_font_cells(encoding, x, code, false, &mut scratch)? {
+            let should_wrap = match &mut plan {
+                Some(plan) => {
+                    self.apply_planned_wrap_font_cells(plan, token_offset, x, code, &mut scratch)
+                }
+                None => self.wraps_font_cells(encoding, x, code, false, &mut scratch)?,
+            };
+            if should_wrap {
                 wrap(&mut x, &mut y, &mut line, &mut scratch)?;
             }
             let mut position = [truncate(x), truncate(y)];

@@ -1,14 +1,17 @@
 //! Auxiliary text content: 0x238b layout (0x14002f3e0), 0x2390 measurement (0x14002f120)
 //! and the glyph half of the 0x14002edb0 frame update, which attaches glyphs inside the
 //! bounds to atlas cells and detaches the others. Addresses refer to the documented binary.
-use super::auxiliary::{AuxiliaryGlyph, AuxiliaryText};
+use super::{
+    auxiliary::{AuxiliaryGlyph, AuxiliaryText},
+    kinsoku::{ScanOptions, plan_text_breaks},
+};
 use crate::FormatError;
 use crate::TextEncoding;
 
-// The no-break punctuation that stays on the full line while +128 is set and the voiced
-// mark come from `TextEncoding::no_break_codes` / `voiced_mark`. Like the original's
-// immediates they are fixed Shift-JIS code values under GBK too, matching other
-// characters as in the GBK-patched executables; UTF-8 uses the Unicode characters.
+// Shift-JIS keeps the original four no-break codes from `TextEncoding::no_break_codes`
+// while +128 is set; GBK and UTF-8 use the extended CJK kinsoku planner (`kinsoku.rs`)
+// while +128 is set. The voiced mark comes from `TextEncoding::voiced_mark` (remaining
+// the fixed Shift-JIS immediate under GBK and U+309B under UTF-8).
 /// 0x14002eb10 searches cells 1..1023 of the 1024-byte table at +416.
 const CELLS: u16 = 1024;
 /// 0x140073c80 passes a stack local as the measured ruby-line flag array; the frame holds
@@ -27,11 +30,15 @@ impl AuxiliaryText {
         f32::from_bits(self.words[&at])
     }
 
+    fn limit(&self) -> f32 {
+        let size = self.words[&48] as i32 as f32;
+        (self.float(16) + self.float(24)) - (size + self.float(52))
+    }
+
     /// Wrap test shared by layout and measurement: the pen is at or past the area's right
     /// edge less one glyph cell.
     fn at_edge(&self, x: f32) -> bool {
-        let size = self.words[&48] as i32 as f32;
-        x >= (self.float(16) + self.float(24)) - (size + self.float(52))
+        x >= self.limit()
     }
 
     /// 0x14002f3e0 with a3 = -1 (the only call, from 0x140073a80). The line counter starts
@@ -65,6 +72,41 @@ impl AuxiliaryText {
         let no_break = self.words[&128] != 0;
         let no_break_codes = encoding.no_break_codes();
         let (mut x, mut y) = (self.float(176), self.float(180));
+        let mut plan = if encoding.uses_extended_kinsoku() && no_break {
+            let spacing = self.float(52);
+            Some(plan_text_breaks(
+                text,
+                ScanOptions {
+                    encoding,
+                    rules: None,
+                    atomic_ruby: false,
+                    literal_escapes: false,
+                    clear_resets_x: false,
+                    stop_on_unknown_escape: false,
+                    unchecked_pairs: true,
+                    reject_ruby_with_rules: false,
+                    auxiliary_escape_bounds: true,
+                    unknown_escape_err: "unknown auxiliary text escape loops forever",
+                },
+                x,
+                self.float(16),
+                self.limit(),
+                |code, is_wide, in_ruby| {
+                    let adv = if in_ruby {
+                        size_f
+                    } else if !is_wide {
+                        size_f * 0.5
+                    } else if code == encoding.voiced_mark() {
+                        size_f * 0.5 - size_f / 5.0
+                    } else {
+                        size_f
+                    };
+                    Ok(adv + spacing)
+                },
+            )?)
+        } else {
+            None
+        };
         let mut line = 0u32;
         let mut glyphs = Vec::new();
         // 0x14002f581 / 0x14002f6c9 / 0x14002f877: a line feed after the wrap test.
@@ -89,6 +131,7 @@ impl AuxiliaryText {
         };
         let mut i = 0;
         while byte(i) != 0 {
+            let token_offset = i;
             let first = byte(i);
             if first == b'\\' {
                 match byte(i + 1) {
@@ -110,13 +153,20 @@ impl AuxiliaryText {
             if first == b'{' {
                 i += 1;
                 loop {
+                    let char_offset = i;
                     let b = byte(i);
                     if b == 0 {
                         return Err("unterminated auxiliary ruby group");
                     }
                     if let Some((code, len)) = encoding.wide_at_unchecked(text, i)? {
                         i += len;
-                        if self.at_edge(x) && !(no_break && no_break_codes.contains(&code)) {
+                        let should_wrap = match &mut plan {
+                            Some(plan) => plan.take(char_offset),
+                            None => {
+                                self.at_edge(x) && !(no_break && no_break_codes.contains(&code))
+                            }
+                        };
+                        if should_wrap {
                             wrap(&mut x, &mut y, &mut line)?;
                         }
                         glyphs.push(AuxiliaryGlyph {
@@ -151,7 +201,11 @@ impl AuxiliaryText {
             let wide = encoding.wide_at_unchecked(text, i)?;
             let (code, len) = wide.unwrap_or((first as i8 as i16 as u16, 1));
             i += len;
-            if self.at_edge(x) && !(no_break && no_break_codes.contains(&code)) {
+            let should_wrap = match &mut plan {
+                Some(plan) => plan.take(token_offset),
+                None => self.at_edge(x) && !(no_break && no_break_codes.contains(&code)),
+            };
+            if should_wrap {
                 wrap(&mut x, &mut y, &mut line)?;
             }
             let mut position = [truncate(x), truncate(y)];
@@ -203,9 +257,40 @@ impl AuxiliaryText {
         let size_f = self.words[&48] as i32 as f32;
         let no_break = self.words[&128] != 0;
         let mut x = self.float(176);
+        let mut plan = if encoding.uses_extended_kinsoku() && no_break {
+            let spacing = self.float(52);
+            Some(plan_text_breaks(
+                text,
+                ScanOptions {
+                    encoding,
+                    rules: None,
+                    atomic_ruby: true,
+                    literal_escapes: false,
+                    clear_resets_x: false,
+                    stop_on_unknown_escape: true,
+                    unchecked_pairs: true,
+                    reject_ruby_with_rules: false,
+                    auxiliary_escape_bounds: true,
+                    unknown_escape_err: "unknown auxiliary text escape",
+                },
+                x,
+                self.float(16),
+                self.limit(),
+                |_, is_wide, in_ruby| {
+                    Ok((if is_wide || in_ruby {
+                        size_f
+                    } else {
+                        size_f * 0.5
+                    }) + spacing)
+                },
+            )?)
+        } else {
+            None
+        };
         let (mut columns, mut lines, mut widest) = (0u32, 0u32, 0u32);
         let mut i = 0;
         while byte(i) != 0 {
+            let token_offset = i;
             let first = byte(i);
             if first == b'\\' {
                 match byte(i + 1) {
@@ -225,7 +310,11 @@ impl AuxiliaryText {
                 continue;
             }
             if first == b'{' {
-                if self.at_edge(x) {
+                let should_wrap = match &mut plan {
+                    Some(plan) => plan.take(token_offset),
+                    None => self.at_edge(x),
+                };
+                if should_wrap {
                     x = self.float(16);
                     lines += 1;
                     columns = 0;
@@ -270,9 +359,14 @@ impl AuxiliaryText {
             if let Some((code, len)) = encoding.wide_at_unchecked(text, i)? {
                 i += len;
                 let advance = size_f + self.float(52);
-                if x >= (self.float(16) + self.float(24)) - advance
-                    && !(no_break && encoding.no_break_codes().contains(&code))
-                {
+                let should_wrap = match &mut plan {
+                    Some(plan) => plan.take(token_offset),
+                    None => {
+                        x >= (self.float(16) + self.float(24)) - advance
+                            && !(no_break && encoding.no_break_codes().contains(&code))
+                    }
+                };
+                if should_wrap {
                     columns = 0;
                     lines += 1;
                     x = self.float(16);
@@ -281,7 +375,11 @@ impl AuxiliaryText {
                 x += advance;
             } else {
                 i += 1;
-                if x >= (self.float(16) + self.float(24)) - (self.float(52) + size_f) {
+                let should_wrap = match &mut plan {
+                    Some(plan) => plan.take(token_offset),
+                    None => x >= (self.float(16) + self.float(24)) - (self.float(52) + size_f),
+                };
+                if should_wrap {
                     x = self.float(16);
                     lines += 1;
                     columns = 0;

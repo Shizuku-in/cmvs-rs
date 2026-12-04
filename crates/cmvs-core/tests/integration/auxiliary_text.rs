@@ -1370,3 +1370,72 @@ fn gbk_auxiliary_measurement_and_layout_preserve_control_trail_bytes() {
     );
     assert_eq!(vm.stack().len_bytes(), 0);
 }
+
+#[test]
+fn auxiliary_text_applies_extended_kinsoku_for_utf8_and_gbk() {
+    // AREA: 24px glyphs, x=100, width=110, spacing=2 -> limit = 184 (4 wide chars fit: 100,126,152,178).
+    // `一二三四。」五`: double closing `。」` pushes `四。」` onto line 2 (y=80), `五` continues line 2.
+    for (encoding, bytes) in [
+        (cmvs_core::TextEncoding::Utf8, "一二三四。」五".as_bytes()),
+        (
+            cmvs_core::TextEncoding::Gbk,
+            &b"\xd2\xbb\xb6\xfe\xc8\xfd\xcb\xc4\xa1\xa3\xa1\xb9\xce\xe5"[..],
+        ),
+    ] {
+        let mut calls = AREA.to_vec();
+        calls.extend([(0x2390, &[7, 1][..]), (0x238b, &[7, 1][..])]);
+        let script = content_script(&calls, bytes);
+        let mut vm = Machine::new_with_encoding(&script, encoding).unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_record_output(true);
+        run_calls(&mut vm, &mut messages, calls.len());
+        // 0x2390 measurement: 2 lines, widest=8 (line 2 has 4 wide chars), last=8.
+        assert_eq!(
+            [0, 1, 4].map(|i| vm.state().system_integer(i)),
+            [Some(2), Some(8), Some(8)],
+            "{encoding:?} 0x2390"
+        );
+        let ys: Vec<i32> = messages
+            .auxiliary_text(7)
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|g| g.position[1])
+            .collect();
+        assert_eq!(ys, [50, 50, 50, 80, 80, 80, 80], "{encoding:?} 0x238b");
+    }
+
+    // Line-end kinsoku: `一二三“四五` wraps before `“` (4th char would sit at 178 -> next at 204 >= 184).
+    for (encoding, bytes) in [
+        (cmvs_core::TextEncoding::Utf8, "一二三“四五".as_bytes()),
+        (
+            cmvs_core::TextEncoding::Gbk,
+            &b"\xd2\xbb\xb6\xfe\xc8\xfd\xa1\xb0\xcb\xc4\xce\xe5"[..],
+        ),
+    ] {
+        let mut calls = AREA.to_vec();
+        calls.extend([(0x2390, &[7, 1][..]), (0x238b, &[7, 1][..])]);
+        let script = content_script(&calls, bytes);
+        let mut vm = Machine::new_with_encoding(&script, encoding).unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_record_output(true);
+        run_calls(&mut vm, &mut messages, calls.len());
+        assert_eq!(
+            [0, 1, 4].map(|i| vm.state().system_integer(i)),
+            [Some(2), Some(6), Some(6)],
+            "{encoding:?} open-quote 0x2390"
+        );
+        let ys: Vec<i32> = messages
+            .auxiliary_text(7)
+            .unwrap()
+            .glyphs
+            .iter()
+            .map(|g| g.position[1])
+            .collect();
+        assert_eq!(
+            ys,
+            [50, 50, 50, 80, 80, 80],
+            "{encoding:?} open-quote 0x238b"
+        );
+    }
+}
