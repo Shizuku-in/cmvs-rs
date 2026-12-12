@@ -379,6 +379,7 @@ mod tests {
             ("cvns-20040730", 2, 0x212c),
             ("cvns-20050216", 2, 0x212c),
             ("cvns-20050727", 4, 0x2137),
+            ("cvns-20060721", 4, 0x2137),
             ("cvns-20090203", 4, 0x2137),
         ] {
             let profile = Registry::builtin().profile(id).unwrap();

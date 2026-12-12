@@ -27,8 +27,23 @@ pub(crate) fn validate_profile(
         .first()
         .ok_or_else(|| ProfileError::new("profile needs at least one binary"))?;
     for (i, binary) in profile.binaries.iter().enumerate() {
-        if profile.binaries[..i].iter().any(|b| b.arch == binary.arch) {
-            return Err(ProfileError::new("profile lists one architecture twice"));
+        for prior in profile.binaries[..i]
+            .iter()
+            .filter(|b| b.arch == binary.arch)
+        {
+            // CVNS releases can differ outside the dispatcher (Miharu 2006).
+            if !profile.is_cvns()
+                || prior.sha256 == binary.sha256
+                || prior.file != binary.file
+                || prior.timestamp != binary.timestamp
+                || prior.linker != binary.linker
+                || prior.image_base != binary.image_base
+                || prior.table_rva != binary.table_rva
+                || prior.default_rva != binary.default_rva
+                || prior.cases != binary.cases
+            {
+                return Err(ProfileError::new("profile lists one architecture twice"));
+            }
         }
         if binary.cases.len() != profile.statuses.len() {
             return Err(ProfileError::new("binaries disagree on the switch size"));

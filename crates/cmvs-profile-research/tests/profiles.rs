@@ -139,6 +139,40 @@ fn dispatch_classifies_handlers_noop_stubs_and_default_for_both_architectures() 
 }
 
 #[test]
+fn cvns_ax_dispatch_allows_distinct_hashes_only_for_the_same_table() {
+    let mut code = switch_code(Arch::X86, &[0, 1, 2], 0);
+    // Keep the jump and its targets in place while replacing the prologue.
+    code[13..26].copy_from_slice(&[
+        0x53, 0x0f, 0xb7, 0xc0, 0x3d, 2, 0, 0, 0, 0x56, 0x57, 0x8b, 0xf1,
+    ]);
+    let noop = code.windows(8).position(|w| w == X86_NOOP).unwrap();
+    code[noop..noop + 8].copy_from_slice(&[0x66, 0xb8, 0, 0x40, 0x5f, 0x5e, 0x5b, 0xc3]);
+    let bytes = pe(Arch::X86, 0, &code);
+    let image = PeImage::parse(&bytes).unwrap();
+    let table = find_dispatch(&image, &bytes).unwrap();
+    assert!(matches!(
+        table.cases[..],
+        [Case::Handler(_), Case::NoOp(_), Case::Default]
+    ));
+    let pair = |hash, other: &Dispatch| {
+        ResearchProfile::from_dispatch(
+            "synthetic-cvns",
+            Family::Cvns,
+            Some("synthetic-root"),
+            vec![
+                ("cvns.exe".into(), [1; 32], &image, &table),
+                ("cvns.exe".into(), hash, &image, other),
+            ],
+        )
+    };
+    assert!(pair([2; 32], &table).is_ok());
+    assert!(pair([1; 32], &table).is_err());
+    let mut changed = find_dispatch(&image, &bytes).unwrap();
+    changed.cases[0] = Case::Handler(0x1234);
+    assert!(pair([2; 32], &changed).is_err());
+}
+
+#[test]
 fn dispatch_rejects_missing_duplicate_and_oversized_switches() {
     let code = switch_code(Arch::X64, &[0, 1], 0x10);
     let bytes = pe(Arch::X64, 0, &code);

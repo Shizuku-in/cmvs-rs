@@ -231,6 +231,7 @@ fn snapshot_layout(profile: &crate::profile::EngineProfile) -> Option<SnapshotLa
             | InspectedBuild::Cvns20040730
             | InspectedBuild::Cvns20050216
             | InspectedBuild::Cvns20050727
+            | InspectedBuild::Cvns20060721
             | InspectedBuild::Cvns20090203,
         ) => Some(SnapshotLayout::CvnsCsp1),
         None if profile.base.is_none() => Some(SnapshotLayout::TextV3),
@@ -1673,6 +1674,7 @@ mod layout_tests {
             ("cvns-20040730", SnapshotLayout::CvnsCsp1),
             ("cvns-20050216", SnapshotLayout::CvnsCsp1),
             ("cvns-20050727", SnapshotLayout::CvnsCsp1),
+            ("cvns-20060721", SnapshotLayout::CvnsCsp1),
             ("cvns-20090203", SnapshotLayout::CvnsCsp1),
         ] {
             assert_eq!(snapshot_layout(registry.profile(id).unwrap()), Some(layout));

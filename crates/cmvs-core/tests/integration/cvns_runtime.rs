@@ -620,6 +620,7 @@ fn cvns_0x21ab_save_comment_updates_csp_slot_and_skips_slot_zero() {
         "cvns-20040730",
         "cvns-20050216",
         "cvns-20050727",
+        "cvns-20060721",
         "cvns-20090203",
     ] {
         let game = Registry::builtin()

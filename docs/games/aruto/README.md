@@ -6,7 +6,7 @@
 
 | 字段 | 内容 |
 |---|---|
-| 游戏标识 | `aruto`（《あるみ箱（あると＋みはる）》中的《あると》） |
+| 游戏标识 | `aruto_arumibako`（《あるみ箱（あると＋みはる）》中的《あると》） |
 | 发行版本与补丁 | `update.log` 记 `UPDATE_VER=100`、`UPDATE_DAY=2009/05/29` |
 | 引擎与版本 | CVNS / 档案 `cvns-20090203`（Windows x86；`cvns.cfg`：`GAME_ID=1005`、`800×600`，Shift-JIS） |
 | 可执行文件 | `cvns.exe`（image base `0x400000`，时间戳 `0x49873a5b`，switch RVA `0x49c20` / 608 项）SHA-256 `8e6044466b928d77f0a94a0d0f32fe48190596bf628115598881c2aa3a4885aa` |

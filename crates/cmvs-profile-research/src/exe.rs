@@ -139,7 +139,9 @@ impl Dispatch {
 }
 
 /// `mov eax, 0x4000` plus the dispatcher epilogue, as compiled in each surveyed era.
-const X86_NOOPS: [&[u8]; 4] = [
+const X86_NOOPS: [&[u8]; 5] = [
+    // CVNS 2006: mov ax, 0x4000; pop edi; pop esi; pop ebx; ret
+    &[0x66, 0xb8, 0x00, 0x40, 0x5f, 0x5e, 0x5b, 0xc3],
     // 2007: mov ax, 0x4000; ret 4
     &[0x66, 0xb8, 0x00, 0x40, 0xc2, 0x04, 0x00],
     // 2008-2012: ret 4
@@ -154,8 +156,10 @@ const X64_NOOP: &[u8] = &[
     0xb8, 0x00, 0x40, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3,
 ];
 
-/// Byte prefixes observed before `cmp eax, imm32` in the surveyed CMVS builds (2007-2023).
-const X86_PREFIXES: [&[u8]; 3] = [
+/// Byte prefixes observed before `cmp eax, imm32` in the surveyed x86 builds.
+const CVNS_AX: &[u8] = &[0x53, 0x0f, 0xb7, 0xc0]; // push ebx; movzx eax, ax
+const X86_PREFIXES: [&[u8]; 4] = [
+    CVNS_AX,
     // movzx eax, word [esp+4]
     &[0x0f, 0xb7, 0x44, 0x24, 0x04],
     // push ebp; mov ebp, esp; movzx eax, word [ebp+8]; push ebx
@@ -237,17 +241,26 @@ fn match_at(image: &PeImage, bytes: &[u8], at: usize) -> Option<Candidate> {
         Arch::X86 => &X86_PREFIXES,
         Arch::X64 => &[X64_PREFIX],
     };
-    let compare = prefixes
+    let prefix = prefixes
         .iter()
         .find(|p| bytes.get(at..at + p.len()) == Some(p))
-        .map(|p| at + p.len())?;
+        .copied()?;
+    let compare = at + prefix.len();
+    let mut branch = compare + 5;
+    if prefix == CVNS_AX {
+        // CVNS 2006 saves registers between cmp and ja.
+        if bytes.get(branch..branch + 4)? != [0x56, 0x57, 0x8b, 0xf1] {
+            return None;
+        }
+        branch += 4;
+    }
     // cmp eax, imm32; ja rel8
-    if bytes.get(compare) != Some(&0x3d) || bytes.get(compare + 5) != Some(&0x77) {
+    if bytes.get(compare) != Some(&0x3d) || bytes.get(branch) != Some(&0x77) {
         return None;
     }
     let limit = le32(bytes, compare + 1)?;
-    let after_ja = compare + 7;
-    let default = after_ja.checked_add_signed(*bytes.get(compare + 6)? as i8 as isize)?;
+    let after_ja = branch + 2;
+    let default = after_ja.checked_add_signed(*bytes.get(branch + 1)? as i8 as isize)?;
     let table_rva = match image.arch {
         Arch::X86 => {
             // jmp dword [eax*4 + table]

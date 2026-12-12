@@ -11,6 +11,7 @@ pub(crate) enum InspectedBuild {
     Cvns20040730,
     Cvns20050216,
     Cvns20050727,
+    Cvns20060721,
     Cmvs20070119,
     Cmvs20071117,
     Cmvs20080719,
@@ -68,6 +69,12 @@ const INSPECTED_BUILDS: &[BuildIdentity] = &[
         id: "cvns-20050727",
         base: Some("cmvs-20160201"),
         sha256: sha256_hex("fd475dda79e4a559d934b214494d314539915afde7a910b3d35269dd9cd4a028"),
+    },
+    BuildIdentity {
+        build: InspectedBuild::Cvns20060721,
+        id: "cvns-20060721",
+        base: Some("cmvs-20160201"),
+        sha256: sha256_hex("07c256a2a536cb310ccc9ef2ba5457d4d1e807e01677c4c7aaab48f80a05cfe9"),
     },
     BuildIdentity {
         build: InspectedBuild::Cmvs20070119,
@@ -220,7 +227,7 @@ impl EngineProfile {
             // aki/README.md (`sub_412980`/`sub_411F00`), akifd/README.md (`sub_412FE0`/`sub_413AC0`) & miharu/README.md:
             // integers 4096, bits 0x8000*8=262144, floats 0, strings 256.
             "cvns-20040515" | "cvns-20040730" | "cvns-20050216" | "cvns-20050727"
-            | "cvns-20090203" => Some([4096, 262144, 0, 256]),
+            | "cvns-20060721" | "cvns-20090203" => Some([4096, 262144, 0, 256]),
             _ => None,
         }
     }
@@ -254,6 +261,7 @@ impl EngineProfile {
                     | InspectedBuild::Cvns20040730
                     | InspectedBuild::Cvns20050216
                     | InspectedBuild::Cvns20050727
+                    | InspectedBuild::Cvns20060721
                     | InspectedBuild::Cvns20090203
                     | InspectedBuild::Cmvs20070119
                     | InspectedBuild::Cmvs20071117

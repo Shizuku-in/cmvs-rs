@@ -182,6 +182,15 @@ executable cmvs32.exe sha256=aa2f76985e69ec5fcee2762051a234c111529e8b339d733dee1
 end
 
 game miharu
+profile cvns-20060721
+start data/pack/start.pss sha256=32a2d45d8e96da136f4b1e3607516ef158c48310be56422f6d15386ce010ecec
+archive data/pack/script.cpz sha256=dc8b2fad3736929fd765dfe8248b4b6ddccb99517b45cbf4bf7aeb8030a58853
+game-id 0x00000000
+executable cvns.exe sha256=07c256a2a536cb310ccc9ef2ba5457d4d1e807e01677c4c7aaab48f80a05cfe9
+executable cvns.exe sha256=2cf3b229e7372d1459716ccdbaa8bd202cd759a6dd70a2e923dcae8dab9e6a09
+end
+
+game miharu_arumibako
 profile cvns-20090203
 start data/pack/start.pss sha256=834dc88750f547d341ee732a7116472d4fef18dd57a7bbe0ac9ba77dd2a87a09
 archive data/pack/script.cpz sha256=8c2c749799a4592e6a185a098d6da16d3c347b568874a5695eaeff53f1019f07
@@ -190,7 +199,7 @@ game-id 0x00000000
 executable cvns.exe sha256=8e6044466b928d77f0a94a0d0f32fe48190596bf628115598881c2aa3a4885aa
 end
 
-game aruto
+game aruto_arumibako
 profile cvns-20090203
 start data/pack/start.pss sha256=8733206a83c7d249ab9245d85d9dfe0b7125c3d2d85e0b2f730000d79dd35bc9
 archive data/pack/script.cpz sha256=b62efd2250283532e8ac3a01d1ce46846b28900811a26f58d8296faf8d22d5f7

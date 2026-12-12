@@ -80,7 +80,13 @@ fn profile_cli_shows_the_same_profiles_by_game_alias() {
         );
         output.stdout
     };
-    for (alias, id) in [("aki", "cvns-20050216"), ("akifd", "cvns-20050727")] {
+    for (alias, id) in [
+        ("aki", "cvns-20050216"),
+        ("akifd", "cvns-20050727"),
+        ("miharu", "cvns-20060721"),
+        ("miharu_arumibako", "cvns-20090203"),
+        ("aruto_arumibako", "cvns-20090203"),
+    ] {
         assert_eq!(show(alias), show(id), "{alias}");
     }
 }

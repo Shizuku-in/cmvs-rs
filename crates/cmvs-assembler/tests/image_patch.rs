@@ -97,7 +97,14 @@ fn indexed_png_edits_the_requested_entry_and_loads_through_the_player() {
     assert!(
         !cli(
             root,
-            &["pb3", "encode", "edit.png", "bad.pb3", "--profile", "aruto"]
+            &[
+                "pb3",
+                "encode",
+                "edit.png",
+                "bad.pb3",
+                "--profile",
+                "aruto_arumibako"
+            ]
         )
         .status
         .success()
@@ -160,7 +167,7 @@ fn mask_cli_keeps_each_sample_and_rejects_transparency() {
             "mask.msk",
             "gray.png",
             "--profile",
-            "aruto",
+            "aruto_arumibako",
         ],
     ));
     let png = png::Decoder::new(Cursor::new(fs::read(root.join("gray.png")).unwrap()))
@@ -255,7 +262,7 @@ fn flat_manifest_keeps_duplicate_raw_names_and_checks_the_target_profile() {
                 "--format",
                 "cpz3",
                 "--profile",
-                "aruto"
+                "aruto_arumibako"
             ]
         )
         .status

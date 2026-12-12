@@ -52,7 +52,7 @@ impl ScriptSource for NoScripts {
 fn profiled_projects_relocate_executable_targets_and_round_trip_both_storage_modes() {
     for (family, selector, call) in [
         (Container::Ps2a, "asukimi", 0x2088),
-        (Container::Pss0, "aruto", 0x2028),
+        (Container::Pss0, "aruto_arumibako", 0x2028),
     ] {
         let profile = Registry::builtin().resolve_profile(selector).unwrap();
         let original = fixture(family, call);
