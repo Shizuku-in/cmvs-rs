@@ -372,6 +372,51 @@ fn camera_motion_axes_quantization_queries_and_unclamped_time_match_original() {
 }
 
 #[test]
+fn kunado_moves_xyz_and_roll_together_from_the_current_angle() {
+    use cmvs_core::{profile::Registry, vm::dispatch};
+    let profile = Registry::builtin().profile("cmvs-20211006").unwrap();
+    let semantics = profile.semantics(0x7d);
+    for (mode, flag, packed, x, angle) in [
+        (0, 0, 0x2000_0000, 5.0, 10.0),
+        (1, 0, 0x2101_0101, 7.5, 0.0),
+        (2, 7, 0x2602_0202, 10.0 - 7.07, 30.0 - (40.0 - 28.28)),
+    ] {
+        let mut code = vec![];
+        call(&mut code, 0x2063, &[f(30.0)]);
+        call(
+            &mut code,
+            0x207d,
+            &[mode, flag, f(10.0), f(23.0), f(-10.0), f(-10.009), 400],
+        );
+        let program = script(&code);
+        let mut vm = Machine::new(&program).unwrap();
+        let mut host = CameraHost::for_profile(profile);
+        pending(&mut vm);
+        host.shared_state(&mut vm).unwrap();
+        pending(&mut vm);
+        vm.state_mut().set_system_integer(0, 123).unwrap();
+        let mut hosts = dispatch::Hosts {
+            camera: Some(&mut host),
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch::run(semantics, &mut vm, &mut hosts).unwrap(),
+            Some(dispatch::Flow::Done)
+        );
+        assert_eq!((vm.pc(), vm.stack().len_bytes()), (code.len(), 0));
+        assert_eq!(vm.state().system_integer(0), Some(123));
+        assert_eq!(host.camera(0).unwrap().words[22], packed);
+        host.advance_frame(200);
+        assert_eq!(move_xyz(&host)[0], x);
+        assert_eq!(host.camera(0).unwrap().float(14), angle);
+        host.advance_frame(200);
+        assert!(!host.moving());
+        assert_eq!(move_xyz(&host), [10.0, 23.0, -10.0]);
+        assert_eq!(host.camera(0).unwrap().float(14), -10.0);
+    }
+}
+
+#[test]
 fn camera_motion_restarts_from_current_position_and_stop_selects_cancel_or_finish() {
     for finish in [0, 1] {
         let mut code = vec![];

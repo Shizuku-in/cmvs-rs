@@ -511,6 +511,13 @@ pub static LEGACY_EFFECTS: &[Entry] = &[
     },
 ];
 
+pub static CAMERA_MOVE_ROLL: &[Entry] = &[Entry {
+    command: 0x7d,
+    name: "move camera XYZ with roll",
+    capability: Capability::Camera,
+    handler: root_camera,
+}];
+
 pub static CAMERA_MOVE_X: &[Entry] = &[Entry {
     command: 0x6e,
     name: "move camera X",

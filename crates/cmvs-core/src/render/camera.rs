@@ -9,7 +9,7 @@
 // 0x2060..0x2065 select camera 0 (0x140027070). Modes 2/3 render through
 // 0x140020340 -> 0x14004ef40. Supported types are 3 and hash-bound variants 1/2.
 // 0x2056 queries projected coordinates; 0x2126 reads device size at +1968 -> +8.
-// Camera 0 motion covers linear and quadratic ease-out; scene_render applies roll.
+// Camera 0 motion can include roll, applied by scene_render.
 use crate::{
     host::input::ActionInput,
     render::fade::SkipGate,
@@ -26,6 +26,8 @@ pub const CAMERA_WORDS: usize = 40;
 
 /// Word index of +84, set while an eased move runs (0x14004f5b0..0x14004f9a0).
 const MOVING: usize = 21;
+const MOVE_ROLL: u32 = 1 << 29;
+const ROLL_FLAG: u32 = 1 << 26;
 
 /// One screen camera stored as raw words for lossless state and snapshot handling.
 ///
@@ -80,7 +82,7 @@ impl Camera {
             for (bit, target, field) in [
                 (0x80000000, 26, 12),
                 (0x40000000, 27, 13),
-                (0x20000000, 28, 14),
+                (MOVE_ROLL, 28, 14),
             ] {
                 if self.words[22] & bit != 0 {
                     self.words[field] = self.words[target];
@@ -91,7 +93,7 @@ impl Camera {
 
     /// 0x14004fb60: unbounded frame delta (unlike object tracks), unsigned elapsed/time,
     /// f32 linear arithmetic or f32 differences with f64 quadratic ease-out.
-    fn advance_move(&mut self, delta: u32) {
+    fn advance_move(&mut self, delta: u32, interpolate_roll: bool) {
         if self.words[MOVING] == 0 {
             return;
         }
@@ -104,9 +106,12 @@ impl Camera {
         }
         let time = elapsed as f32;
         let total = duration as f32;
-        for (axis, shift) in [(0, 16), (1, 8), (2, 0)] {
-            let target = self.float(23 + axis);
-            let base = self.float(30 + axis);
+        // KUNADO 0x140061f82: roll uses the Z mode (low byte), not the flag byte.
+        let roll = interpolate_roll && self.words[22] & MOVE_ROLL != 0;
+        let xyz = [(1, 23, 30, 16), (2, 24, 31, 8), (3, 25, 32, 0)];
+        for (field, target, base, shift) in xyz.into_iter().chain(roll.then_some((14, 28, 35, 0))) {
+            let base = self.float(base);
+            let target = self.float(target);
             if target == base {
                 continue;
             }
@@ -124,9 +129,17 @@ impl Camera {
                     };
                     target - (integer as f32 / 100.0)
                 }
+                2 => {
+                    // 0x140061060 truncates the angle and the cosine projection separately.
+                    let degrees = hundredths((time * 90.0) / total);
+                    let radians = f64::from(degrees / 180.0 * std::f32::consts::PI);
+                    let distance = target - base;
+                    let remaining = hundredths((radians.cos() * f64::from(distance)) as f32);
+                    (distance - remaining) + base
+                }
                 _ => unreachable!("only validated camera move modes may start"),
             };
-            self.set(1 + axis, value);
+            self.set(field, value);
         }
     }
 
@@ -242,6 +255,7 @@ impl Camera {
 #[derive(Debug, Clone, Copy)]
 struct CameraConfig {
     object_projection: ObjectProjectionSet,
+    interpolate_roll: bool,
     default_height: f32,
     default_center_y: f32,
     snapshot_format: CameraSnapshotFormat,
@@ -251,6 +265,7 @@ impl Default for CameraConfig {
     fn default() -> Self {
         Self {
             object_projection: ObjectProjectionSet::Type3,
+            interpolate_roll: false,
             default_height: 612.0,
             default_center_y: 306.0,
             snapshot_format: CameraSnapshotFormat::V3,
@@ -260,7 +275,7 @@ impl Default for CameraConfig {
 
 impl CameraConfig {
     fn for_profile(profile: &crate::profile::EngineProfile) -> Self {
-        use crate::profile::InspectedBuild;
+        use crate::profile::{InspectedBuild, Semantics, VariantId};
 
         match profile.inspected_build() {
             // PURIRING: constructor 0x422200, projection 0x422430, writer 0x422280.
@@ -268,6 +283,7 @@ impl CameraConfig {
             // not the screen center and scale introduced in later versions.
             Some(InspectedBuild::Cmvs20070119) => Self {
                 object_projection: ObjectProjectionSet::Type1,
+                interpolate_roll: false,
                 default_height: 614.0,
                 default_center_y: 307.0,
                 snapshot_format: CameraSnapshotFormat::V1,
@@ -280,6 +296,7 @@ impl CameraConfig {
                 | InspectedBuild::Cmvs20090815
                 | InspectedBuild::Cmvs20100314),
             ) => Self {
+                interpolate_roll: false,
                 object_projection: match build {
                     InspectedBuild::Cmvs20090815 | InspectedBuild::Cmvs20100314 => {
                         ObjectProjectionSet::Types1And2And3
@@ -295,7 +312,11 @@ impl CameraConfig {
                     _ => CameraSnapshotFormat::V2,
                 },
             },
-            _ => Self::default(),
+            _ => Self {
+                interpolate_roll: profile.semantics(0x7d)
+                    == Semantics::Variant(VariantId::CameraMoveRoll),
+                ..Self::default()
+            },
         }
     }
 
@@ -514,46 +535,54 @@ impl CameraHost {
     // Last part of main frame update 0x140015900 (camera 0 then camera 1).
     pub fn advance_frame(&mut self, delta: u32) {
         for camera in &mut self.cameras {
-            camera.advance_move(delta);
+            camera.advance_move(delta, self.config.interpolate_roll);
         }
         self.advance_view(delta);
     }
 
     /// 0x206b/0x206c/0x206d -> 0x14004f5b0/0x14004f680/0x14004f820.
-    /// Camera 0 only; first argument mode, last duration, intervening floats XZ/XYZ/Y.
+    /// KUNADO 0x207d / 0x140095c50 -> 0x1400622b0 adds a flag and roll to XYZ.
     fn start_move(&mut self, call: &mut Call<'_>) -> Result<(), DecodeError> {
         let (pc, command) = (call.pc, call.command);
         let fail = |why| error(pc, command + 0x2000, why);
-        let count = match command {
-            0x6b => 4,
-            0x6c => 5,
-            _ => 3,
-        };
-        let mut args = [0; 5];
-        for (i, arg) in args.iter_mut().take(count).enumerate() {
-            *arg = call.argument((i + 1) * 4, argument_names(call.command)[i])?;
+        let names = argument_names(command);
+        let mut args = [0; 7];
+        for (i, name) in names.iter().enumerate() {
+            args[i] = call.argument((i + 1) * 4, name)?;
         }
-        if args[0] > 1 {
+        let roll = command == 0x7d;
+        let max_mode = if roll { 2 } else { 1 };
+        if args[0] > max_mode {
             return Err(fail("camera motion interpolation mode is not implemented"));
         }
         let mut target: [u32; 3] = self.cameras[0].words[1..4].try_into().expect("XYZ");
         let axes: &[usize] = match command {
             0x6b => &[0, 2],
-            0x6c => &[0, 1, 2],
+            0x6c | 0x7d => &[0, 1, 2],
             0x6e => &[0],
             _ => &[1],
         };
-        for (i, &axis) in axes.iter().enumerate() {
-            target[axis] = hundredths(f32::from_bits(args[i + 1])).to_bits();
+        let quantize = |bits| hundredths(f32::from_bits(bits)).to_bits();
+        let coordinates = if roll { &args[2..5] } else { &args[1..] };
+        for (&axis, &value) in axes.iter().zip(coordinates) {
+            target[axis] = quantize(value);
         }
-        call.complete(0x4000 | (count * 4) as u16)?;
-        self.commit_move(target, args[0], args[count - 1]);
+        call.complete(0x4000 | (names.len() * 4) as u16)?;
+        self.commit_move(target, args[0], args[names.len() - 1]);
+        if roll {
+            let words = &mut self.cameras[0].words;
+            words[22] |= MOVE_ROLL | (args[0] << 24);
+            if args[1] != 0 {
+                words[22] |= ROLL_FLAG;
+            }
+            words[28] = quantize(args[5]);
+        }
         Ok(())
     }
 
     fn commit_move(&mut self, target: [u32; 3], mode: u32, duration: u32) {
         let camera = &mut self.cameras[0];
-        camera.words[22] = if mode == 0 { 0 } else { 0x00010101 };
+        camera.words[22] = mode * 0x00010101;
         camera.words[23..26].copy_from_slice(&target);
         camera.words.copy_within(12..15, 26);
         camera.words[29] = duration;
@@ -650,7 +679,7 @@ impl CameraHost {
             return self.view_motion(call);
         }
         // 0x206e only through the cmvs-20070119 variant (0x434960 -> 0x422780: X only).
-        if matches!(call.command, 0x6b..=0x6e) {
+        if matches!(call.command, 0x6b..=0x6e | 0x7d) {
             return self.start_move(call);
         }
         if matches!(call.command, 0x6a) {
@@ -800,9 +829,11 @@ impl CameraHost {
     }
 
     pub(crate) fn restore(&mut self, index: usize, record: &[u8]) -> Result<(), &'static str> {
-        self.config
-            .snapshot_format
-            .restore(&mut self.cameras[index], record)
+        self.config.snapshot_format.restore(
+            &mut self.cameras[index],
+            record,
+            self.config.interpolate_roll,
+        )
     }
 }
 
@@ -880,7 +911,12 @@ impl CameraSnapshotFormat {
 
     /// Reader 0x14004ea90 for version 3; retains words 19/20.
     /// Version 2 (0x42dca0 writer) restores a stationary camera without scale fields.
-    fn restore(self, camera: &mut Camera, record: &[u8]) -> Result<(), &'static str> {
+    fn restore(
+        self,
+        camera: &mut Camera,
+        record: &[u8],
+        interpolate_roll: bool,
+    ) -> Result<(), &'static str> {
         if self == Self::V1 {
             if record.len() != 62 || record[..2] != [1, 0] {
                 return Err("unsupported v1 camera snapshot version or size");
@@ -930,8 +966,12 @@ impl CameraSnapshotFormat {
         if words.len() != expected {
             return Err("camera record length disagrees with its mode");
         }
-        // The low three bytes select linear (0) or eased (1) motion for each axis.
-        if body == 31 && words[18] != 0 && words[19] & 0x00fe_fefe != 0 {
+        // Only 0x207d emits the packed cosine mode with optional bit 26.
+        if body == 31
+            && words[18] != 0
+            && words[19] & 0x00fe_fefe != 0
+            && !(interpolate_roll && words[19] & !ROLL_FLAG == MOVE_ROLL | 0x0202_0202)
+        {
             return Err("unsupported saved camera interpolation mode");
         }
         let camera = &mut camera.words;
@@ -982,6 +1022,7 @@ fn argument_names(command: u16) -> &'static [&'static str] {
         0x6c => &["mode", "x", "y", "z", "duration"],
         0x6d => &["mode", "y", "duration"],
         0x6e => &["mode", "x", "duration"],
+        0x7d => &["mode", "roll flag", "x", "y", "z", "roll", "duration"],
         0x9c => &["camera index", "effect"],
         0x261 => &["angle x"],
         0x262 => &["angle y"],
@@ -996,6 +1037,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kunado_snapshot_restarts_cosine_roll_without_enabling_it_for_base_cameras() {
+        let profile = crate::profile::Registry::builtin()
+            .profile("cmvs-20211006")
+            .unwrap();
+        let mut host = CameraHost::for_profile(profile);
+        let camera = &mut host.cameras[0];
+        camera.words[39] = 1;
+        camera.words[MOVING] = 1;
+        camera.words[22] = 0x2602_0202;
+        camera.words[29] = 2000;
+        camera.set(35, 180.0);
+        host.advance_frame(1000);
+        let midway = host.camera(0).unwrap().float(14);
+        let record = host.saved(0);
+        assert!(CameraHost::default().restore(0, &record).is_err());
+        host.restore(0, &record).unwrap();
+        assert_eq!(host.camera(0).unwrap().float(14), 180.0);
+        host.advance_frame(1000);
+        assert_eq!(host.camera(0).unwrap().float(14), midway);
+    }
+
+    #[test]
     fn v3_restore_rejects_unknown_axis_modes_before_replacing_camera() {
         let mut source = Camera::default();
         source.words[39] = 1;
@@ -1007,7 +1070,7 @@ mod tests {
             let record = CameraSnapshotFormat::V3.encode(&source);
             assert!(
                 CameraSnapshotFormat::V3
-                    .restore(&mut target, &record)
+                    .restore(&mut target, &record, false)
                     .is_err()
             );
             assert_eq!(target.words, original);
@@ -1056,6 +1119,7 @@ mod tests {
         // Synthetic combination: no engine build is inferred to support it.
         let mut host = CameraHost::with_config(CameraConfig {
             object_projection: ObjectProjectionSet::Type3,
+            interpolate_roll: false,
             default_height: 700.0,
             default_center_y: 350.0,
             snapshot_format: CameraSnapshotFormat::V2,

@@ -853,6 +853,7 @@ pub(super) static PROFILES: &[ProfileData] = &[
             unnnununnnunnunuuuuunnnnuuunnuuunnnnnnnnnnnnnnnnnnnnnnnn\
         "),
         variants: &[
+            (0x07d, VariantId::CameraMoveRoll),
             (0x0c4, VariantId::MgvPlayer),
             (0x0c5, VariantId::MgvPlayer),
             (0x0c6, VariantId::MgvPlayer),

@@ -71,6 +71,7 @@ define_variant_ids!(
     (SequenceWindowImage, "sequence-window-image"),
     (DrawQuery, "draw-query"),
     (CameraMoveX, "camera-move-x"),
+    (CameraMoveRoll, "camera-move-roll"),
     (AudioPreload, "audio-preload"),
     (PolarPoint, "polar-point"),
     (FallingBillboards, "falling-billboards"),

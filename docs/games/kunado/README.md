@@ -70,6 +70,10 @@ cargo run --offline --release -p cmvs-probe -- "<游戏目录>" --out "local/kun
 
 原版函数证据 `local/kunado/font-layout-evidence.json`，SHA-256 `c99ceeff4fba0d02fd2d077f9d528620d8a312e3abd2f62c8efcadc65711ceae`。默认快照、微软雅黑下 `I5/L0` 与 `V1–V4/L1` 均通过，报告 `local/kunado/font-checks-01/summary.json`；message、profile variant、runner 回归及 Clippy、格式检查通过。含原生音频的桌面 release 已重建。
 
+## 0x207d 相机移动与旋转
+
+本作 x64 `0x140095c50` → `0x1400622b0` 读取模式、标志、XYZ、滚转角和时长，返回 `0x401c`。相机 0 的四个目标值截断到百分位，标志非零时另置 bit 26。`0x140061c20` 在 bit 29 置位时按 Z 轴模式同步插值滚转角（线性、二次缓出或余弦缓入）。绑定 `camera-move-roll`，保留 `Unreviewed`。
+
 ## 命令证据（2026-11-03）
 
 下列地址均绑定上表 x64 SHA-256、image base `0x140000000`。仅选择已检查命令的既有研究处理器，保持 `Unreviewed`；x86 仅登记 switch，不宣称独立语义验证。
