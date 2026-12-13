@@ -264,7 +264,8 @@ impl Runtime {
                 }
                 self.clear_dialog();
                 clear_edges(&mut self.input);
-                self.resume_run = true;
+                // Continue the interrupted run before frame callbacks can overwrite the answer.
+                self.resume_run = false;
             }
             Update::Redraw => {
                 let image = dialog.image(self.dialog_font.as_deref_mut())?;

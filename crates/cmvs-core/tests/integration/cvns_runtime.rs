@@ -836,6 +836,11 @@ fn cvns_in_game_message_dialogs_wait_for_the_player_and_return_the_answer() {
 
     let (root, _) = cvns_movie_fixture("message-dialog", 0);
     let mut code = Vec::new();
+    // A frame callback would reopen the exit prompt if dispatched before the caller resumes.
+    for arg in [0, 0, 0, 0, 28] {
+        push_const(&mut code, 0x200, 0x100, arg);
+    }
+    word(&mut code, 0x2028);
     word(&mut code, 0x21b0);
     for mode in [0, 1] {
         push_const(&mut code, 0x201, 0x120, 6);
